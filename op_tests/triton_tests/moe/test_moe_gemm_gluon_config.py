@@ -1769,3 +1769,89 @@ def test_independent_buffer_schedule_without_scales(config, scheme, register_b, 
     _audit_buffer_schedule(tc, layout, minimum)
     _audit_buffer_schedule(tc, layout, minimum + 3, epilogue_groups=2)
     _assert_minimal_peel(_schedule(tc, layout, minimum), layout)
+
+_SILU = ActivationSpec(int(ActKind.SILU), 1.0, None, False)
+
+
+def _gemm1_tuning(block_m, N, dq_a, out_quant, epilogue=EpilogueMode.DEFAULT, **cfg):
+    """The tuning config of a bias + gammas GEMM1 launch, with ``cfg`` on top of the
+    launch's default config."""
+    spec = {
+        "block_m": block_m,
+        "N": N,
+        "K": 7168,
+        "dq_a": dq_a,
+        "dq_b": DtypeQuant.MXFP4,
+        "small_grid": False,
+        "has_bias": True,
+        "has_gammas": True,
+        "has_gather": True,
+        "has_x_static_scale": False,
+        "act": _SILU,
+        "out_quant": out_quant,
+        "epilogue": int(epilogue),
+    }
+    *_, default, _, _ = host._launch_spec(**spec, config_items=None)
+    items = conf._cfg_key(dict(default, **cfg)) if cfg else None
+    *_, tuning, _ = host._launch_spec(**spec, config_items=items)
+    return tuning
+
+
+@pytest.mark.parametrize(
+    "dq_a, out_quant, N, message",
+    [
+        (DtypeQuant.MXFP8, None, 4096, "fused MXFP8 output"),
+        # The MXFP4 store path writes raw scales at the expert's rows.
+        (DtypeQuant.MXFP4, int(DtypeQuant.MXFP4), 4096, "fused MXFP8 output"),
+        # 2176 emitted columns end in half a K256 run.
+        (DtypeQuant.MXFP8, int(DtypeQuant.MXFP8), 4352, "whole K256 runs"),
+    ],
+)
+def test_sorted_shuffled_output_scales_are_validated(dq_a, out_quant, N, message):
+    tuning = _gemm1_tuning(128, N, dq_a, out_quant, OUT_SCALE_SORTED_SHUFFLED=True)
+    with pytest.raises(AssertionError, match=message):
+        validate(tuning, N, 7168, KernelLayout(tuning))
+
+
+def test_sorted_shuffled_mxfp8_output_scales_pass_validation():
+    tuning = _gemm1_tuning(
+        128,
+        4096,
+        DtypeQuant.MXFP8,
+        int(DtypeQuant.MXFP8),
+        OUT_SCALE_SORTED_SHUFFLED=True,
+    )
+    assert conf._cval(validate(tuning, 4096, 7168, KernelLayout(tuning)))
+
+
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+@pytest.mark.parametrize("gate_up_split", [False, True])
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
+    block_m, gate_up_split, shuffled
+):
+    spec = {
+        "block_m": block_m,
+        "N": 2048,
+        "K": 3584,
+        "dq_a": DtypeQuant.MXFP8,
+        "dq_b": DtypeQuant.MXFP4,
+        "small_grid": False,
+        "has_bias": True,
+        "has_gammas": False,
+        "has_gather": True,
+        "has_x_static_scale": False,
+        "act": _SILU,
+        "out_quant": int(DtypeQuant.MXFP8),
+        "gate_up_split": gate_up_split,
+        "half_block": True,
+    }
+    *_, default, _, _ = host._launch_spec(**spec, config_items=None)
+    items = conf._cfg_key(dict(default, OUT_SCALE_SORTED_SHUFFLED=shuffled))
+    *_, tuning, half = host._launch_spec(**spec, config_items=items)
+    assert tuning.HALF_M_TILE.value
+    assert half is not None
+    assert half.BLOCK_M.value == block_m // 2
+    for tile in (tuning, half):
+        assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
+        assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))

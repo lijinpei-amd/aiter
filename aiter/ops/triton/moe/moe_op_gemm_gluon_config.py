@@ -306,6 +306,8 @@ def _probe_tuning_config(cfg: dict, dq_a, dq_b):
     """Build the shape-independent configuration used by capability checks."""
     from triton.experimental.gluon import language as gl
 
+    # The probe has no output quantization. The actual launch checks its output scales.
+    cfg = dict(cfg, OUT_SCALE_SORTED_SHUFFLED=False)
     func = KernelFuncConfig(
         int(dq_a),
         int(dq_b),

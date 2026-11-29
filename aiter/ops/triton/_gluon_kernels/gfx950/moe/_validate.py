@@ -17,6 +17,7 @@ from triton.experimental import gluon
 
 from ._lang import (
     MX_GROUP,
+    DtypeQuant,
     EpilogueMode,
     SchedMode,
     WaitCommitScheme,
@@ -242,6 +243,19 @@ def validate_layout(tc, layout, N, K):
             f"(pre-halving) terms so every MX group is tile-local"
         )
         assert tc.SLOT_N.value % (MX_GROUP * arn) == 0
+
+    # -- sorted-shuffled output scales: only the MXFP8 store writes them, in whole
+    #    K256 runs of 8 scale columns --
+    if tc.OUT_SCALE_SORTED_SHUFFLED.value:
+        assert fc.output_quant.value == DtypeQuant.MXFP8, (
+            "OUT_SCALE_SORTED_SHUFFLED needs the fused MXFP8 output quant, got "
+            f"output_quant {fc.output_quant.value}"
+        )
+        out_n = N // fc.activation_reduction_n()
+        assert out_n % 256 == 0, (
+            f"OUT_SCALE_SORTED_SHUFFLED writes whole K256 runs: the output width "
+            f"{out_n} must be a multiple of 256"
+        )
 
     return True
 
