@@ -249,6 +249,7 @@ def _epi_stage_flush(
         y_hbm_ptr,
         pm[:, None] * y_stride_m + (n0 // 2 + pn)[None, :] * y_stride_n,
         mask=(pm < M_e)[:, None],
+        cache=tuning_cfg.result_cache_modifier,
     )
     sm = BM * block_id + mi * SLOT_M + gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, SL))
     sn = gl.arange(0, S_COLS, layout=gl.SliceLayout(0, SL))
@@ -257,6 +258,7 @@ def _epi_stage_flush(
         ys_hbm_ptr,
         sm[:, None] * ys_stride_m + (n0 // MX_GROUP + sn)[None, :] * ys_stride_n,
         mask=(sm < M_e)[:, None],
+        cache=tuning_cfg.result_scale_cache_modifier,
     )
 
 
@@ -305,6 +307,7 @@ def _epi_block_flush(
         y_hbm_ptr,
         pm[:, None] * y_stride_m + (n0 // 2 + pn)[None, :] * y_stride_n,
         mask=(pm < M_e)[:, None],
+        cache=tuning_cfg.result_cache_modifier,
     )
     sm = BM * block_id + gl.arange(0, BM, layout=gl.SliceLayout(1, SL))
     sn = gl.arange(0, S_COLS, layout=gl.SliceLayout(0, SL))
@@ -313,6 +316,7 @@ def _epi_block_flush(
         ys_hbm_ptr,
         sm[:, None] * ys_stride_m + (n0 // MX_GROUP + sn)[None, :] * ys_stride_n,
         mask=(sm < M_e)[:, None],
+        cache=tuning_cfg.result_scale_cache_modifier,
     )
 
 
@@ -512,13 +516,20 @@ def _epilogue_one_tile(
                 + ikxdl * 2
                 + im_a
             )
-            gl.amd.cdna4.buffer_store(sv, ys_hbm_ptr, offs, mask=(sm8 < M_e)[:, None])
+            gl.amd.cdna4.buffer_store(
+                sv,
+                ys_hbm_ptr,
+                offs,
+                mask=(sm8 < M_e)[:, None],
+                cache=tuning_cfg.result_scale_cache_modifier,
+            )
         else:
             gl.amd.cdna4.buffer_store(
                 sv,
                 ys_hbm_ptr,
                 sm8[:, None] * ys_stride_m + (out_n0 // MX_GROUP + sn8)[None, :] * ys_stride_n,
                 mask=(sm8 < M_e)[:, None],
+                cache=tuning_cfg.result_scale_cache_modifier,
             )
     else:
         # Fused MXFP4 output quant, straight off the fp32 accumulator.

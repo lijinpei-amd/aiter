@@ -356,6 +356,11 @@ policy experiments for the fused output have no effect.
 **Suggested fix:** pass the payload and scale modifiers to their respective stores, or
 remove the fields until supported.
 
+**Status (2026-11-24):** fixed. Every payload store takes `result_cache_modifier` and
+every scale store takes `result_scale_cache_modifier`.
+`test_fused_output_quant_stores_take_the_result_cache_modifiers` in
+`test_moe_gemm_gluon_isa.py` checks the MXFP4 and MXFP8 stores.
+
 ### P2. `EpilogueMode.NOP` still stages unused bias and gamma vectors
 
 **Evidence:** `_epilogue.py:53-145` allocates, copies, commits, and later waits for

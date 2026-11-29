@@ -1454,13 +1454,14 @@ def _default_launch_config(
 
 #: Keys whose value the half-height tile takes from its launch: the operand copies
 #: that the launch prepares (the GEMM1 kernel reads one copy of each for both tiles),
-#: and the cache policy of the result, which both tiles write.
+#: and the cache policies of the result and its scales, which both tiles write.
 _HALF_M_LAUNCH_KEYS = (
     "A_SCALE_SORTED_SHUFFLED",
     "OUT_SCALE_SORTED_SHUFFLED",
     "B_SCALE_SHUFFLED",
     "B_PRESHUFFLED",
     "result_cache_modifier",
+    "result_scale_cache_modifier",
 )
 
 

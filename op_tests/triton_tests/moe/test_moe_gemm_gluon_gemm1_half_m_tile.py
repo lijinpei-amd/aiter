@@ -253,3 +253,13 @@ def test_environment_wins_over_the_gemm1_family(value, clean_env):
 def test_no_gemm1_family_entry_keeps_one_tile(clean_env, monkeypatch):
     monkeypatch.setattr(conf, "get_moe_dispatch", lambda *_: {})
     assert _gemm1_config("a8w4", 128)["HALF_M_TILE"] is False
+
+
+def test_the_half_m_tile_takes_the_result_scale_policy_of_the_launch(clean_env):
+    # Both tiles write the same scale tensor, so they take one cache policy.
+    launch = dict(
+        _gemm1_config("a8w4", 128, half_block=True), result_scale_cache_modifier=".cs"
+    )
+    items = conf._cfg_key(launch)
+    half = dict(conf._gemm1_half_m_config(items, 128, N, K, *_OPS["a8w4"][3], False))
+    assert half["result_scale_cache_modifier"] == ".cs"

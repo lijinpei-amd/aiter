@@ -101,6 +101,8 @@ def clear_gluon_config_caches():
         conf._gemm1_half_m_config,
     ):
         cached.cache_clear()
+    # A launch with a cached host-side path skips the config lookup entirely.
+    host._FAST_LAUNCH_CACHE.clear()
 
 
 def clean_gluon_tuning_environment(monkeypatch):
