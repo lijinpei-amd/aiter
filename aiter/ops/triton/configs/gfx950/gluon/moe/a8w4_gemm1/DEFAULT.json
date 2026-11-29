@@ -127,7 +127,11 @@
         "expert_scale_cache_modifier": ".cg"
     },
     "bm128_any": {
-        "HALF_M_TILE": true
+        "HALF_M_TILE": true,
+        "B_NUM_BUFFER": 2
+    },
+    "bm128_n4096_k7168_any": {
+        "B_NUM_BUFFER": 2
     },
     "bm128_half": {
         "result_cache_modifier": ".cs"

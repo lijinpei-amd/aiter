@@ -233,3 +233,29 @@ def test_fused_output_quant_stores_take_the_result_cache_modifiers(
     assert scales and payload
     assert all(" nt" in s for s in streamed), streamed[:8]
     assert not any(" nt" in s for s in cached), cached[:8]
+
+
+def test_gemm1_mxfp8_mxfp4_block_m128_tile_does_not_spill(clean_env, device="cuda"):
+    """The a8w4 GEMM1 tile at block_m 128 holds B in registers at one CTA per CU.
+    A VGPR spill puts scratch reloads and full ``vmcnt(0)`` drains into its K loop.
+    The launch is the one of the cold benchmark: gate/up split weights, shuffled
+    weight scales and no bias."""
+    pgm, rdata = _compile(
+        4096,
+        4096,
+        7168,
+        33,
+        8,
+        True,
+        "mxfp8",
+        "mxfp4",
+        device,
+        epilogue_inputs=False,
+        cdna4_scales=True,
+        gate_up_split=True,
+    )
+    assert rdata.block_m == 128
+    amdgcn = pgm.asm["amdgcn"]
+    vgpr_spills = int(re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn).group(1))
+    scratch = int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", amdgcn).group(1))
+    assert (vgpr_spills, scratch) == (0, 0), (vgpr_spills, scratch)

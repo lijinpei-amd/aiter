@@ -251,8 +251,9 @@ there is no file. Do not change the returned dict.
     override of `_default_launch_config` sets the tile (block_m 128, and block_m
     64 for MXFP4 weights) that tile: there an entry lists only the keys it changes
     on top of it, for example B in registers. A launch that reads the weights
-    directly (`_reads_b_directly`) and the September shape (N 4096 with K 7168)
-    take no tile entry.
+    directly (`_reads_b_directly`) takes no tile entry. The September shape (N 4096
+    with K 7168) takes only an entry for its own N and K
+    (`bm<block_m>_n4096_k7168_<small|any>`).
   - **Launch keys**, the keys of `_GEMM1_ENV` (now `HALF_M_TILE` and
     `result_cache_modifier`). They apply on top of the tile of the launch, at
     every block_m. `"HALF_M_TILE": true` gives a launch a second tile,

@@ -807,6 +807,7 @@ _FAMILY_ENV = {
         for key in (
             "ALLOW_B_SCALE_VIA_LDS",
             "ALLOW_B_VIA_LDS",
+            "B_NUM_BUFFER",
             "GROUP_M",
             "HALF_M_TILE",
             "K_UNROLL",
@@ -924,11 +925,15 @@ def _gemm2_tile_names(block_m, grid) -> tuple:
 
 def _gemm1_tile_names(family, block_m, N, K, small_grid) -> tuple:
     """A GEMM1 family's one tile entry: ``bm<block_m>_n<N>_k<K>_<small|any>`` when the
-    family has it, else ``bm<block_m>_<small|any>`` (``small`` on a small grid)."""
+    family has it, else ``bm<block_m>_<small|any>`` (``small`` on a small grid). The
+    September shape (N 4096, K 7168) keeps its Python tiles: it takes only its own
+    shape entry, else none (docs/perf_gemm1_a8w4_bm32.md)."""
     cls = "small" if small_grid else "any"
     shape = f"bm{block_m}_n{N}_k{K}_{cls}"
     table = get_moe_dispatch(family, get_arch(), "gluon")
-    return (shape if shape in table else f"bm{block_m}_{cls}",)
+    if shape in table:
+        return (shape,)
+    return () if (N, K) == (4096, 7168) else (f"bm{block_m}_{cls}",)
 
 
 @cache
@@ -1383,15 +1388,9 @@ def _default_launch_config(
             K_UNROLL=3,
             VGPR_PREFETCH_K=128,
         )
-    if (
-        apply_swiglu
-        and not direct_b
-        and (dq_a, dq_b) in _GEMM1_FAMILIES
-        and not (N == 4096 and K == 7168)
-    ):
+    if apply_swiglu and not direct_b and (dq_a, dq_b) in _GEMM1_FAMILIES:
         # The family's tile entry goes on top of the tile above (the ladder or a Python
-        # override); _gemm1_tuned sets the launch keys below. The September shape keeps
-        # its overrides (docs/perf_gemm1_a8w4_bm32.md).
+        # override); _gemm1_tuned sets the launch keys below.
         family = _GEMM1_FAMILIES[(dq_a, dq_b)]
         names = _gemm1_tile_names(family, block_m, N, K, small_grid)
         keep = env_keys + tuple(_GEMM1_ENV)

@@ -319,6 +319,20 @@ def test_gemm1_entry_changes_the_tile_of_a_python_override(gemm1_tables, block_m
     assert conf._default_launch_config(*september)["GROUP_M"] != 2
 
 
+def test_the_september_shape_takes_only_its_own_shape_entry(gemm1_tables):
+    # N 4096 with K 7168 keeps its Python tiles under bm<block_m>_any, but an entry
+    # for exactly that N and K applies.
+    args = (128, 4096, 7168, DtypeQuant.MXFP8, DtypeQuant.MXFP4, False, True)
+    table = gemm1_tables["A8W4-GEMM1"]
+    table.pop("bm128_n4096_k7168_any", None)
+    table["bm128_any"] = dict(table["bm128_any"], GROUP_M=2)
+    python_tile = conf._default_launch_config(*args)
+    assert python_tile["GROUP_M"] != 2
+    clear_gluon_config_caches()
+    table["bm128_n4096_k7168_any"] = {"GROUP_M": 2}
+    assert conf._default_launch_config(*args) == dict(python_tile, GROUP_M=2)
+
+
 def test_gemm1_small_grid_entry_respects_environment_and_direct_b(
     gemm1_tables, monkeypatch
 ):

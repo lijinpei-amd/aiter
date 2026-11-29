@@ -186,6 +186,10 @@ the half-height tile (`HALF_M_TILE`) and set its result policy (`bm<block_m>_hal
 taken when the experts average at most half an M block). A
 `bm<block_m>_half_tile` entry sets the half-height tile's own keys.
 
+For GEMM1 with N 4096 and K 7168, only the matching shape entry replaces the
+Python tile. If that entry is missing, the Python tile applies. A launch that
+reads the weights directly takes no family tile entry.
+
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
 the scripts in [`utils/_triton/tuning/`](utils/_triton/tuning/README.md).

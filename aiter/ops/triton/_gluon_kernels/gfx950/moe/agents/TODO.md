@@ -656,3 +656,17 @@ for it, and `test_moe_gemm_gluon_epilogue.py` checks the mark. Triton #12478 mak
 function a deprecated alias of `smem.load(layout)`. When the pin has #12478, change
 the reads to `.load(layout)` and remove the mark check. Then compare the T2b and T2d
 assembly to find a wait or barrier that the change adds.
+
+## Check the a8w4 block_m 128 B ring with the patched llc
+
+Priority: medium. On 2026-11-25 the `A8W4-GEMM1` entries `bm128_any` and
+`bm128_n4096_k7168_any` set `B_NUM_BUFFER` 2. Without the patched llc
+(`TRITON_HIP_DS_AGPR_LLC`), the three-deep B register ring of the block_m 128 tile
+spilled 11 VGPRs. The ring of two was 21-32% faster in 15 of the 16 block_m 128 cells
+of the model matrix, and flat in dsv4-pro T=4096 even routing (cold, output
+bit-identical, `bench_out/gluon_bnum2_20261125`). `GROUP_M` 8 on top was not taken:
+in the models it was 0.3-0.8% faster in the five T=16384 random or dsv4-flash cells and
+up to 2.34% slower in the others. The 2026-09-21 measurements of this tile with the
+patched llc report 480 registers and no spill, and the patched llc was not available.
+Repeat the A/B with it (`AITER_TRITON_MOE_GLUON_B_NUM_BUFFER=0` gives the old ring).
+If the ring of two is slower there, choose by toolchain or find a ring that fits both.

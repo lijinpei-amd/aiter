@@ -179,6 +179,11 @@ In MOE dispatch tables, flag:
   GEMM2, it is not merged over `_any`. Do not flag a GEMM1 block_m 64 or 128 entry
   with only a few tile keys: it changes the tile of a Python override.
 
+For gfx950 Gluon GEMM1 with N 4096 and K 7168, only the matching shape entry
+replaces the Python tile. If that entry is missing, the Python tile applies.
+A launch that reads the weights directly takes no family tile entry. The
+launch keys still come from `bm<block_m>_any` and `bm<block_m>_half`.
+
 Do not flag a GEMM2 `_small`, `_multi` or `_half` entry that has only a few
 keys. The launch merges at most one of them over `bm<block_m>_any`, in this
 order: `_small` for a small launch grid, else `_multi` when the experts

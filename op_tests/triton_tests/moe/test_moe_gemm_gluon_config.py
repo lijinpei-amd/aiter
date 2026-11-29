@@ -1869,3 +1869,27 @@ def test_epilogue_inputs_are_staged_only_when_the_epilogue_reads_them(epilogue, 
     layout = KernelLayout(tuning)
     assert conf._cval(layout.epilogue_inputs_via_lds)
     assert _plain(Schedule(tuning, layout, 7168).epilogue_groups) == groups
+
+
+@pytest.mark.parametrize(
+    "N, K, ring",
+    [
+        (4096, 2048, 0),  # the ring of two needs 10 K tiles: the default ring stays
+        (4096, 4096, 2),  # bm128_any
+        (6144, 7168, 2),  # bm128_any (dsv4-pro)
+        (4096, 7168, 2),  # the shape entry of H7168-I2048
+    ],
+)
+def test_a8w4_gemm1_block_m128_b_ring(N, K, ring):
+    dq_a, dq_b = DtypeQuant.MXFP8, DtypeQuant.MXFP4
+    config = conf._default_launch_config(128, N, K, dq_a, dq_b, False, True)
+    assert config["B_NUM_BUFFER"] == ring
+    assert conf._launch_error(conf._cfg_key(config), dq_a, dq_b, N, K) is None
+
+
+def test_environment_wins_over_the_a8w4_gemm1_b_ring(monkeypatch):
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_B_NUM_BUFFER", "3")
+    dq = (DtypeQuant.MXFP8, DtypeQuant.MXFP4)
+    for N in (4096, 6144):
+        config = conf._default_launch_config(128, N, 7168, *dq, False, True)
+        assert config["B_NUM_BUFFER"] == 3

@@ -384,6 +384,11 @@ retune, not a regression. Same GPU and protocol, before against after
 net of the FlyDSL control −22.2 / −21.1 / −6.1 / −6.1 / −7.4%, and faster than FlyDSL
 in all five cells.
 
+The a8w4 T=1024 and T=4096 rows predate the 2026-11-25 B ring change (`B_NUM_BUFFER`
+2), which also repinned `gluon_a8w4` in `cases.json`. Same GPU and protocol, without
+the patched llc (`a8w4_base` / `a8w4_bnum2`): Gluon 330.7 / 1158.7 → 284.0 / 1003.4 µs,
+net of the FlyDSL control −14.4 / −13.4%.
+
 ## Vendored dependencies
 
 Copied, not moved; the originals are untouched. Edits are limited to paths
