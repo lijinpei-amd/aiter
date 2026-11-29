@@ -145,7 +145,7 @@ def _drain_last_fused(
                 # so it overlaps the ni == 1 clusters still to come.
                 if require_constexpr(func_cfg.has_x_static_scale):
                     pane_acc = pane_acc * x_static_scale
-                if require_constexpr(func_cfg.has_bias and func_cfg.epilogue < 2):
+                if require_constexpr(func_cfg.applies_bias()):
                     pane_acc = pane_acc + bias_tiles[0][None, :]
                 if require_constexpr(func_cfg.epilogue == 0):
                     pane_acc = _swiglu_gate(

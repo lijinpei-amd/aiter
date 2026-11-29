@@ -404,7 +404,7 @@ class Schedule:
         if epilogue_groups is None:
             epilogue_groups = int(
                 bool(_v(layout.epilogue_inputs_via_lds))
-                and bool(_v(fc.has_gammas) or _v(fc.has_bias))
+                and bool(fc.applies_gammas() or fc.applies_bias())
             )
 
         def step_plan(kind, stage, phase):

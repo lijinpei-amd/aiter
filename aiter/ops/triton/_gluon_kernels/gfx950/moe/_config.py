@@ -108,6 +108,17 @@ class KernelFuncConfig:
         """Emitted columns per raw column. 2 for a gated activation, 1 otherwise."""
         return 2 if self.activation.value is not None else 1
 
+    # -- epilogue inputs --
+    @gluon.constexpr_function
+    def applies_bias(self):
+        """Whether the epilogue adds the bias. ``EpilogueMode.NOP`` drops it."""
+        return bool(self.has_bias.value) and self.epilogue.value != EpilogueMode.NOP
+
+    @gluon.constexpr_function
+    def applies_gammas(self):
+        """Whether the epilogue applies the gammas. ``EpilogueMode.NOP`` drops them."""
+        return bool(self.has_gammas.value) and self.epilogue.value != EpilogueMode.NOP
+
     # -- dtype accessors --
     #
     # Everything below is indexed by operand (0 = token / LHS, 1 = expert / RHS). The

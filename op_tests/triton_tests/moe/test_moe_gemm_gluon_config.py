@@ -1770,6 +1770,7 @@ def test_independent_buffer_schedule_without_scales(config, scheme, register_b, 
     _audit_buffer_schedule(tc, layout, minimum + 3, epilogue_groups=2)
     _assert_minimal_peel(_schedule(tc, layout, minimum), layout)
 
+
 _SILU = ActivationSpec(int(ActKind.SILU), 1.0, None, False)
 
 
@@ -1855,3 +1856,16 @@ def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
     for tile in (tuning, half):
         assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
         assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))
+
+
+@pytest.mark.parametrize(
+    "epilogue, groups", [(EpilogueMode.DEFAULT, 1), (EpilogueMode.NOP, 0)]
+)
+def test_epilogue_inputs_are_staged_only_when_the_epilogue_reads_them(epilogue, groups):
+    # EpilogueMode.NOP drops bias and gammas, so it has nothing to copy into LDS.
+    from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+
+    tuning = _gemm1_tuning(64, 4096, DtypeQuant.MXFP4, None, epilogue)
+    layout = KernelLayout(tuning)
+    assert conf._cval(layout.epilogue_inputs_via_lds)
+    assert _plain(Schedule(tuning, layout, 7168).epilogue_groups) == groups

@@ -367,6 +367,10 @@ barriers, and pointer dereferences for inputs whose arithmetic is disabled.
 
 **Suggested fix:** include the epilogue mode in the staging and group-count predicates.
 
+**Status (2026-11-24):** fixed. `KernelFuncConfig.applies_bias()` and
+`applies_gammas()` include the epilogue mode, and the staging, the epilogue arithmetic
+and `Schedule.epilogue_groups` use them.
+
 ### P3. Raw A payload and A-scale addressing repeat routing-table work
 
 **Evidence:** `_a_payload_hbm_offsets` gathers rows at `_offsets.py:75-100`.

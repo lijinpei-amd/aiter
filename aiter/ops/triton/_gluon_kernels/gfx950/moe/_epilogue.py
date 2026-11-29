@@ -63,11 +63,11 @@ def _stage_epilogue_inputs(
     """Prepare bias and gammas, staging them in LDS before the pipeline drain."""
     BM: gl.constexpr = tuning_cfg.BLOCK_M
     BN: gl.constexpr = tuning_cfg.BLOCK_N
-    if require_constexpr(func_cfg.has_bias):
+    if require_constexpr(func_cfg.applies_bias()):
         bias_hbm_base = bias_hbm_ptr + expt_id.to(gl.int64) * stride_bias_e
     else:
         bias_hbm_base: gl.constexpr = None
-    if require_constexpr(func_cfg.has_gammas):
+    if require_constexpr(func_cfg.applies_gammas()):
         gammas_hbm_ptr = rt.gammas + start_m
     else:
         gammas_hbm_ptr: gl.constexpr = None
@@ -95,7 +95,7 @@ def _stage_epilogue_inputs(
     # a whole number of elements per thread.
     EPI_T: gl.constexpr = layout.epilogue_threads
     EPI_LDS: gl.constexpr = layout.epilogue_inputs_via_lds
-    if require_constexpr(EPI_LDS and func_cfg.has_gammas):
+    if require_constexpr(EPI_LDS and func_cfg.applies_gammas()):
         gamma_lds_ptr = gl.allocate_shared_memory(
             gl.float32,
             layout.epilogue_gamma_shape,
@@ -103,7 +103,7 @@ def _stage_epilogue_inputs(
         )
     else:
         gamma_lds_ptr: gl.constexpr = None
-    if require_constexpr(EPI_LDS and func_cfg.has_bias):
+    if require_constexpr(EPI_LDS and func_cfg.applies_bias()):
         bias_lds_ptr = gl.allocate_shared_memory(
             gl.float32,
             layout.epilogue_bias_shape,
@@ -113,7 +113,7 @@ def _stage_epilogue_inputs(
         bias_lds_ptr: gl.constexpr = None
 
     if require_constexpr(EPI_LDS):
-        if require_constexpr(func_cfg.has_gammas):
+        if require_constexpr(func_cfg.applies_gammas()):
             g_offs = BM * block_id + gl.arange(
                 0,
                 EPI_T,
@@ -122,7 +122,7 @@ def _stage_epilogue_inputs(
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 gamma_lds_ptr, gammas_hbm_ptr, g_offs, mask=g_offs < M_e, other=0.0
             )
-        if require_constexpr(func_cfg.has_bias):
+        if require_constexpr(func_cfg.applies_bias()):
             COPIES: gl.constexpr = layout.epilogue_bias_copies
             CN: gl.constexpr = BN // COPIES
             for c in gl.static_range(COPIES):
@@ -165,7 +165,7 @@ def _epi_bias_tiles(bias_lds_ptr, bias_hbm_ptr, pid_n, N, func_cfg, tuning_cfg, 
     NN: gl.constexpr = layout.num_n_slots
     RFL: gl.constexpr = layout.dot_result_fragment_layout
     out = ()
-    if require_constexpr(func_cfg.has_bias):
+    if require_constexpr(func_cfg.applies_bias()):
         for hn in gl.static_range(NN):
             if require_constexpr(bias_lds_ptr is not None):
                 out = out + (
@@ -196,7 +196,7 @@ def _epi_gamma_tiles(
     SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
     NM: gl.constexpr = layout.num_m_slots
     out = ()
-    if require_constexpr(func_cfg.has_gammas and gamma_lds_ptr is None):
+    if require_constexpr(func_cfg.applies_gammas() and gamma_lds_ptr is None):
         for hm in gl.static_range(NM):
             hoffs = BM * block_id + hm * SLOT_M + gl.arange(0, SLOT_M)
             out = out + (gl.load(gammas_hbm_ptr + hoffs, mask=hoffs < M_e, other=0.0),)
@@ -387,7 +387,7 @@ def _epilogue_one_tile(
         if require_constexpr(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT):
             lin = lin * x_static_scale
 
-    if require_constexpr(func_cfg.has_bias and func_cfg.epilogue < 2):
+    if require_constexpr(func_cfg.applies_bias()):
         # fp32, expert indexed, over the RAW N axis (before the halving). Split: one
         # tile per side, so each accumulator takes its own.
         if require_constexpr(not GATE_PRE):
@@ -435,7 +435,7 @@ def _epilogue_one_tile(
         gl.static_assert(ARN == 1)
         out = sub
 
-    if require_constexpr(func_cfg.has_gammas and func_cfg.epilogue < 2):
+    if require_constexpr(func_cfg.applies_gammas()):
         if require_constexpr(gamma_lds_ptr is not None):
             # Only a ds_read: the global copy that filled this ran before the
             # drain. `out.type.layout` is the one way to name the post-swiglu
