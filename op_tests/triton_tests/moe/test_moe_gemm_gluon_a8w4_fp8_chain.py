@@ -195,3 +195,18 @@ def test_gemm2_reads_sorted_shuffled_scales(
     ref = gemm2(s_raw, False)
     got = gemm2(s_shf, True)
     assert torch.equal(got, ref), (got.float() - ref.float()).abs().max()
+
+
+def test_sorted_shuffled_scales_need_whole_32_row_stripes(device="cuda"):
+    """The sorted-shuffled scales are written in 32-row stripes. A routing block_m
+    of 16 with an odd block count would end in half a stripe and write past the
+    ``(n_blocks * block_m)``-row buffer, so the launch is refused."""
+    _skip_unless_gfx950()
+    rdata, gindx, _, x, xs, w, ws, bias = _gemm1_inputs(16, 4096, 4096, 256, 8, device)
+    assert rdata.block_m == 16
+    with pytest.raises(ValueError, match="32-row stripes"):
+        _fused(
+            (x, w, xs, ws, bias, rdata, gindx),
+            ACT_RECIPES[0],
+            scale_layout="sorted_shuffled",
+        )

@@ -1035,8 +1035,8 @@ def moe_gemm_gluon(
 ):
     """Launch the Gluon grouped GEMM into ``y`` (shape ``(1, M, N // ARN)``).
 
-    ``out_scale_sorted_shuffled``: with a fused MX output quant, write ``y_scales`` in
-    the sorted-shuffled layout gemm2 reads (OUT_SCALE_SORTED_SHUFFLED).
+    ``out_scale_sorted_shuffled``: with the fused MXFP8 output quant, write ``y_scales``
+    in the sorted-shuffled layout gemm2 reads (OUT_SCALE_SORTED_SHUFFLED).
     ``x_scales_sorted_shuffled``: ``x_scales`` is already in that layout (sorted rows,
     gather_indx=None); it is read as is.
 
@@ -1595,8 +1595,9 @@ def moe_gemm1_a8w4_mxfp8_out(
     ``scale_layout="sorted_shuffled"`` writes the scales the way gemm2 reads them with
     A_SCALE_SORTED_SHUFFLED instead (moe_sort_scales.cuh): rows at their padded routing
     position in ``routing_data.block_m`` blocks, one 256 B run per 32-row stripe and
-    K256. The buffer is ``(n_blocks * block_m, N/64)`` bytes and only the bytes of routed
-    rows are written: the rest (padding rows, unused blocks) is left uninitialised. GEMM2
+    K256, so ``block_m`` must be a multiple of 32 (else ``ValueError``). The buffer is
+    ``(n_blocks * block_m, N/64)`` bytes and only the bytes of routed rows are
+    written: the rest (padding rows, unused blocks) is left uninitialised. GEMM2
     reads a padding row's scales only for an output row it masks, and an MFMA row's
     scale touches that row alone, so nothing reads them into a result.
 
@@ -1609,11 +1610,18 @@ def moe_gemm1_a8w4_mxfp8_out(
     N = w.shape[-1]
     K = x.shape[-1]
     out_n = N // 2
-    y = torch.empty((1, M, out_n), dtype=torch.float8_e4m3fn, device=x.device)
     shuffled = scale_layout == "sorted_shuffled"
+    block_m = int(routing_data.block_m)
+    if shuffled and block_m % 32:
+        # A last block of 16 rows would end in half a stripe and write past the
+        # buffer. GEMM2 reads these scales only at block_m 32 and up.
+        raise ValueError(
+            "sorted-shuffled scales are written in 32-row stripes: routing "
+            f"block_m {block_m} must be a multiple of 32"
+        )
+    y = torch.empty((1, M, out_n), dtype=torch.float8_e4m3fn, device=x.device)
     if shuffled:
         assert out_n % 256 == 0, "sorted-shuffled scales pack K256 groups"
-        block_m = int(routing_data.block_m)
         rows = routing_data.n_blocks(M, block_m) * block_m
         y_scales = torch.empty(
             (rows, out_n // MX_GROUP_SIZE), dtype=torch.uint8, device=x.device
