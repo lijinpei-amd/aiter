@@ -71,7 +71,7 @@ from triton.experimental.gluon import language as gl
 from aiter.ops.triton._triton_kernels.moe.activations import _swiglu_gate
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid, remap_xcd
 
-from ._epilogue import _epi_bias_tiles, _epilogue_store, _stage_epilogue_inputs
+from ._epilogue import _EpilogueOutputs, _epilogue_store, _stage_epilogue_inputs
 from ._lang import require_constexpr
 from ._lds import LDSManager
 from ._mfma import _maybe_block_dot
@@ -116,7 +116,7 @@ def _drain_last_fused(
     exp2/rcp retire under them.
 
     Returns the accumulator tuple with each ``ni == 0`` pane replaced by
-    ``silu(bias + acc)`` -- the same value :func:`_epilogue_one_tile` would have
+    ``silu(bias + acc)`` -- the same value :func:`_epilogue_pane` would have
     computed, which is why it takes ``GATE_PRE`` to skip recomputing it.
     """
     tc: gl.constexpr = pc.tuning_cfg
@@ -147,7 +147,7 @@ def _drain_last_fused(
                     pane_acc = pane_acc * x_static_scale
                 if require_constexpr(func_cfg.applies_bias()):
                     pane_acc = pane_acc + bias_tiles[0][None, :]
-                if require_constexpr(func_cfg.epilogue == 0):
+                if require_constexpr(func_cfg.applies_activation()):
                     pane_acc = _swiglu_gate(
                         pane_acc, act.alpha, act.limit, tc.ACT_FAST_RCP
                     )
@@ -443,15 +443,7 @@ def _moe_gemm_tile(
         acc = _drain_last_fused(
             pc,
             regs,
-            _epi_bias_tiles(
-                epi.bias_lds_ptr,
-                epi.bias_hbm_base,
-                pid_n,
-                N,
-                func_cfg,
-                tuning_cfg,
-                layout,
-            ),
+            epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout),
             x_static_scale,
             func_cfg,
             tuning_cfg,
@@ -469,22 +461,22 @@ def _moe_gemm_tile(
         ys_hbm_ptr = res.scale_ptr + start_m.to(gl.int64) * res.scale_stride_m
     else:
         ys_hbm_ptr: gl.constexpr = None
-    _epilogue_store(
-        acc,
+    out = _EpilogueOutputs(
         y_hbm_ptr,
         res.stride_m,
         res.stride_n,
         ys_hbm_ptr,
         res.scale_stride_m,
         res.scale_stride_n,
-        epi.bias_hbm_base,
+    )
+    _epilogue_store(
+        acc,
+        out,
+        epi,
         block_id,
         pid_n,
         N,
         M_e,
-        epi.gammas_hbm_ptr,
-        epi.gamma_lds_ptr,
-        epi.bias_lds_ptr,
         x_static_scale,
         func_cfg,
         tuning_cfg,

@@ -646,3 +646,13 @@ scale path although an instance exists. No benchmarked shape is affected (all us
   `mxfp4_moe_sort_internal_is_supported`, and call it instead of the set.
 - Check: `op_tests/triton_tests/moe/test_moe_gemm_gluon_isa.py` still passes, and the
   T2d asm hashes stay the same.
+
+## Replace `load_shared_relaxed` when the Triton pin has #12478
+
+Priority: low. `_epilogue.py::_epi_flush_staged` reads the staged MXFP4 output with
+`gl.amd.cdna4.async_copy.load_shared_relaxed`. In the pinned Triton (3.9.0,
+`fc8d31a5`) this read gets the `syncedViaAsyncWait` mark, so the compiler adds no wait
+for it, and `test_moe_gemm_gluon_epilogue.py` checks the mark. Triton #12478 makes the
+function a deprecated alias of `smem.load(layout)`. When the pin has #12478, change
+the reads to `.load(layout)` and remove the mark check. Then compare the T2b and T2d
+assembly to find a wait or barrier that the change adds.

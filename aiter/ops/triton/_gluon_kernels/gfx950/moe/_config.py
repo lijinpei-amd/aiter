@@ -108,6 +108,15 @@ class KernelFuncConfig:
         """Emitted columns per raw column. 2 for a gated activation, 1 otherwise."""
         return 2 if self.activation.value is not None else 1
 
+    @gluon.constexpr_function
+    def applies_activation(self):
+        """Whether the epilogue applies the activation. The ablation modes keep only the
+        gate * linear reduction."""
+        return (
+            self.activation.value is not None
+            and self.epilogue.value == EpilogueMode.DEFAULT
+        )
+
     # -- epilogue inputs --
     @gluon.constexpr_function
     def applies_bias(self):

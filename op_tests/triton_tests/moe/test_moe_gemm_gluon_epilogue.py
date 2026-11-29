@@ -14,8 +14,8 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelTuningConfig,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._epilogue import (
-    _epi_block_flush,
-    _epi_stage_flush,
+    _epi_flush_staged,
+    _EpilogueOutputs,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import constexpr_fields
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
@@ -80,13 +80,13 @@ def _epilogue_config(split, num_warps):
 @gluon.jit
 def _staging_bytes(block_id, pid_n, mi, ni, epoch, layout):
     RFL: gl.constexpr = layout.dot_result_fragment_layout
-    OUT_N: gl.constexpr = layout.output_n_slot
-    REDUCTION: gl.constexpr = 128 // OUT_N
+    OUT_SLOT_N: gl.constexpr = layout.output_n_slot
+    REDUCTION: gl.constexpr = 128 // OUT_SLOT_N
     rows = block_id * 128 + mi * 64 + gl.arange(
         0, 64, layout=gl.SliceLayout(1, RFL)
     )
     cols = gl.arange(0, 128, layout=gl.SliceLayout(0, RFL))
-    out_n = pid_n * 128 + ni * OUT_N + cols // REDUCTION
+    out_n = pid_n * 128 + ni * OUT_SLOT_N + cols // REDUCTION
     payload = (rows[:, None] * 17 + out_n[None, :] // 2 * 13 + epoch * 29).to(
         gl.uint8
     )
@@ -95,8 +95,8 @@ def _staging_bytes(block_id, pid_n, mi, ni, epoch, layout):
     )
     # Collapse identical codes to the payload/scale shapes using the accumulator layout.
     return (
-        gl.max(payload.reshape(64, OUT_N // 2, REDUCTION * 2), 2).to(gl.uint8),
-        gl.max(scales.reshape(64, OUT_N // 32, REDUCTION * 32), 2).to(gl.uint8),
+        gl.max(payload.reshape(64, OUT_SLOT_N // 2, REDUCTION * 2), 2).to(gl.uint8),
+        gl.max(scales.reshape(64, OUT_SLOT_N // 32, REDUCTION * 32), 2).to(gl.uint8),
     )
 
 
@@ -116,6 +116,7 @@ def _epilogue_probe(
     SH: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     block_id = gl.program_id(0)
     pid_n = gl.program_id(1)
+    out = _EpilogueOutputs(payload_ptr, N // 4, 1, scale_ptr, N // 64, 1)
     if func.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT:
         payload_smem = gl.allocate_shared_memory(gl.uint8, [128, 64], SH)
         scale_smem = gl.allocate_shared_memory(gl.uint8, [128, 4], SH)
@@ -123,10 +124,9 @@ def _epilogue_probe(
             payload, scales = _staging_bytes(block_id, pid_n, mi, 0, epoch, layout)
             payload_smem.slice(mi * 64, 64).store(payload)
             scale_smem.slice(mi * 64, 64).store(scales)
-        _epi_block_flush(
-            payload_smem, scale_smem,
-            payload_ptr, N // 4, 1, scale_ptr, N // 64, 1,
-            block_id, pid_n, M, func, tuning, layout,
+        gl.barrier()
+        _epi_flush_staged(
+            payload_smem, scale_smem, 128, 0, 0, pid_n, out, block_id, M, tuning, layout
         )
     else:
         payload_0 = gl.allocate_shared_memory(gl.uint8, [64, 32], SH)
@@ -135,12 +135,11 @@ def _epilogue_probe(
         scale_1 = gl.allocate_shared_memory(gl.uint8, [64, 2], SH)
         for tile in gl.static_range(4):
             if tile > 0:
-                _epi_stage_flush(
+                _epi_flush_staged(
                     payload_1 if (tile - 1) % 2 else payload_0,
                     scale_1 if (tile - 1) % 2 else scale_0,
-                    (tile - 1) // 2, (tile - 1) % 2,
-                    payload_ptr, N // 4, 1, scale_ptr, N // 64, 1,
-                    block_id, pid_n, M, func, tuning, layout,
+                    64, (tile - 1) // 2, (tile - 1) % 2,
+                    pid_n, out, block_id, M, tuning, layout,
                 )
             payload, scales = _staging_bytes(
                 block_id, pid_n, tile // 2, tile % 2, epoch, layout
@@ -148,10 +147,8 @@ def _epilogue_probe(
             (payload_1 if tile % 2 else payload_0).store(payload)
             (scale_1 if tile % 2 else scale_0).store(scales)
             gl.barrier()
-        _epi_stage_flush(
-            payload_1, scale_1, 1, 1,
-            payload_ptr, N // 4, 1, scale_ptr, N // 64, 1,
-            block_id, pid_n, M, func, tuning, layout,
+        _epi_flush_staged(
+            payload_1, scale_1, 64, 1, 1, pid_n, out, block_id, M, tuning, layout
         )
 
 
