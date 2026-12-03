@@ -11,9 +11,7 @@ import torch
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
-    ActKind,
     DtypeQuant,
-    ScaleSwizzle,
 )
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -205,7 +203,7 @@ def _mx8_config(block_k, a_shuffled, b_shuffled):
             False,
             True,
             False,
-            ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+            ActivationSpec(1.0, None, False),
             None,
             None,
         )[4],
@@ -269,8 +267,6 @@ def _a_sorter(available, monkeypatch):
 def _assert_b_scales(args, ws, cdna4):
     tuning = conf._cval(args["CFG_TUNING"])
     assert tuning.B_SCALE_SHUFFLED is cdna4
-    swizzle = ScaleSwizzle.CDNA4_SCALE if cdna4 else ScaleSwizzle.NONE
-    assert conf._cval(args["B_SCALE_SWIZZLE"]) == swizzle
     if cdna4:
         tile = ws.transpose(-1, -2)
         assert args["b_scale_ptr"].data_ptr() == ws.data_ptr()
@@ -560,8 +556,6 @@ def test_k128_scale_layouts_are_independent(a_available, cdna4, monkeypatch):
     _assert_b_scales(args, ws, cdna4=cdna4)
     tuning = conf._cval(args["CFG_TUNING"])
     assert tuning.A_SCALE_SORTED_SHUFFLED is a_available
-    a_swizzle = ScaleSwizzle.SORTED_SHUFFLED if a_available else ScaleSwizzle.NONE
-    assert conf._cval(args["A_SCALE_SWIZZLE"]) == a_swizzle
     assert args["a_scale_ptr"] is (packed_a if a_available else case.xs)
 
 
@@ -595,7 +589,7 @@ def test_k128_caller_shuffled_a_with_raw_b_runs(monkeypatch):
         config=_mx8_config(128, True, False),
         x_scales_sorted_shuffled=True,
     )
-    assert conf._cval(captured["A_SCALE_SWIZZLE"]) == ScaleSwizzle.SORTED_SHUFFLED
+    assert conf._cval(captured["CFG_TUNING"]).A_SCALE_SORTED_SHUFFLED is True
     _assert_b_scales(captured, case.ws, cdna4=False)
     monkeypatch.setattr(host, "get_arch", lambda: "gfx950")
     entry = _mx8_config(128, True, False)
@@ -688,7 +682,7 @@ def _k512_entry():
             False,
             True,
             False,
-            ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+            ActivationSpec(1.0, None, False),
             None,
             None,
         )[4],

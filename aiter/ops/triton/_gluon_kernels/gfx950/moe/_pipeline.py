@@ -7,6 +7,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
+from aiter.ops.triton._triton_kernels.moe.activations import _swiglu_gate
 from aiter.ops.triton.utils.common_utils import strip_annotate
 
 from ._config import KernelFuncConfig, KernelTuningConfig
@@ -30,11 +31,13 @@ from ._types import (
     Component,
     CompSlot,
     Pane,
+    WeightGuHbmLayout,
 )
 
 _SG_MFMA: gl.constexpr = gl.constexpr(8)
 _SG_DS_READ: gl.constexpr = gl.constexpr(256)
 _SG_VMEM: gl.constexpr = gl.constexpr(16)
+_WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
 
 
 @gluon.jit
@@ -151,14 +154,6 @@ class _PipelineRegFragments:
 
 
 @gluon.jit
-def _take_reg_pairs(payload, scale, LO: gl.constexpr, N: gl.constexpr):
-    out = ()
-    for i in gl.static_range(N):
-        out = out + (payload[LO + i], scale[LO + i])
-    return out
-
-
-@gluon.jit
 def _index(
     sched,
     ds_read_tile,
@@ -207,88 +202,132 @@ def _rotate(queue, SHIFT: gl.constexpr):
 
 @gluon.jit
 def _rotate_buffers(buffers, sched, layout, PHASE: gl.constexpr = 0):
-    mk: gl.constexpr = layout.num_k_slots
     if require_constexpr(sched.ds_reads_at_phase(A_SCALE, PHASE + 1)):
         a_scale = _rotate(
-            buffers[2], layout.num_m_slots * mk * sched.steps_per_buffer(A_SCALE)
+            buffers[2], layout.num_m_slots * sched.steps_per_buffer(A_SCALE)
         )
     else:
         a_scale = buffers[2]
     if require_constexpr(sched.ds_reads_at_phase(B_SCALE, PHASE + 1)):
         b_scale = _rotate(
-            buffers[3], layout.num_n_slots * mk * sched.steps_per_buffer(B_SCALE)
+            buffers[3], layout.num_n_slots * sched.steps_per_buffer(B_SCALE)
         )
     else:
         b_scale = buffers[3]
     return (
-        _rotate(buffers[0], layout.num_m_slots * mk),
-        _rotate(buffers[1], layout.num_n_slots * mk),
+        _rotate(buffers[0], layout.num_m_slots),
+        _rotate(buffers[1], layout.num_n_slots),
         a_scale,
         b_scale,
     )
 
 
 @gluon.jit
-def _init_buffers(pc):
-    tc: gl.constexpr = pc.tuning_cfg
+def _init_ring(pc, component):
     layout: gl.constexpr = pc.layout
     sched: gl.constexpr = pc.schedule
-    a, b, a_scale, b_scale = (), (), (), ()
-    if require_constexpr(layout.component_in_reg(A_PAYLOAD)):
-        for _ in gl.static_range(
-            tc.num_buffers(0) * layout.num_m_slots * layout.num_k_slots
-        ):
-            a += (
-                gl.zeros(
-                    layout.fragment_shape_slot(0, False),
-                    pc.func_cfg.operand_elem_ty(0),
-                    layout.fragment_layout(0, False),
-                ),
-            )
-    if require_constexpr(layout.component_in_reg(B_PAYLOAD)):
-        for _ in gl.static_range(
-            tc.num_buffers(1) * layout.num_n_slots * layout.num_k_slots
-        ):
-            b += (
-                gl.zeros(
-                    layout.fragment_shape_slot(1, False),
-                    pc.func_cfg.operand_elem_ty(1),
-                    layout.fragment_layout(1, False),
-                ),
-            )
+    op: gl.constexpr = component.operand_index
+    is_scale: gl.constexpr = component.is_scale
+    ring = ()
     if require_constexpr(
-        sched.component_present(A_SCALE) and layout.component_in_reg(A_SCALE)
+        sched.component_present(component) and layout.component_in_reg(component)
     ):
+        ty: gl.constexpr = (
+            layout.scale_fragment_dtype(op)
+            if is_scale
+            else pc.func_cfg.operand_elem_ty(op)
+        )
         for _ in gl.static_range(
-            tc.num_buffers(0, True)
-            * layout.num_m_slots
-            * layout.num_k_slots
-            * sched.steps_per_buffer(A_SCALE)
+            sched.num_buffers(component)
+            * layout.num_slots(op)
+            * sched.steps_per_buffer(component)
         ):
-            a_scale += (
+            ring += (
                 gl.zeros(
-                    layout.fragment_shape_slot(0, True),
-                    layout.scale_fragment_dtype(0),
-                    layout.fragment_layout(0, True),
+                    layout.fragment_shape_slot(op, is_scale),
+                    ty,
+                    layout.fragment_layout(op, is_scale),
                 ),
             )
-    if require_constexpr(
-        sched.component_present(B_SCALE) and layout.component_in_reg(B_SCALE)
-    ):
-        for _ in gl.static_range(
-            tc.num_buffers(1, True)
-            * layout.num_n_slots
-            * layout.num_k_slots
-            * sched.steps_per_buffer(B_SCALE)
-        ):
-            b_scale += (
-                gl.zeros(
-                    layout.fragment_shape_slot(1, True),
-                    layout.scale_fragment_dtype(1),
-                    layout.fragment_layout(1, True),
-                ),
+    return ring
+
+
+@gluon.jit
+def _init_buffers(pc):
+    return (
+        _init_ring(pc, A_PAYLOAD),
+        _init_ring(pc, B_PAYLOAD),
+        _init_ring(pc, A_SCALE),
+        _init_ring(pc, B_SCALE),
+    )
+
+
+@gluon.jit
+def _load_comp(
+    pc,
+    ptrs,
+    ring,
+    ds_read_tile,
+    STEP: gl.constexpr,
+    component,
+    slot: gl.constexpr,
+):
+    if require_constexpr(slot is not None):
+        layout: gl.constexpr = pc.layout
+        sched: gl.constexpr = pc.schedule
+        op: gl.constexpr = component.operand_index
+        is_scale: gl.constexpr = component.is_scale
+        offset_step: gl.constexpr = sched.ki(STEP) if sched.soff_unroll(STEP) else 0
+        if require_constexpr(is_scale):
+            ptr = ptrs.a_scale_hbm_ptr if op == 0 else ptrs.b_scale_hbm_ptr
+            offs = (
+                pc.a_scale_hbm_offs[slot] if op == 0 else pc.b_scale_hbm_offs[slot]
             )
-    return a, b, a_scale, b_scale
+            stride_k: gl.constexpr = (
+                pc.a_scale_stride_k if op == 0 else pc.b_scale_stride_k
+            )
+            soff: gl.constexpr = (
+                sched.scale_soff_steps(component, offset_step) * pc.s_step * stride_k
+                if offset_step and pc.func_cfg.has_scale(op)
+                else 0
+            )
+        else:
+            ptr = ptrs.a_hbm_ptr if op == 0 else ptrs.b_hbm_ptr
+            offs = pc.a_hbm_offs[slot] if op == 0 else pc.b_hbm_offs[slot]
+            hbm_step: gl.constexpr = pc.a_step if op == 0 else pc.b_step
+            soff: gl.constexpr = (
+                offset_step
+                * hbm_step
+                * (pc.func_cfg.operand_elem_ty(op).primitive_bitwidth // 8)
+            )
+        if require_constexpr(layout.component_via_lds(component)):
+            buf = _index(sched, ds_read_tile, STEP, component, True)
+            if require_constexpr(is_scale):
+                pc.lds_ptrs.buffer_load_scale(op, True, buf, slot, ptr, offs, soff)
+            else:
+                pc.lds_ptrs.buffer_load_payload(op, True, buf, slot, ptr, offs, soff)
+            if require_constexpr(sched.commit_per_copy):
+                pc.lds_ptrs.commit_buffer_load()
+        else:
+            if require_constexpr(is_scale):
+                fragments = pc.lds_ptrs.buffer_load_scale(
+                    op, False, None, slot, ptr, offs, soff
+                )
+            else:
+                fragments = pc.lds_ptrs.buffer_load_payload(
+                    op, False, None, slot, ptr, offs, soff
+                )
+            ring = _replace_fragments(
+                ring,
+                fragments,
+                (
+                    sched.register_index(STEP, component, True)
+                    * layout.num_slots(op)
+                    + slot
+                )
+                * sched.steps_per_buffer(component),
+            )
+    return ring
 
 
 @gluon.jit
@@ -304,149 +343,13 @@ def _buffer_load_pane(
 ):
     layout: gl.constexpr = pc.layout
     sched: gl.constexpr = pc.schedule
-    nm: gl.constexpr = layout.num_m_slots
-    nn: gl.constexpr = layout.num_n_slots
-    pane_index: gl.constexpr = Pane(mi, ni).linear_index(nm)
+    pane_index: gl.constexpr = Pane(mi, ni).linear_index(layout.num_m_slots)
     ops: gl.constexpr = sched.issued(STEP, pane_index)
-    mk: gl.constexpr = layout.num_k_slots
-    offset_step: gl.constexpr = sched.ki(STEP) if sched.soff_unroll(STEP) else 0
-    a_soff: gl.constexpr = (
-        offset_step
-        * pc.a_step
-        * (pc.func_cfg.operand_elem_ty(0).primitive_bitwidth // 8)
-    )
-    b_soff: gl.constexpr = (
-        offset_step
-        * pc.b_step
-        * (pc.func_cfg.operand_elem_ty(1).primitive_bitwidth // 8)
-    )
-    as_soff: gl.constexpr = (
-        sched.scale_soff_steps(A_SCALE, offset_step) * pc.s_step * pc.a_scale_stride_k
-        if offset_step and pc.func_cfg.has_scale(0)
-        else 0
-    )
-    bs_soff: gl.constexpr = (
-        sched.scale_soff_steps(B_SCALE, offset_step) * pc.s_step * pc.b_scale_stride_k
-        if offset_step and pc.func_cfg.has_scale(1)
-        else 0
-    )
     a, b, a_scale, b_scale = buffers
-    if require_constexpr(ops[0] is not None):
-        if require_constexpr(layout.component_via_lds(A_PAYLOAD)):
-            pc.lds_ptrs.buffer_load_payload(
-                0,
-                True,
-                _index(sched, ds_read_tile, STEP, A_PAYLOAD, True),
-                ops[0],
-                ptrs.a_hbm_ptr,
-                pc.a_hbm_offs[ops[0]],
-                a_soff,
-            )
-            if require_constexpr(sched.commit_per_copy):
-                pc.lds_ptrs.commit_buffer_load()
-        else:
-            fragments = pc.lds_ptrs.buffer_load_payload(
-                0,
-                False,
-                None,
-                ops[0],
-                ptrs.a_hbm_ptr,
-                pc.a_hbm_offs[ops[0]],
-                a_soff,
-            )
-            a = _replace_fragments(
-                a,
-                fragments,
-                (sched.register_index(STEP, A_PAYLOAD, True) * nm + ops[0]) * mk,
-            )
-    if require_constexpr(ops[1] is not None):
-        if require_constexpr(layout.component_via_lds(A_SCALE)):
-            pc.lds_ptrs.buffer_load_scale(
-                0,
-                True,
-                _index(sched, ds_read_tile, STEP, A_SCALE, True),
-                ops[1],
-                ptrs.a_scale_hbm_ptr,
-                pc.a_scale_hbm_offs[ops[1]],
-                as_soff,
-            )
-            if require_constexpr(sched.commit_per_copy):
-                pc.lds_ptrs.commit_buffer_load()
-        else:
-            fragments = pc.lds_ptrs.buffer_load_scale(
-                0,
-                False,
-                None,
-                ops[1],
-                ptrs.a_scale_hbm_ptr,
-                pc.a_scale_hbm_offs[ops[1]],
-                as_soff,
-            )
-            a_scale = _replace_fragments(
-                a_scale,
-                fragments,
-                (sched.register_index(STEP, A_SCALE, True) * nm + ops[1])
-                * mk
-                * sched.steps_per_buffer(A_SCALE),
-            )
-    if require_constexpr(ops[2] is not None):
-        if require_constexpr(layout.component_in_reg(B_PAYLOAD)):
-            fragments = pc.lds_ptrs.buffer_load_payload(
-                1,
-                False,
-                None,
-                ops[2],
-                ptrs.b_hbm_ptr,
-                pc.b_hbm_offs[ops[2]],
-                b_soff,
-            )
-            b = _replace_fragments(
-                b,
-                fragments,
-                (sched.register_index(STEP, B_PAYLOAD, True) * nn + ops[2]) * mk,
-            )
-        else:
-            pc.lds_ptrs.buffer_load_payload(
-                1,
-                True,
-                _index(sched, ds_read_tile, STEP, B_PAYLOAD, True),
-                ops[2],
-                ptrs.b_hbm_ptr,
-                pc.b_hbm_offs[ops[2]],
-                b_soff,
-            )
-            if require_constexpr(sched.commit_per_copy):
-                pc.lds_ptrs.commit_buffer_load()
-    if require_constexpr(ops[3] is not None):
-        if require_constexpr(layout.component_via_lds(B_SCALE)):
-            pc.lds_ptrs.buffer_load_scale(
-                1,
-                True,
-                _index(sched, ds_read_tile, STEP, B_SCALE, True),
-                ops[3],
-                ptrs.b_scale_hbm_ptr,
-                pc.b_scale_hbm_offs[ops[3]],
-                bs_soff,
-            )
-            if require_constexpr(sched.commit_per_copy):
-                pc.lds_ptrs.commit_buffer_load()
-        else:
-            fragments = pc.lds_ptrs.buffer_load_scale(
-                1,
-                False,
-                None,
-                ops[3],
-                ptrs.b_scale_hbm_ptr,
-                pc.b_scale_hbm_offs[ops[3]],
-                bs_soff,
-            )
-            b_scale = _replace_fragments(
-                b_scale,
-                fragments,
-                (sched.register_index(STEP, B_SCALE, True) * nn + ops[3])
-                * mk
-                * sched.steps_per_buffer(B_SCALE),
-            )
+    a = _load_comp(pc, ptrs, a, ds_read_tile, STEP, A_PAYLOAD, ops[0])
+    a_scale = _load_comp(pc, ptrs, a_scale, ds_read_tile, STEP, A_SCALE, ops[1])
+    b = _load_comp(pc, ptrs, b, ds_read_tile, STEP, B_PAYLOAD, ops[2])
+    b_scale = _load_comp(pc, ptrs, b_scale, ds_read_tile, STEP, B_SCALE, ops[3])
     if require_constexpr(
         (
             sched.commit_per_pane
@@ -506,21 +409,15 @@ def _ds_read_payload(
     slot: gl.constexpr,
     operand: gl.constexpr,
 ):
-    layout: gl.constexpr = pc.layout
     sched: gl.constexpr = pc.schedule
     component: gl.constexpr = Component(operand, False)
-    frags = ()
-    for k in gl.static_range(layout.num_k_slots):
-        payload, _ = pc.lds_ptrs.ds_read_frag(
+    return (
+        pc.lds_ptrs.ds_read_payload(
             operand,
             _index(sched, ds_read_tile, STEP, component, False),
             slot,
-            k,
-            READ_PAYLOAD=True,
-            READ_SCALE=False,
-        )
-        frags += (payload,)
-    return frags
+        ),
+    )
 
 
 @gluon.jit
@@ -541,6 +438,31 @@ def _ds_read_scale(
 
 
 @gluon.jit
+def _ds_read_comp(
+    pc,
+    ds_read_tile,
+    STEP: gl.constexpr,
+    pane_index: gl.constexpr,
+    component,
+    MFMA: gl.constexpr,
+):
+    sched: gl.constexpr = pc.schedule
+    slot: gl.constexpr = sched.ds_read_slot(pane_index, component)
+    frags = ()
+    if require_constexpr(
+        slot is not None
+        and sched.ds_reads(STEP, component)
+        and sched.ds_read_in_mfma(CompSlot(component, slot)) == MFMA
+    ):
+        op: gl.constexpr = component.operand_index
+        if require_constexpr(component.is_scale):
+            frags = _ds_read_scale(pc, ds_read_tile, STEP, slot, op)
+        else:
+            frags = _ds_read_payload(pc, ds_read_tile, STEP, slot, op)
+    return frags
+
+
+@gluon.jit
 def _ds_read_pane(
     pc,
     ds_read_tile,
@@ -549,34 +471,11 @@ def _ds_read_pane(
     ni: gl.constexpr,
     MFMA: gl.constexpr,
 ):
-    layout: gl.constexpr = pc.layout
-    sched: gl.constexpr = pc.schedule
-    pane_index: gl.constexpr = Pane(mi, ni).linear_index(layout.num_m_slots)
-    at: gl.constexpr = sched.ds_read_slot(pane_index, A_PAYLOAD)
-    ast: gl.constexpr = sched.ds_read_slot(pane_index, A_SCALE)
-    bt: gl.constexpr = sched.ds_read_slot(pane_index, B_PAYLOAD)
-    bst: gl.constexpr = sched.ds_read_slot(pane_index, B_SCALE)
-    a, b, a_scale, b_scale = (), (), (), ()
-    if require_constexpr(
-        at is not None and sched.ds_read_in_mfma(CompSlot(A_PAYLOAD, at)) == MFMA
-    ):
-        a = _ds_read_payload(pc, ds_read_tile, STEP, at, 0)
-    if require_constexpr(
-        ast is not None
-        and sched.ds_reads(STEP, A_SCALE)
-        and sched.ds_read_in_mfma(CompSlot(A_SCALE, ast)) == MFMA
-    ):
-        a_scale = _ds_read_scale(pc, ds_read_tile, STEP, ast, 0)
-    if require_constexpr(
-        bt is not None and sched.ds_read_in_mfma(CompSlot(B_PAYLOAD, bt)) == MFMA
-    ):
-        b = _ds_read_payload(pc, ds_read_tile, STEP, bt, 1)
-    if require_constexpr(
-        bst is not None
-        and sched.ds_reads(STEP, B_SCALE)
-        and sched.ds_read_in_mfma(CompSlot(B_SCALE, bst)) == MFMA
-    ):
-        b_scale = _ds_read_scale(pc, ds_read_tile, STEP, bst, 1)
+    pane_index: gl.constexpr = Pane(mi, ni).linear_index(pc.layout.num_m_slots)
+    a = _ds_read_comp(pc, ds_read_tile, STEP, pane_index, A_PAYLOAD, MFMA)
+    a_scale = _ds_read_comp(pc, ds_read_tile, STEP, pane_index, A_SCALE, MFMA)
+    b = _ds_read_comp(pc, ds_read_tile, STEP, pane_index, B_PAYLOAD, MFMA)
+    b_scale = _ds_read_comp(pc, ds_read_tile, STEP, pane_index, B_SCALE, MFMA)
     return a, b, a_scale, b_scale
 
 
@@ -596,7 +495,6 @@ def _take_operand_pairs(
     # An LDS component's fragments come from its DS reads, `payload` / `scale`; a
     # register component's straight from its ring, buffer PAYLOAD_BUFFER /
     # SCALE_BUFFER of `buffers`.
-    mk: gl.constexpr = layout.num_k_slots
     num_slots: gl.constexpr = layout.num_slots(operand)
     r: gl.constexpr = layout.scale_slot_span[operand][1]
     has_scale: gl.constexpr = tc.func_cfg.has_scale(operand)
@@ -604,22 +502,17 @@ def _take_operand_pairs(
     scale_in_reg: gl.constexpr = has_scale and layout.component_in_reg(
         Component(operand, True)
     )
-    out = ()
-    for k in gl.static_range(mk):
-        if require_constexpr(payload_in_reg):
-            p = buffers[operand][(PAYLOAD_BUFFER * num_slots + slot) * mk + k]
-        else:
-            p = payload[slot * mk + k]
-        if require_constexpr(not has_scale):
-            s = p
-        elif require_constexpr(scale_in_reg):
-            s = buffers[operand + 2][
-                ((SCALE_BUFFER * num_slots + slot) * r + PHASE % r) * mk + k
-            ]
-        else:
-            s = scale[(slot * r + PHASE % r) * mk + k]
-        out += (p, s)
-    return out
+    if require_constexpr(payload_in_reg):
+        p = buffers[operand][PAYLOAD_BUFFER * num_slots + slot]
+    else:
+        p = payload[slot]
+    if require_constexpr(not has_scale):
+        s = p
+    elif require_constexpr(scale_in_reg):
+        s = buffers[operand + 2][(SCALE_BUFFER * num_slots + slot) * r + PHASE % r]
+    else:
+        s = scale[slot * r + PHASE % r]
+    return (p, s)
 
 
 @gluon.jit
@@ -636,7 +529,6 @@ def _step_live(pc, ptrs, buffers, regs, step, STEP: gl.constexpr):
     region: gl.constexpr = pick_stage(warp)
     nm: gl.constexpr = layout.num_m_slots
     nn: gl.constexpr = layout.num_n_slots
-    mk: gl.constexpr = layout.num_k_slots
     a, b, acc = (), (), ()
     a_scale = () if sched.ds_reads(STEP, A_SCALE) else regs.a_scale
     b_scale = () if sched.ds_reads(STEP, B_SCALE) else regs.b_scale
@@ -663,16 +555,15 @@ def _step_live(pc, ptrs, buffers, regs, step, STEP: gl.constexpr):
             with region("mem"):
                 am, bm, asm, bsm = _ds_read_pane(pc, ds_read_tile, STEP, mi, ni, False)
                 buffers = _buffer_load_pane(
-                    pc, ptrs, buffers, ds_read_tile, STEP, mi, ni, MARK_TILE=False
+                    pc,
+                    ptrs,
+                    buffers,
+                    ds_read_tile,
+                    STEP,
+                    mi,
+                    ni,
+                    MARK_TILE=not sched.tile_commit_after_mfma,
                 )
-                if require_constexpr(
-                    sched.commit_per_tile
-                    and not sched.tile_commit_after_mfma
-                    and mi == nm - 1
-                    and ni == nn - 1
-                    and sched.closes_group(STEP, Pane(mi, ni).linear_index(nm))
-                ):
-                    pc.lds_ptrs.commit_buffer_load()
             with region("mfma"):
                 if require_constexpr(DOT):
                     dot_a = _take_operand_pairs(
@@ -705,7 +596,6 @@ def _step_live(pc, ptrs, buffers, regs, step, STEP: gl.constexpr):
                     dot_a,
                     dot_b,
                     regs.acc[Pane(mi, ni).linear_index(nm)],
-                    mk,
                     pc.func_cfg,
                     tc,
                     layout,
@@ -753,10 +643,6 @@ _step = _step_live
 def _run_buffered_pipeline(pc, ptrs, NUM_K):
     layout: gl.constexpr = pc.layout
     sched: gl.constexpr = pc.schedule
-    gl.static_assert(
-        layout.num_prefetch_k_slots == layout.num_k_slots,
-        "the pipeline requires VGPR_PREFETCH_K == BLOCK_K",
-    )
     depth: gl.constexpr = sched.depth
     unroll: gl.constexpr = sched.unroll
     peeled: gl.constexpr = sched.peeled
@@ -829,9 +715,35 @@ def _run_buffered_pipeline(pc, ptrs, NUM_K):
 
 
 @gluon.jit
-def _drain_buffered_pipeline(pc, ptrs, buffers, regs, NUM_K):
+def _final_operand(pc, buffers, regs, operand: gl.constexpr):
     tc: gl.constexpr = pc.tuning_cfg
     layout: gl.constexpr = pc.layout
+    sched: gl.constexpr = pc.schedule
+    payload_buf: gl.constexpr = sched.final_register_index(Component(operand, False))
+    scale_buf: gl.constexpr = sched.final_register_index(Component(operand, True))
+    in_payload = regs.a_payload if operand == 0 else regs.b_payload
+    in_scale = regs.a_scale if operand == 0 else regs.b_scale
+    out_payload, out_scale = (), ()
+    for slot in gl.static_range(layout.num_slots(operand)):
+        pairs = _take_operand_pairs(
+            in_payload,
+            in_scale,
+            buffers,
+            tc,
+            layout,
+            operand,
+            slot,
+            sched.num_k - 1,
+            payload_buf,
+            scale_buf,
+        )
+        out_payload += (pairs[0],)
+        out_scale += (pairs[1],)
+    return out_payload, out_scale
+
+
+@gluon.jit
+def _drain_buffered_pipeline(pc, ptrs, buffers, regs, NUM_K):
     sched: gl.constexpr = pc.schedule
     main = NUM_K - sched.depth
     if require_constexpr(sched.static_drain):
@@ -857,75 +769,58 @@ def _drain_buffered_pipeline(pc, ptrs, buffers, regs, NUM_K):
                 main + j,
                 sched.drain_step(0, j),
             )
-    # The final MFMA's operands, one (payload, scale) pair per K slot of each slot.
-    a_buffer: gl.constexpr = sched.final_register_index(A_PAYLOAD)
-    a_scale_buffer: gl.constexpr = sched.final_register_index(A_SCALE)
-    b_buffer: gl.constexpr = sched.final_register_index(B_PAYLOAD)
-    b_scale_buffer: gl.constexpr = sched.final_register_index(B_SCALE)
-    a_payload, a_scale, b_payload, b_scale = (), (), (), ()
-    for mi in gl.static_range(layout.num_m_slots):
-        pairs = _take_operand_pairs(
-            regs.a_payload,
-            regs.a_scale,
-            buffers,
-            tc,
-            layout,
-            0,
-            mi,
-            sched.num_k - 1,
-            a_buffer,
-            a_scale_buffer,
-        )
-        for k in gl.static_range(layout.num_k_slots):
-            a_payload += (pairs[2 * k],)
-            a_scale += (pairs[2 * k + 1],)
-    for ni in gl.static_range(layout.num_n_slots):
-        pairs = _take_operand_pairs(
-            regs.b_payload,
-            regs.b_scale,
-            buffers,
-            tc,
-            layout,
-            1,
-            ni,
-            sched.num_k - 1,
-            b_buffer,
-            b_scale_buffer,
-        )
-        for k in gl.static_range(layout.num_k_slots):
-            b_payload += (pairs[2 * k],)
-            b_scale += (pairs[2 * k + 1],)
+    # The final MFMA's operands, one (payload, scale) pair per slot.
+    a_payload, a_scale = _final_operand(pc, buffers, regs, 0)
+    b_payload, b_scale = _final_operand(pc, buffers, regs, 1)
     return _PipelineRegFragments(a_payload, a_scale, b_payload, b_scale, regs.acc)
 
 
 @gluon.jit
-def _last_mfma(pc, regs):
+def _last_mfma(
+    pc,
+    regs,
+    FUSE: gl.constexpr = False,
+    bias_tiles=None,
+    x_static_scale=None,
+):
+    """Final K-tile MFMA step, optionally fusing the gate-half activation.
+
+    ``Pane.linear_index`` is N outer, so every ``ni == 0`` gate accumulator finishes
+    before ``ni == 1`` MFMAs issue. Under ``FUSE`` the gate activation overlaps those
+    ``ni == 1`` clusters, and ``_epilogue_pane`` takes ``GATE_PRE`` to skip recomputing
+    it.
+    """
     tc: gl.constexpr = pc.tuning_cfg
     layout: gl.constexpr = pc.layout
+    func_cfg: gl.constexpr = pc.func_cfg
+    nm: gl.constexpr = layout.num_m_slots
+    nn: gl.constexpr = layout.num_n_slots
+    if require_constexpr(FUSE):
+        gl.static_assert(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and nn == 2)
+        act: gl.constexpr = func_cfg.activation
     acc = ()
-    for ni in gl.static_range(layout.num_n_slots):
-        for mi in gl.static_range(layout.num_m_slots):
-            acc += (
-                _maybe_block_dot(
-                    _take_reg_pairs(
-                        regs.a_payload,
-                        regs.a_scale,
-                        mi * layout.num_k_slots,
-                        layout.num_k_slots,
-                    ),
-                    _take_reg_pairs(
-                        regs.b_payload,
-                        regs.b_scale,
-                        ni * layout.num_k_slots,
-                        layout.num_k_slots,
-                    ),
-                    regs.acc[Pane(mi, ni).linear_index(layout.num_m_slots)],
-                    layout.num_k_slots,
-                    pc.func_cfg,
-                    tc,
-                    layout,
-                    True,
-                    (pc.schedule.num_k - 1) * tc.BLOCK_K // 128 % 2,
-                ),
+    for ni in gl.static_range(nn):
+        for mi in gl.static_range(nm):
+            pane_acc = _maybe_block_dot(
+                (regs.a_payload[mi], regs.a_scale[mi]),
+                (regs.b_payload[ni], regs.b_scale[ni]),
+                regs.acc[Pane(mi, ni).linear_index(nm)],
+                func_cfg,
+                tc,
+                layout,
+                True,
+                (pc.schedule.num_k - 1) * tc.BLOCK_K // 128 % 2,
             )
+            if require_constexpr(FUSE and ni == 0):
+                # Gate side: everything up to and including the reciprocal, issued here
+                # so it overlaps the ni == 1 clusters still to come.
+                if require_constexpr(func_cfg.has_x_static_scale):
+                    pane_acc = pane_acc * x_static_scale
+                if require_constexpr(func_cfg.applies_bias()):
+                    pane_acc = pane_acc + bias_tiles[0][None, :]
+                if require_constexpr(func_cfg.applies_activation()):
+                    pane_acc = _swiglu_gate(
+                        pane_acc, act.alpha, act.limit, tc.ACT_FAST_RCP
+                    )
+            acc += (pane_acc,)
     return acc

@@ -23,6 +23,50 @@ from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
 
 
 @gluon.jit
+def _mx_quant_pk(
+    x,
+    BLOCK_SIZE_M: gl.constexpr,
+    NUM_QUANT_BLOCKS: gl.constexpr,
+    MX_BLOCK: gl.constexpr,
+    LANE_ELEMS: gl.constexpr,
+    EXP_OFFSET: gl.constexpr,
+    ASM_OP: gl.constexpr,
+):
+    """5-D split-amax reduction and CDNA4 packed quantize in one reshape lineage.
+
+    Runs the in-lane reduction in fp32 (abs rides as an ``|v|`` modifier) and the
+    cross-lane reduction in int32 (no NaN canonicalisation), then passes the E8M0
+    scale straight to ``ASM_OP`` (``pk_fp4`` or ``pk_fp8``) so ``tl.split`` shares
+    one SliceLayout lineage.
+    """
+    OUTER: gl.constexpr = MX_BLOCK // LANE_ELEMS
+    x5 = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, OUTER, LANE_ELEMS // 2, 2)
+    a5 = tl.abs(x5)
+    part = tl.max(a5, axis=-1, keep_dims=True)
+    part = tl.max(part, axis=3, keep_dims=True)
+    amax = tl.max(part.to(tl.int32, bitcast=True), axis=2, keep_dims=True)
+    e_biased = ((amax + 0x200000) >> 23) & 0xFF
+    e_biased = tl.maximum(e_biased, EXP_OFFSET)
+    bs_e8m0 = (e_biased - EXP_OFFSET).to(tl.uint8)
+    # Forward scale 2**(bs - 127) = bitcast(bs << 23). Broadcast in x5's lineage so
+    # tl.split yields the same SliceLayout as evens/odds (`fmul x, 1.0` folds away).
+    hw_scale = ((e_biased - EXP_OFFSET) << 23).to(tl.float32, bitcast=True)
+    hw5 = gl.full(x5.shape, 1.0, tl.float32, layout=x5.type.layout) * hw_scale
+    evens, odds = tl.split(x5)
+    scale_e, _scale_o = tl.split(hw5)
+    old_vdst = gl.full(evens.shape, 0, tl.int32, layout=evens.type.layout)
+    packed = tl.inline_asm_elementwise(
+        ASM_OP,
+        "=v,0,v,v,v",
+        [old_vdst, evens, odds, scale_e],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+    return packed, bs_e8m0.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS)
+
+
+@gluon.jit
 def mxfp4_quant_gluon(
     x,
     BLOCK_SIZE_N: gl.constexpr,
@@ -33,7 +77,6 @@ def mxfp4_quant_gluon(
     """fp32 ``[BLOCK_SIZE_M, BLOCK_SIZE_N]`` -> (packed E2M1 ``[M, N/2]``, E8M0 ``[M, N/32]``)."""
 
     NUM_QUANT_BLOCKS: gl.constexpr = BLOCK_SIZE_N // MXFP4_QUANT_BLOCK_SIZE
-    x = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, MXFP4_QUANT_BLOCK_SIZE)
 
     # scale: amax over the 32 emitted columns of the group, rounded up to a power of 2.
     #
@@ -52,59 +95,21 @@ def mxfp4_quant_gluon(
     # subnormal amax, and becomes a single v_max_i32 instead of a compare/select pair.
     # Bit-identical to the float form, which is what `_HW`-free FlyDSL does too.
     if LANE_ELEMS > 1 and MXFP4_QUANT_BLOCK_SIZE % LANE_ELEMS == 0:
-        # Everything -- amax, scale and pack -- in ONE reshape lineage.
-        #
-        # Two constraints force that. (a) The reduction is split: the inner part runs
-        # in fp32 so abs rides along as an |v| source modifier, the outer part in
-        # integer so it needs no NaN canonicalisation (`tl.max` on f32 emits a
-        # `v_max_f32 x, x, x` in front of every cross-lane step). (b) The E8M0 scale is
-        # handed to the pack instruction rather than applied as a multiply, and the
-        # instruction's operands come out of `tl.split`, whose result carries a
-        # SliceLayout of *this* reshape -- a scale computed in any other lineage cannot
-        # broadcast against it.
-        #
-        # Hence the 5-D shape: [M, NQB, OUTER, LANE_ELEMS//2, 2]. The last axis is the
-        # emitted E2M1 pair, the two before it are the in-lane fp32 reduction, and
-        # OUTER is the cross-lane integer one.
-        OUTER: gl.constexpr = MXFP4_QUANT_BLOCK_SIZE // LANE_ELEMS
-        x5 = x.reshape(
-            BLOCK_SIZE_M, NUM_QUANT_BLOCKS, OUTER, LANE_ELEMS // 2, 2
-        )
-        a5 = tl.abs(x5)
-        part = tl.max(a5, axis=-1, keep_dims=True)
-        part = tl.max(part, axis=3, keep_dims=True)
-        amax = tl.max(
-            part.to(tl.int32, bitcast=True), axis=2, keep_dims=True
-        )
-        e_biased = ((amax + 0x200000) >> 23) & 0xFF
-        e_biased = tl.maximum(e_biased, 2)
-        bs_e8m0 = (e_biased - 2).to(tl.uint8)
-        # The *forward* scale 2**(E-129) = bitcast(bs_e8m0 << 23), exactly what FlyDSL
-        # feeds the instruction. Broadcast to the full tile so that splitting it yields
-        # the same SliceLayout as `evens`/`odds`; `fmul x, 1.0` folds away, so the
-        # broadcast costs nothing and the per-element multiply is gone.
-        hw_scale = ((e_biased - 2) << 23).to(tl.float32, bitcast=True)
-        hw5 = gl.full(
-            x5.shape, 1.0, tl.float32, layout=x5.type.layout
-        ) * hw_scale
-        evens, odds = tl.split(x5)
-        scale_e, _scale_o = tl.split(hw5)
-        old_vdst = gl.full(evens.shape, 0, tl.int32, layout=evens.type.layout)
-        packed = tl.inline_asm_elementwise(
+        packed, bs_e8m0 = _mx_quant_pk(
+            x,
+            BLOCK_SIZE_M,
+            NUM_QUANT_BLOCKS,
+            MXFP4_QUANT_BLOCK_SIZE,
+            LANE_ELEMS,
+            2,
             "v_cvt_scalef32_pk_fp4_f32 $0, $2, $3, $4",
-            "=v,0,v,v,v",
-            [old_vdst, evens, odds, scale_e],
-            dtype=tl.int32,
-            is_pure=True,
-            pack=1,
         )
         return (
-            (packed & 0xFF).to(tl.uint8).reshape(
-                BLOCK_SIZE_M, BLOCK_SIZE_N // 2
-            ),
-            bs_e8m0.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS),
+            (packed & 0xFF).to(tl.uint8).reshape(BLOCK_SIZE_M, BLOCK_SIZE_N // 2),
+            bs_e8m0,
         )
     else:
+        x = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, MXFP4_QUANT_BLOCK_SIZE)
         amax = tl.max(tl.abs(x), axis=-1, keep_dims=True)
         amax = amax.to(tl.int32, bitcast=True)
         e_biased = ((amax + 0x200000) >> 23) & 0xFF
@@ -175,37 +180,19 @@ def mxfp8_quant_gluon(
     """
     NB: gl.constexpr = BLOCK_SIZE_N // MX_BLOCK
     if LANE_ELEMS > 1 and MX_BLOCK % LANE_ELEMS == 0:
-        OUTER: gl.constexpr = MX_BLOCK // LANE_ELEMS
-        x5 = x.reshape(BLOCK_SIZE_M, NB, OUTER, LANE_ELEMS // 2, 2)
-        a5 = tl.abs(x5)
-        part = tl.max(a5, axis=-1, keep_dims=True)
-        part = tl.max(part, axis=3, keep_dims=True)
-        amax = tl.max(part.to(tl.int32, bitcast=True), axis=2, keep_dims=True)
-        e_biased = ((amax + 0x200000) >> 23) & 0xFF
-        e_biased = tl.maximum(e_biased, 8)
-        bs_e8m0 = (e_biased - 8).to(tl.uint8)
-        # The instruction takes the dequant scale 2**(bs - 127), i.e. bs in the
-        # exponent field, and divides by it.
-        hw_scale = ((e_biased - 8) << 23).to(tl.float32, bitcast=True)
-        hw5 = gl.full(x5.shape, 1.0, tl.float32, layout=x5.type.layout) * hw_scale
-        evens, odds = tl.split(x5)
-        scale_e, _scale_o = tl.split(hw5)
-        old_vdst = gl.full(evens.shape, 0, tl.int32, layout=evens.type.layout)
-        packed = tl.inline_asm_elementwise(
+        packed, bs_e8m0 = _mx_quant_pk(
+            x,
+            BLOCK_SIZE_M,
+            NB,
+            MX_BLOCK,
+            LANE_ELEMS,
+            8,
             "v_cvt_scalef32_pk_fp8_f32 $0, $2, $3, $4",
-            "=v,0,v,v,v",
-            [old_vdst, evens, odds, scale_e],
-            dtype=tl.int32,
-            is_pure=True,
-            pack=1,
         )
         lo = (packed & 0xFF).to(tl.uint8)
         hi = ((packed >> 8) & 0xFF).to(tl.uint8)
         q = tl.join(lo, hi).reshape(BLOCK_SIZE_M, BLOCK_SIZE_N)
-        return (
-            q.to(tl.float8e4nv, bitcast=True),
-            bs_e8m0.reshape(BLOCK_SIZE_M, NB),
-        )
+        return q.to(tl.float8e4nv, bitcast=True), bs_e8m0
     else:
         x3 = x.reshape(BLOCK_SIZE_M, NB, MX_BLOCK)
         amax = tl.max(tl.abs(x3), axis=-1, keep_dims=True)

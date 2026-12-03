@@ -19,12 +19,6 @@ __all__ = ["LDSManager"]
 
 
 @gluon.jit
-def _ds_read(lds_ptr, layout: gl.constexpr):
-    """LDS -> register after the pipeline's wait and barrier."""
-    return lds_ptr.load(layout)
-
-
-@gluon.jit
 def _buffer_load_to_lds(
     lds_ptr,
     hbm_ptr,
@@ -119,6 +113,25 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
     return fragments
 
 
+@gluon.jit
+def _alloc_comp(func_cfg, layout, component):
+    op: gl.constexpr = component.operand_index
+    is_scale: gl.constexpr = component.is_scale
+    if require_constexpr(
+        (not is_scale or func_cfg.has_scale(op))
+        and layout.component_via_lds(component)
+    ):
+        ty: gl.constexpr = gl.uint8 if is_scale else func_cfg.operand_elem_ty(op)
+        lds_ptr = gl.allocate_shared_memory(
+            ty,
+            layout.shape_tile(op, is_scale),
+            layout=layout.lds_layout(op, is_scale),
+        )
+    else:
+        lds_ptr: gl.constexpr = None
+    return lds_ptr
+
+
 @aggregate
 @strip_annotate
 class LDSManager:
@@ -164,45 +177,10 @@ class LDSManager:
         shape* -- that is what makes the per-slot direct-to-LDS copy as coalesced and as
         wide as the whole-tile copy was.
         """
-        a_ty: gl.constexpr = func_cfg.operand_elem_ty(0)
-        b_ty: gl.constexpr = func_cfg.operand_elem_ty(1)
-
-        if require_constexpr(layout.component_via_lds(A_PAYLOAD)):
-            a_payload_lds_ptr = gl.allocate_shared_memory(
-                a_ty,
-                layout.shape_tile(0, False),
-                layout=layout.lds_layout(0, False),
-            )
-        else:
-            a_payload_lds_ptr: gl.constexpr = None
-        if require_constexpr(layout.component_via_lds(B_PAYLOAD)):
-            b_payload_lds_ptr = gl.allocate_shared_memory(
-                b_ty,
-                layout.shape_tile(1, False),
-                layout=layout.lds_layout(1, False),
-            )
-        else:
-            b_payload_lds_ptr: gl.constexpr = None
-        if require_constexpr(
-            func_cfg.has_scale(0) and layout.component_via_lds(A_SCALE)
-        ):
-            a_scale_lds_ptr = gl.allocate_shared_memory(
-                gl.uint8,
-                layout.shape_tile(0, True),
-                layout=layout.lds_layout(0, True),
-            )
-        else:
-            a_scale_lds_ptr: gl.constexpr = None
-        if require_constexpr(
-            func_cfg.has_scale(1) and layout.component_via_lds(B_SCALE)
-        ):
-            b_scale_lds_ptr = gl.allocate_shared_memory(
-                gl.uint8,
-                layout.shape_tile(1, True),
-                layout=layout.lds_layout(1, True),
-            )
-        else:
-            b_scale_lds_ptr: gl.constexpr = None
+        a_payload_lds_ptr = _alloc_comp(func_cfg, layout, A_PAYLOAD)
+        b_payload_lds_ptr = _alloc_comp(func_cfg, layout, B_PAYLOAD)
+        a_scale_lds_ptr = _alloc_comp(func_cfg, layout, A_SCALE)
+        b_scale_lds_ptr = _alloc_comp(func_cfg, layout, B_SCALE)
 
         return LDSManager(
             func_cfg,
@@ -265,7 +243,6 @@ class LDSManager:
         hbm_ptr,
         hbm_offs,
         SOFF: gl.constexpr = 0,
-        K_PHASE=0,
     ):
         """Load one slot of a scale, covering one or more whole K steps."""
         cfg: gl.constexpr = self.tuning_cfg
@@ -304,8 +281,9 @@ class LDSManager:
                         hbm_ptr.to(gl.pointer_type(gl.int32)), hbm_offs // 4, cache, SOFF
                     )
                 else:
+                    contig: gl.constexpr = layout.scale_reg_load_contiguity(operand)
                     scale = gl.convert_layout(
-                        _buffer_load(hbm_ptr, hbm_offs, cache, SOFF, 4),
+                        _buffer_load(hbm_ptr, hbm_offs, cache, SOFF, contig),
                         layout.scale_slot_fragment_layout(operand),
                     )
                 fragments = _scale_fragments(scale, layout, operand)
@@ -328,20 +306,16 @@ class LDSManager:
             scale_ptr = lds_ptr.index(
                 SCALE_READ_IDX * (layout.num_slots(operand) // q) + slot // q
             )
-            scale = _ds_read(
-                scale_ptr.reinterpret(
-                    layout.scale_fragment_dtype(operand),
-                    layout.scale_slot_shape_fragment(operand),
-                    layout.scale_slot_lds_view_layout(operand),
-                ),
-                layout.scale_slot_fragment_layout(operand),
-            )
+            scale = scale_ptr.reinterpret(
+                layout.scale_fragment_dtype(operand),
+                layout.scale_slot_shape_fragment(operand),
+                layout.scale_slot_lds_view_layout(operand),
+            ).load(layout.scale_slot_fragment_layout(operand))
             fragments = _scale_fragments(scale, layout, operand)
         else:
             fragments = (
-                _ds_read(
-                    lds_ptr.index(SCALE_READ_IDX * layout.num_slots(operand) + slot),
-                    layout.fragment_layout(operand, True),
+                lds_ptr.index(SCALE_READ_IDX * layout.num_slots(operand) + slot).load(
+                    layout.fragment_layout(operand, True)
                 ),
             )
         return fragments
@@ -357,43 +331,15 @@ class LDSManager:
         gl.amd.cdna4.async_copy.wait_group(num_group)
 
     @gluon.jit
-    def ds_read_frag(
-        self,
-        operand: gl.constexpr,
-        DS_READ_IDX,
-        slot: gl.constexpr,
-        k_slot: gl.constexpr,
-        READ_PAYLOAD: gl.constexpr = True,
-        READ_SCALE: gl.constexpr = True,
-        SCALE_READ_IDX=None,
+    def ds_read_payload(
+        self, operand: gl.constexpr, PAYLOAD_READ_IDX, slot: gl.constexpr
     ):
-        """Read K slot ``k_slot`` of one slot of A (0) or B (1) from LDS.
-
-        An absent or disabled component returns None.
-        """
+        """Read one payload slot of A (0) or B (1) from LDS."""
         layout: gl.constexpr = self.layout
         if require_constexpr(operand == 0):
-            payload_lds_ptr = self.a_payload_lds_ptr
+            lds_ptr = self.a_payload_lds_ptr
         else:
-            payload_lds_ptr = self.b_payload_lds_ptr
-        if require_constexpr(SCALE_READ_IDX is None):
-            SCALE_READ_IDX = DS_READ_IDX
-        if require_constexpr(not READ_PAYLOAD):
-            payload: gl.constexpr = None
-        else:
-            payload = _ds_read(
-                payload_lds_ptr.index(DS_READ_IDX * layout.num_slots(operand) + slot),
-                layout.fragment_layout(operand, False),
-            )
-        if require_constexpr(READ_SCALE and self.func_cfg.has_scale(operand)):
-            gl.static_assert(
-                layout.component_via_lds(Component(operand, True)),
-                "ds_read_frag only reads LDS-staged scales",
-            )
-            q: gl.constexpr = layout.scale_slot_span[operand][0]
-            fragments = self.ds_read_scale(operand, SCALE_READ_IDX, slot // q * q)
-            r: gl.constexpr = layout.scale_slot_span[operand][1]
-            scale_val = fragments[(slot % q) * layout.num_k_slots * r + k_slot]
-        else:
-            scale_val: gl.constexpr = None
-        return payload, scale_val
+            lds_ptr = self.b_payload_lds_ptr
+        return lds_ptr.index(PAYLOAD_READ_IDX * layout.num_slots(operand) + slot).load(
+            layout.fragment_layout(operand, False)
+        )

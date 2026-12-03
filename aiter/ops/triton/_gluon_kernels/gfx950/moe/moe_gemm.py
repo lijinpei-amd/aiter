@@ -25,7 +25,7 @@ are real:
  MXFP8            MXFP8          mfma_scaled e4m3 x e4m3        (a8w8)
  MXFP8 / FP8      MXFP4          mfma_scaled e4m3 x e2m1        (a8w4)
  BF16             BF16           mfma
- BF16             MXFP4          scaled_upcast + mfma -- refused, see gluon_supported
+ BF16             MXFP4          unsupported -- refused by gluon_supported and dot_kind
 ===============  =============  ==================================================
 
 FP8 without a scale still goes through ``mfma_scaled`` with ``a_scale=None``: the
@@ -68,13 +68,11 @@ indexes.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._triton_kernels.moe.activations import _swiglu_gate
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid, remap_xcd
 
 from ._epilogue import _EpilogueOutputs, _epilogue_store, _stage_epilogue_inputs
 from ._lang import require_constexpr
 from ._lds import LDSManager
-from ._mfma import _maybe_block_dot
 from ._pipeline import (
     _drain_buffered_pipeline,
     _last_mfma,
@@ -82,77 +80,14 @@ from ._pipeline import (
     _PipelinePointers,
     _PipelineRegFragments,
     _run_buffered_pipeline,
-    _take_reg_pairs,
 )
 from ._schedule import Schedule
-from ._types import Pane, TileSched, WeightGuHbmLayout
+from ._types import TileSched, WeightGuHbmLayout
 from ._validate import validate, validate_pipeline
 
 _TS_XCD_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.XCD_GROUP_M))
 _TS_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.GROUP_M))
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
-
-
-@gluon.jit
-def _drain_last_fused(
-    pc,
-    regs,
-    bias_tiles,
-    x_static_scale,
-    func_cfg,
-    tuning_cfg,
-    layout,
-):
-    """The final drain step, with the gate half's activation folded into it.
-
-    That step reads nothing, fills nothing and waits on nothing -- it only retires the
-    MFMAs whose operands are already in registers. The walk therefore needs only
-    :func:`_maybe_block_dot` and the activation. The preconditions are asserted.
-
-    :meth:`Pane.linear_index` is N outer, so the visit order is
-    ``(0,0), (1,0), (0,1), (1,1)`` and every gate-side accumulator is final before the
-    first linear-side MFMA issues.
-    The silu for M slot ``mi`` therefore lands *between* MFMA clusters and its
-    exp2/rcp retire under them.
-
-    Returns the accumulator tuple with each ``ni == 0`` pane replaced by
-    ``silu(bias + acc)`` -- the same value :func:`_epilogue_pane` would have
-    computed, which is why it takes ``GATE_PRE`` to skip recomputing it.
-    """
-    tc: gl.constexpr = pc.tuning_cfg
-    NM: gl.constexpr = layout.num_m_slots
-    NN: gl.constexpr = layout.num_n_slots
-    PF_FRAGS: gl.constexpr = layout.num_prefetch_k_slots
-    act: gl.constexpr = func_cfg.activation
-    gl.static_assert(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and NN == 2)
-
-    acc = ()
-    for ni in gl.static_range(NN):
-        for mi in gl.static_range(NM):
-            pane_acc = _maybe_block_dot(
-                _take_reg_pairs(regs.a_payload, regs.a_scale, mi * PF_FRAGS, PF_FRAGS),
-                _take_reg_pairs(regs.b_payload, regs.b_scale, ni * PF_FRAGS, PF_FRAGS),
-                regs.acc[Pane(mi, ni).linear_index(NM)],
-                PF_FRAGS,
-                func_cfg,
-                tc,
-                layout,
-                True,
-                (pc.schedule.num_k - 1) * tc.BLOCK_K // 128 % 2,
-            )
-            if require_constexpr(ni == 0):
-                # Gate side: everything up to and including the reciprocal, issued here
-                # so it overlaps the ni == 1 clusters still to come.
-                if require_constexpr(func_cfg.has_x_static_scale):
-                    pane_acc = pane_acc * x_static_scale
-                if require_constexpr(func_cfg.applies_bias()):
-                    pane_acc = pane_acc + bias_tiles[0][None, :]
-                if require_constexpr(func_cfg.applies_activation()):
-                    pane_acc = _swiglu_gate(
-                        pane_acc, act.alpha, act.limit, tc.ACT_FAST_RCP
-                    )
-            acc = acc + (pane_acc,)
-    return acc
 
 
 @gluon.jit
@@ -205,7 +140,7 @@ def _moe_gemm_body(
         # No work. Nothing has been committed yet, so no async group is left dangling.
         return
     expt_id = expt_data & 0x0000FFFF
-    block_id = expt_data >> 16
+    block_id = (expt_data.to(gl.uint32) >> 16).to(gl.int32)
     M_e = gl.load(rt.expt_hist + expt_id)
     start_m = gl.load(rt.expt_offs_raw + expt_id)
     if require_constexpr(half_cfg is not None):
@@ -440,14 +375,12 @@ def _moe_gemm_tile(
         gl.barrier()
 
     if require_constexpr(FUSE):
-        acc = _drain_last_fused(
+        acc = _last_mfma(
             pc,
             regs,
-            epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout),
-            x_static_scale,
-            func_cfg,
-            tuning_cfg,
-            layout,
+            FUSE=True,
+            bias_tiles=epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout),
+            x_static_scale=x_static_scale,
         )
     else:
         acc = regs.acc

@@ -400,16 +400,6 @@ Remaining:
   September-shape tiles) still hold tuning values in Python. Move them into GEMM1
   families as `A8W4-GEMM1` does; check that the effective configs do not change.
 
-## B scales from registers fault in a GEMM1 block_m 32 tile
-
-Priority: medium. Found 2026-11-04, not fixed. GEMM1 a8w4 dsv4-flash T=1024 with
-BLOCK_N 128, BLOCK_K 256, SLOT_N 64, warps (1, 4), tiles (2, 1), B preshuffled in
-registers, shuffled B scales and `ALLOW_B_SCALE_VIA_LDS=False` gives
-`hipErrorIllegalAddress` in `_moe_gluon_gemm1`. No production config uses it. GEMM2
-block_m 128 reads B scales from registers without a fault. Reproduce with
-`bench_out/gluon_moe_regression/gemm2/g1/sweep_g1.py` (variant `bscale_reg` in
-`v_screen4.json`), then check the B-scale register offsets for SLOT_N 64.
-
 ## Close the GEMM1 gap to FlyDSL stage 1 at an exact mean of 64 rows
 
 Priority: high. Target: a8w4 dsv4-pro T=4096 GEMM1 (N 6144, K 7168, E 384, top-k 6),
@@ -514,31 +504,10 @@ largest of `L` and `F`; the oracles that derive `F` themselves
 
 ## Keep a wait's immediate under 17 after a join
 
-Priority: high for any config that reaches it. No production pin does: their largest
-immediate is 11.
-
-LLVM's `SIInsertWaitcnts` keeps the 16 newest asyncmarks where it merges paths
-(`mergeAsyncMarks`), but `recordAsyncMark` pushes with no cap, and `determineAsyncWait`
-clamps the immediate only while exactly 16 marks are held. After a join that dropped
-marks, one more commit leaves 17. A wait with an immediate `n >= 17` then finds no more
-than `n` marks and emits no `s_waitcnt vmcnt`, although the mark it needs was dropped by
-the merge, not retired. Found in review, 2026-10-21: in the kernel of
-`test_rectangular_read_schedule[4x2-PER_OP-none]` (`PER_OP`, 4x2 panes, bias and gammas
-staged through LDS), 16 of the 54 waits with `n >= 16` emit no `vmcnt`, for example a
-`wait_asyncmark(17)`. Immediates that large need `PER_OP` with many panes, where each
-copy is its own group.
-
-Options, safest first:
-
-1. In `Schedule`, clamp every wait immediate after a join (remainder and drain) to 15,
-   as LLVM does with exactly 16 marks held. It stays safe: waiting on a newer group
-   retires the older ones in order. It tightens only waits above 15.
-2. Fix LLVM: remember that a merge dropped marks, and clamp `N` to the marks held minus
-   one. Report it upstream either way.
-3. Reject configs whose waits exceed 15 in `validate_pipeline`.
-
-Check: in that kernel's asm every `wait_asyncmark` gets a `vmcnt`; production asm is
-unchanged; the suite passes.
+Done: `Schedule.__init__` clamps wait immediates of post-join steps (loop, remainder,
+and drain) to at most 15, matching LLVM `SIInsertWaitcnts`'s 16-mark merge cap while
+leaving prologue, peeled, the peeling replay, and all production kernels (max immediate
+11) unchanged. Upstream LLVM tracking still applies if the compiler bug is later fixed.
 
 ## Emit only this `K`'s remainder steps and drain phase
 
@@ -620,8 +589,6 @@ Precondition). The constexpr `K` (`CFG_K`) still reaches the live kernel in four
 
 Also:
 
-- `A_HIDDEN_DIM` and `B_HIDDEN_DIM` are constexpr `K` that nothing in the kernel
-  reads.
 - The launch metadata reads `CFG_K` for the kernel name and flops.
 - The host picks the tuning config by `(M, N, K)`, so one binary serves only the `K`
   that share a config.

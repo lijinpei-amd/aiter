@@ -168,7 +168,7 @@ def _stage_epilogue_inputs(
     if require_constexpr(EPI_LDS and func_cfg.applies_gammas()):
         gamma_lds_ptr = gl.allocate_shared_memory(
             gl.float32,
-            layout.epilogue_gamma_shape,
+            [EPI_T],
             layout=layout.epilogue_input_lds_layout,
         )
     else:
@@ -176,7 +176,7 @@ def _stage_epilogue_inputs(
     if require_constexpr(EPI_LDS and func_cfg.applies_bias()):
         bias_lds_ptr = gl.allocate_shared_memory(
             gl.float32,
-            layout.epilogue_bias_shape,
+            [BN],
             layout=layout.epilogue_input_lds_layout,
         )
     else:
@@ -228,6 +228,38 @@ def _out_n0(pid_n, ni: gl.constexpr, layout):
 
 
 @gluon.jit
+def _store_2d(
+    val, out, block_id, mi: gl.constexpr, n0, M_e, tuning_cfg,
+    IS_SCALE: gl.constexpr = False, COL_DIV: gl.constexpr = 1,
+):
+    """Store a 2-D tile at ``(block_id, mi, n0 // COL_DIV)`` with mask ``row < M_e``."""
+    BM: gl.constexpr = tuning_cfg.BLOCK_M
+    SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
+    L: gl.constexpr = val.type.layout
+    rows = BM * block_id + mi * SLOT_M + gl.arange(
+        0, val.shape[0], layout=gl.SliceLayout(1, L)
+    )
+    cols = gl.arange(0, val.shape[1], layout=gl.SliceLayout(0, L))
+    ptr = out.ys_hbm_ptr if IS_SCALE else out.y_hbm_ptr
+    stride_m = out.ys_stride_m if IS_SCALE else out.y_stride_m
+    stride_n = out.ys_stride_n if IS_SCALE else out.y_stride_n
+    cache: gl.constexpr = (
+        tuning_cfg.result_scale_cache_modifier
+        if IS_SCALE
+        else tuning_cfg.result_cache_modifier
+    )
+    row_offs = rows[:, None] * stride_m
+    col_base = n0 if COL_DIV == 1 else n0 // COL_DIV
+    gl.amd.cdna4.buffer_store(
+        val,
+        ptr,
+        row_offs + (col_base + cols)[None, :] * stride_n,
+        mask=(rows < M_e)[:, None],
+        cache=cache,
+    )
+
+
+@gluon.jit
 def _epi_flush_staged(
     qp_lds_ptr,
     qs_lds_ptr,
@@ -246,8 +278,6 @@ def _epi_flush_staged(
     They are ``ROWS`` rows from M slot ``mi``, at the emitted columns of N slot ``ni``.
     The caller puts a barrier between the staging writes and this read.
     """
-    BM: gl.constexpr = tuning_cfg.BLOCK_M
-    SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
     OUT_SLOT_N: gl.constexpr = layout.output_n_slot
     P_COLS: gl.constexpr = layout.quant_payload_storage_shape(ROWS, OUT_SLOT_N)[1]
     S_COLS: gl.constexpr = layout.quant_scale_shape(ROWS, OUT_SLOT_N)[1]
@@ -256,24 +286,9 @@ def _epi_flush_staged(
     n0 = _out_n0(pid_n, ni, layout)
     pv = gl.amd.cdna4.async_copy.load_shared_relaxed(qp_lds_ptr, PL)
     sv = gl.amd.cdna4.async_copy.load_shared_relaxed(qs_lds_ptr, SL)
-    pm = BM * block_id + mi * SLOT_M + gl.arange(0, ROWS, layout=gl.SliceLayout(1, PL))
-    pn = gl.arange(0, P_COLS, layout=gl.SliceLayout(0, PL))
-    gl.amd.cdna4.buffer_store(
-        pv,
-        out.y_hbm_ptr,
-        pm[:, None] * out.y_stride_m + (n0 // 2 + pn)[None, :] * out.y_stride_n,
-        mask=(pm < M_e)[:, None],
-        cache=tuning_cfg.result_cache_modifier,
-    )
-    sm = BM * block_id + mi * SLOT_M + gl.arange(0, ROWS, layout=gl.SliceLayout(1, SL))
-    sn = gl.arange(0, S_COLS, layout=gl.SliceLayout(0, SL))
-    gl.amd.cdna4.buffer_store(
-        sv,
-        out.ys_hbm_ptr,
-        sm[:, None] * out.ys_stride_m
-        + (n0 // MX_GROUP + sn)[None, :] * out.ys_stride_n,
-        mask=(sm < M_e)[:, None],
-        cache=tuning_cfg.result_scale_cache_modifier,
+    _store_2d(pv, out, block_id, mi, n0, M_e, tuning_cfg, COL_DIV=2)
+    _store_2d(
+        sv, out, block_id, mi, n0, M_e, tuning_cfg, IS_SCALE=True, COL_DIV=MX_GROUP
     )
 
 
@@ -315,13 +330,9 @@ def _epilogue_pane(
     ARN: gl.constexpr = func_cfg.activation_reduction_n()
     OUT_SLOT_N: gl.constexpr = layout.output_n_slot
     act: gl.constexpr = func_cfg.activation
-    out_ty: gl.constexpr = out.y_hbm_ptr.dtype.element_ty
-    store_layout: gl.constexpr = layout.result_store_layout(
-        SLOT_M, OUT_SLOT_N, out_ty.primitive_bitwidth
-    )
 
-    # GATE_PRE: the final drain step (_drain_last_fused) already applied the static
-    # scale, the bias and the gate activation to `sub`. `lin` still needs them.
+    # GATE_PRE: the final drain step (_last_mfma with FUSE=True) already applied the
+    # static scale, the bias and the gate activation to `sub`. `lin` still needs them.
     if require_constexpr(func_cfg.has_x_static_scale):
         # The FP8_E4M3 MMA runs with unit scales, so the per-tensor activation
         # scale is applied here, before the bias, as in the Triton kernels.
@@ -390,6 +401,11 @@ def _epilogue_pane(
 
     out_n0 = _out_n0(pid_n, ni, layout)
     if require_constexpr(func_cfg.output_quant is None):
+        out_ty: gl.constexpr = out.y_hbm_ptr.dtype.element_ty
+        store_layout: gl.constexpr = layout.result_store_layout(
+            SLOT_M, OUT_SLOT_N, out_ty.primitive_bitwidth
+        )
+        # Keep this store inline so operand emission order stays unchanged for codegen.
         val = gl.convert_layout(res.to(out_ty), store_layout, assert_trivial=False)
         sm = gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, store_layout))
         sn = gl.arange(0, OUT_SLOT_N, layout=gl.SliceLayout(0, store_layout))
@@ -409,30 +425,18 @@ def _epilogue_pane(
         x_fp8, bs = mxfp8_quant_gluon(res, OUT_SLOT_N, SLOT_M, MX_GROUP, LANE8)
         PL8: gl.constexpr = layout.result_store_layout(SLOT_M, OUT_SLOT_N, 8)
         pv = gl.convert_layout(x_fp8, PL8, assert_trivial=False)
-        pm = (
-            BM * block_id
-            + mi * SLOT_M
-            + gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, PL8))
-        )
-        pn = gl.arange(0, OUT_SLOT_N, layout=gl.SliceLayout(0, PL8))
-        gl.amd.cdna4.buffer_store(
-            pv,
-            out.y_hbm_ptr,
-            pm[:, None] * out.y_stride_m + (out_n0 + pn)[None, :] * out.y_stride_n,
-            mask=(pm < M_e)[:, None],
-            cache=tuning_cfg.result_cache_modifier,
-        )
+        _store_2d(pv, out, block_id, mi, out_n0, M_e, tuning_cfg)
         S8_COLS: gl.constexpr = OUT_SLOT_N // MX_GROUP
         SL8: gl.constexpr = layout.result_store_layout(SLOT_M, S8_COLS, 8)
         sv = gl.convert_layout(bs, SL8, assert_trivial=False)
-        sl8 = mi * SLOT_M + gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, SL8))
-        sm8 = BM * block_id + sl8
-        sn8 = gl.arange(0, S8_COLS, layout=gl.SliceLayout(0, SL8))
         if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_SHUFFLED):
             # The layout of moe_sort_scales.cuh: row P = pid_m * BLOCK_M + local row
             # and scale column c go to byte ((s, ku, k_lane, n_lane), ikxdl * 2 + im_a),
             # with s = P // 32, im_a = P % 32 // 16, n_lane = P % 16, ku = c // 8,
             # ikxdl = c % 8 // 4 and k_lane = c % 4.
+            sl8 = mi * SLOT_M + gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, SL8))
+            sm8 = BM * block_id + sl8
+            sn8 = gl.arange(0, S8_COLS, layout=gl.SliceLayout(0, SL8))
             prow = pid_m * BM + sl8
             col = out_n0 // MX_GROUP + sn8
             stripe = (prow // 32)[:, None]
@@ -454,13 +458,9 @@ def _epilogue_pane(
                 cache=tuning_cfg.result_scale_cache_modifier,
             )
         else:
-            gl.amd.cdna4.buffer_store(
-                sv,
-                out.ys_hbm_ptr,
-                sm8[:, None] * out.ys_stride_m
-                + (out_n0 // MX_GROUP + sn8)[None, :] * out.ys_stride_n,
-                mask=(sm8 < M_e)[:, None],
-                cache=tuning_cfg.result_scale_cache_modifier,
+            _store_2d(
+                sv, out, block_id, mi, out_n0, M_e, tuning_cfg,
+                IS_SCALE=True, COL_DIV=MX_GROUP,
             )
     else:
         # The MX group is 32 emitted columns. Under SPLIT a warp holds a whole group

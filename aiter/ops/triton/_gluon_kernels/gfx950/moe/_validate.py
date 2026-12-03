@@ -15,20 +15,18 @@ Validation reads all three, so it sits after them in the import order.
 
 from triton.experimental import gluon
 
-from ._lang import (
-    MX_GROUP,
-    DtypeQuant,
-    EpilogueMode,
-    SchedMode,
-    WaitCommitScheme,
-    WarpPipeline,
-)
+from ._lang import MX_GROUP
 from ._layout import KernelLayout
 from ._schedule import Schedule
 from ._types import (
     LDS_CAP_BYTES,
     LDS_EPILOGUE_RESERVE_BYTES,
     LDS_USABLE_BYTES,
+    DtypeQuant,
+    EpilogueMode,
+    SchedMode,
+    WaitCommitScheme,
+    WarpPipeline,
     WeightGuHbmLayout,
 )
 
@@ -54,6 +52,7 @@ def validate(tc, N, K, layout=None):
     fc = tc.func_cfg
     BK = tc.BLOCK_K.value
 
+    fc.dot_kind()
     assert fc.epilogue.value in (
         int(EpilogueMode.DEFAULT),
         int(EpilogueMode.NOP_ACTIVATION),
@@ -93,13 +92,6 @@ def validate(tc, N, K, layout=None):
         f"WARP_PIPELINE {tc.WARP_PIPELINE.value} is not a WarpPipeline: "
         f"NONE {int(WarpPipeline.NONE)}, COMPILER {int(WarpPipeline.COMPILER)}"
     )
-    if tc.warp_pipeline_enabled():
-        assert layout.num_prefetch_k_slots.value == layout.num_k_slots.value, (
-            f"WARP_PIPELINE needs VGPR_PREFETCH_K == BLOCK_K (got "
-            f"{tc.VGPR_PREFETCH_K.value} vs {BK}): with a partial window the pane's "
-            "MFMAs depend on the pane's own ds_read and there is no mem stage to "
-            "hide behind them"
-        )
 
     # -- register prefetch depth --
     # The live driver carries the complete BLOCK_K stage in registers from the
@@ -150,9 +142,8 @@ def validate_buffer_counts(tc):
 def validate_layout(tc, layout, N, K):
     """Validate storage placement and every tensor/tile shape contract."""
     fc = tc.func_cfg
-    BM, BN, BK = tc.BLOCK_M.value, tc.BLOCK_N.value, tc.BLOCK_K.value
+    BN, BK = tc.BLOCK_N.value, tc.BLOCK_K.value
     instr = tc.mfma_instr_shape.value
-    warps = tc.warps_per_cta.value
     tiles = tc.tiles_per_warp.value
 
     assert tc.ALLOW_B_VIA_LDS.value or tc.preshuffled(1), (
@@ -188,10 +179,6 @@ def validate_layout(tc, layout, N, K):
             f"the B scale slot (got {tiles[1]})"
         )
 
-    # -- MFMA shape must fit the tile --
-    assert BM % (instr[0] * warps[0] * tiles[0]) == 0
-    assert BN % (instr[1] * warps[1] * tiles[1]) == 0
-
     if tc.preshuffled(1):
         # The 16-column-blocked global offsets only stay inside the N slot while
         # every extent is a whole number of 16-column, 16-byte blocks.
@@ -205,9 +192,6 @@ def validate_layout(tc, layout, N, K):
             f"B_PRESHUFFLED needs BLOCK_K/pack ({pk_b} elements, {pk_b_bytes} B) "
             "to be a multiple of the 16-byte block"
         )
-
-    # -- scale swizzle --
-    # (checked by the caller against the tensor's scale_swizzle field)
 
     # -- WeightGuHbmLayout.SPLIT: an N slot must be exactly one operand side --
     if fc.weight_gu_hbm_layout.value == WeightGuHbmLayout.SPLIT:

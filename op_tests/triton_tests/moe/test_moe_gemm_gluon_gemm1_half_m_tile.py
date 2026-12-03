@@ -15,7 +15,7 @@ each dtype pair asks for the tile at each of them.
 import pytest
 import torch
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant, ScaleSwizzle
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
 from aiter.ops.triton.moe.moe_op_gemm_a4w4 import moe_gemm_a4w4, moe_gemm_torch
@@ -60,7 +60,7 @@ def clean_env(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """(HALF_M_TILE, half-height BLOCK_M or None, A scale swizzle) of every launch."""
+    """(HALF_M_TILE, half-height BLOCK_M or None, A_SCALE_SORTED_SHUFFLED) of every launch."""
     seen = []
     original = host._fast_launch
 
@@ -72,7 +72,7 @@ def launches(monkeypatch):
             (
                 tuning.HALF_M_TILE,
                 None if half is None else half.BLOCK_M,
-                conf._cval(named["A_SCALE_SWIZZLE"]),
+                tuning.A_SCALE_SORTED_SHUFFLED,
             )
         )
         return original(kernel, grid, args, *metadata)
@@ -158,7 +158,7 @@ def test_half_m_tile_rows_match_the_full_tile(op, block_m, cases, clean_env, lau
     assert launches[1][:2] == (True, block_m // 2)
     # Both launches read the same A scales: at block_m 64 and 128, the sorted ones.
     assert launches[0][2] == launches[1][2]
-    assert (launches[0][2] == ScaleSwizzle.SORTED_SHUFFLED) == (block_m >= 64)
+    assert launches[0][2] is (block_m >= 64)
     assert torch.equal(half, full)
 
     ref = _reference(op, case)

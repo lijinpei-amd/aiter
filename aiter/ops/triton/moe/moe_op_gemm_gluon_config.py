@@ -311,8 +311,6 @@ def _probe_tuning_config(cfg: dict, dq_a, dq_b):
     func = KernelFuncConfig(
         int(dq_a),
         int(dq_b),
-        int(dq_a),
-        int(dq_b),
         gl.float32,
         None,
         None,
@@ -589,10 +587,6 @@ def get_gluon_config_uncached(
             "mfma_instr_shape": out_instr,
             "warps_per_cta": out_warps,
             "tiles_per_warp": out_tiles,
-            # None means "derive from the instruction shape and the operand packing".
-            # A literal here would silently pick a different MFMA variant.
-            "k_width": None,
-            "transposed": True,
             # 0 lets the backend pick. Worth setting: Triton allocates LDS
             # dynamically, so LLVM sees group_segment_fixed_size 0 and models an
             # occupancy the launch cannot reach -- it then derives VGPRCriticalLimit

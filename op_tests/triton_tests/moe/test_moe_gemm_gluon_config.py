@@ -5,6 +5,7 @@
 
 import math
 import os
+import types
 
 import pytest
 from triton.experimental.gluon import language as gl
@@ -16,9 +17,9 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     _moe_gluon_gemm1,
     _moe_gluon_gemm2,
+    moe_gemm_launch_metadata,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
-    SchedMode,
     constexpr_fields,
     maybe_unwrap,
 )
@@ -34,7 +35,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_SCALE,
     COMPONENTS,
     ActivationSpec,
-    ActKind,
     DSReadOperand,
     DtypeQuant,
     EpilogueMode,
@@ -83,10 +83,8 @@ def _func_spec(epilogue=EpilogueMode.DEFAULT):
     return FuncSpec(
         int(DtypeQuant.MXFP4),
         int(DtypeQuant.MXFP4),
-        int(DtypeQuant.MXFP4),
-        int(DtypeQuant.MXFP4),
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        ActivationSpec(1.0, None, False),
         int(DtypeQuant.MXFP4),
         True,
         False,
@@ -127,6 +125,38 @@ def test_num_k_is_a_runtime_scalar_without_specialization(kernel):
 def test_a_scale_row_stride_preserves_sub_16_byte_alignment(kernel):
     param = next(param for param in kernel.params if param.name == "a_scale_stride_m")
     assert param.is_constexpr
+
+
+def test_gemm1_and_gemm2_entries_have_distinct_names_registry_and_cache_keys():
+    from collections import namedtuple
+
+    from triton.experimental.gluon._runtime import GluonASTSource
+    from triton.runtime.jit import _triton_jit_function_registry
+
+    assert _moe_gluon_gemm1 is not _moe_gluon_gemm2
+    assert _moe_gluon_gemm1.fn is not _moe_gluon_gemm2.fn
+    assert _moe_gluon_gemm1.arg_names == _moe_gluon_gemm2.arg_names
+    assert _moe_gluon_gemm1.constexprs == _moe_gluon_gemm2.constexprs
+    assert _moe_gluon_gemm1.cache_key != _moe_gluon_gemm2.cache_key
+
+    proxy = namedtuple("SpecializationProxy", ["constants", "signature"])({}, {})
+    sources = {}
+    for expected_name, kernel in (
+        ("_moe_gluon_gemm1", _moe_gluon_gemm1),
+        ("_moe_gluon_gemm2", _moe_gluon_gemm2),
+    ):
+        assert kernel.__name__ == expected_name
+        assert kernel.__qualname__ == expected_name
+        assert kernel.fn.__name__ == expected_name
+        assert kernel.fn.__qualname__ == expected_name
+        assert kernel.repr(proxy) == expected_name
+        assert (
+            _triton_jit_function_registry[f"{kernel.module}:{expected_name}"] is kernel
+        )
+        src = GluonASTSource(kernel, {})
+        assert src.name == expected_name
+        sources[expected_name] = src
+    assert sources["_moe_gluon_gemm1"].hash() != sources["_moe_gluon_gemm2"].hash()
 
 
 @pytest.mark.parametrize("with_optional_specs", [False, True])
@@ -193,7 +223,8 @@ def test_weight_gu_hbm_layout_folds_to_interleaved_without_activation():
 
 
 def test_trailing_fields_and_older_config_dict_keep_defaults(config):
-    func = FuncSpec(*_func_spec()[:12])
+    epilogue_idx = FuncSpec._fields.index("epilogue")
+    func = FuncSpec(*_func_spec()[:epilogue_idx])
     assert func.epilogue == EpilogueMode.DEFAULT
     legacy_len = TuningSpec._fields.index("DS_READ_A_PAYLOAD_IN_MFMA")
     old_config = {name: config[name] for name in TuningSpec._fields[:legacy_len]}
@@ -202,12 +233,73 @@ def test_trailing_fields_and_older_config_dict_keep_defaults(config):
     assert tuning[legacy_len:] == tuple(
         TuningSpec._field_defaults[name] for name in TuningSpec._fields[legacy_len:]
     )
-    fc = KernelFuncConfig(*func[:12])
+    fc = KernelFuncConfig(*func[:epilogue_idx])
     tc = KernelTuningConfig(fc, *tuning[:legacy_len])
     assert _plain(fc.epilogue) == EpilogueMode.DEFAULT
     for name in TuningSpec._fields[legacy_len:]:
         assert _plain(getattr(tc, name)) == getattr(tuning, name)
     assert _plain(_validate(tc, 4096, 7168))
+
+
+def test_k_width_and_transposed_removed_and_specs_normalized(config):
+    assert KernelFuncConfig.__aggregate_fields__ == FuncSpec._fields
+    assert KernelTuningConfig.__aggregate_fields__ == ("func_cfg",) + TuningSpec._fields
+    default_cfg = conf.get_gluon_config_uncached(
+        128, 4096, 7168, DtypeQuant.MXFP4, DtypeQuant.MXFP4
+    )
+    for field in ("k_width", "transposed"):
+        assert field not in default_cfg
+        assert field not in TuningSpec._fields
+        assert field not in KernelTuningConfig.__aggregate_fields__
+
+    # Legacy dictionaries carrying pinned k_width/transposed remain accepted and ignored.
+    assert _tuning_spec({**config, "k_width": None, "transposed": True}) == _tuning_spec(
+        config
+    )
+    assert _tuning_spec({**config, "k_width": 8, "transposed": False}) == _tuning_spec(
+        config
+    )
+
+    # Keyword construction preserves normalizations and rejects removed knobs.
+    fc = KernelFuncConfig(
+        **_func_spec()._asdict()
+        | {
+            "weight_gu_hbm_layout": WeightGuHbmLayout.SPLIT,
+            "epilogue": EpilogueMode.NOP,
+        }
+    )
+    assert type(fc.weight_gu_hbm_layout.value) is int
+    assert type(fc.epilogue.value) is int and fc.epilogue.value == int(EpilogueMode.NOP)
+
+    base_kwargs = _tuning_spec(config)._asdict()
+    tc = KernelTuningConfig(
+        fc,
+        **(
+            base_kwargs
+            | {
+                "WARP_PIPELINE": True,
+                "WAIT_COMMIT_SCHEME": WaitCommitScheme.PER_PANE,
+                "A_SCALE_SORTED_SHUFFLED": 1,
+            }
+        ),
+    )
+    for name in ("mfma_instr_shape", "warps_per_cta", "tiles_per_warp"):
+        assert type(getattr(tc, name).value) is list
+    assert type(tc.WARP_PIPELINE.value) is int and tc.WARP_PIPELINE.value == 1
+    assert type(tc.WAIT_COMMIT_SCHEME.value) is int
+    assert tc.A_SCALE_SORTED_SHUFFLED.value is True
+
+    for field, val in (("k_width", 8), ("transposed", False)):
+        with pytest.raises(TypeError, match=field):
+            TuningSpec(**base_kwargs, **{field: val})
+        with pytest.raises(TypeError, match=field):
+            KernelTuningConfig(fc, **base_kwargs, **{field: val})
+
+    # Derived operand k_width and transposed=True layout behavior are preserved.
+    layout_mx = KernelLayout(tc)
+    assert layout_mx.dot_result_fragment_layout.value.transposed is True
+    assert layout_mx.fragment_layout(0, False).k_width == 16
+    assert layout_mx.fragment_layout(1, False).k_width == 16
 
 
 @pytest.mark.parametrize(
@@ -365,7 +457,7 @@ def test_t256_mxfp8_gemm1_uses_validated_streaming_geometry():
         has_gammas=False,
         has_gather=True,
         has_x_static_scale=False,
-        act=ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        act=ActivationSpec(1.0, None, False),
         out_quant=None,
         config_items=None,
         stream_expert_payload=True,
@@ -895,7 +987,7 @@ def test_gemm2_half_m_tile_needs_the_entry(gemm2_tables):
 def test_gemm1_launch_takes_the_gemm1_half_m_tile():
     # A GEMM1 launch gets the GEMM1 half-height tile (the block_m / 2 config, same
     # BLOCK_N), not the GEMM2 family's bm128_half_tile entry.
-    act = ActivationSpec(int(ActKind.SILU), 1.0, None, False)
+    act = ActivationSpec(1.0, None, False)
     *_, config, tuning, half = _gemm2_spec(128, act, True)
     assert config["HALF_M_TILE"] and half is not None
     assert _plain(half.BLOCK_M) == 64
@@ -1028,7 +1120,7 @@ def test_streaming_expert_payload_respects_explicit_config(explicit):
         has_gammas=False,
         has_gather=True,
         has_x_static_scale=False,
-        act=ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        act=ActivationSpec(1.0, None, False),
         out_quant=None,
         config_items=tuple(
             sorted((key, conf._hashable(value)) for key, value in config.items())
@@ -1117,9 +1209,8 @@ def test_commit_scheme_counts_real_payload_and_scale_groups(
         maybe_unwrap(layout.num_n_slots)
     )
     assert sum(len(schedule.commits(loop, pane)) for pane in range(panes)) == groups
-    # commit_per_stage is the predicate the emitter actually branches on; the
-    # wait_at_stage_head alias it used to go through had no production caller.
-    assert _plain(tc.commit_per_stage()) is stage_head
+    # commit_per_tile is the predicate the emitter branches on.
+    assert _plain(schedule.commit_per_tile) is stage_head
 
 
 @pytest.mark.parametrize("has_scales", [False, True])
@@ -1409,8 +1500,6 @@ def test_small_payload_tiles_use_register_rings(config):
         *_func_spec()._replace(
             token_dtype_quant=int(DtypeQuant.BF16),
             expert_dtype_quant=int(DtypeQuant.BF16),
-            token_online_quant=int(DtypeQuant.BF16),
-            expert_online_quant=int(DtypeQuant.BF16),
             output_quant=None,
         )
     )
@@ -1449,8 +1538,6 @@ def test_absent_scales_do_not_participate_in_depth_unroll_or_validation(
         *_func_spec()._replace(
             token_dtype_quant=int(DtypeQuant.BF16),
             expert_dtype_quant=int(DtypeQuant.BF16),
-            token_online_quant=int(DtypeQuant.BF16),
-            expert_online_quant=int(DtypeQuant.BF16),
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
@@ -1596,8 +1683,6 @@ def test_shuffled_k128_scales_constrain_lcm_unroll(config, independent):
         *_func_spec()._replace(
             token_dtype_quant=int(DtypeQuant.MXFP8),
             expert_dtype_quant=int(DtypeQuant.MXFP8),
-            token_online_quant=int(DtypeQuant.MXFP8),
-            expert_online_quant=int(DtypeQuant.MXFP8),
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
@@ -1619,8 +1704,6 @@ def test_runtime_epilogue_rejects_multistep_scale_cadence(config):
         *_func_spec()._replace(
             token_dtype_quant=int(DtypeQuant.MXFP8),
             expert_dtype_quant=int(DtypeQuant.MXFP8),
-            token_online_quant=int(DtypeQuant.MXFP8),
-            expert_online_quant=int(DtypeQuant.MXFP8),
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
@@ -1759,8 +1842,6 @@ def test_independent_buffer_schedule_without_scales(config, scheme, register_b, 
         *_func_spec()._replace(
             token_dtype_quant=int(DtypeQuant.BF16),
             expert_dtype_quant=int(DtypeQuant.BF16),
-            token_online_quant=int(DtypeQuant.BF16),
-            expert_online_quant=int(DtypeQuant.BF16),
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
@@ -1771,7 +1852,7 @@ def test_independent_buffer_schedule_without_scales(config, scheme, register_b, 
     _assert_minimal_peel(_schedule(tc, layout, minimum), layout)
 
 
-_SILU = ActivationSpec(int(ActKind.SILU), 1.0, None, False)
+_SILU = ActivationSpec(1.0, None, False)
 
 
 def _gemm1_tuning(block_m, N, dq_a, out_quant, epilogue=EpilogueMode.DEFAULT, **cfg):
@@ -1893,3 +1974,242 @@ def test_environment_wins_over_the_a8w4_gemm1_b_ring(monkeypatch):
     for N in (4096, 6144):
         config = conf._default_launch_config(128, N, 7168, *dq, False, True)
         assert config["B_NUM_BUFFER"] == 3
+
+
+class _HostMetadataOnlyTensor:
+    """Fake tensor exposing only host shape/size metadata and rejecting device ops."""
+
+    def __init__(self, shape, elem_size):
+        self.shape = tuple(shape)
+        self._elem_size = elem_size
+
+    def numel(self):
+        return math.prod(self.shape)
+
+    def element_size(self):
+        return self._elem_size
+
+    def _forbid(self, *args, **kwargs):
+        raise AssertionError("device or tensor arithmetic operation is forbidden")
+
+    __getattr__ = _forbid
+    __gt__ = __lt__ = __ge__ = __le__ = _forbid
+    __add__ = __radd__ = __sub__ = __rsub__ = _forbid
+    __mul__ = __rmul__ = __truediv__ = __floordiv__ = _forbid
+    __int__ = __float__ = __bool__ = _forbid
+
+
+@pytest.mark.parametrize(
+    "kernel, a_shape, a_es, b_shape, b_es, y_shape, y_es, N, K",
+    [
+        # gemm1: gathered MXFP4 -> bf16 output (N // 2)
+        (_moe_gluon_gemm1, (16, 3584), 1, (33, 3584, 4096), 1, (1, 128, 2048), 2, 4096, 7168),
+        # gemm1: fused MXFP4 output (packed uint8, N // 4)
+        (_moe_gluon_gemm1, (16, 3584), 1, (33, 3584, 4096), 1, (1, 128, 1024), 1, 4096, 7168),
+        # gemm1: fused MXFP8 output (fp8, N // 2)
+        (_moe_gluon_gemm1, (16, 7168), 1, (33, 3584, 4096), 1, (1, 128, 2048), 1, 4096, 7168),
+        # gemm2: sorted MXFP8 + preshuffled MXFP4 weights -> bf16 output (N)
+        (_moe_gluon_gemm2, (128, 2048), 1, (33, 1024 * 7168), 1, (1, 128, 7168), 2, 7168, 2048),
+    ],
+)
+def test_moe_gemm_launch_metadata_uses_host_metadata_only(
+    kernel, a_shape, a_es, b_shape, b_es, y_shape, y_es, N, K
+):
+    assert kernel.launch_metadata is moe_gemm_launch_metadata
+    args = {
+        "a_ptr": _HostMetadataOnlyTensor(a_shape, a_es),
+        "b_ptr": _HostMetadataOnlyTensor(b_shape, b_es),
+        "res_ptr": _HostMetadataOnlyTensor(y_shape, y_es),
+        "rt_expt_hist": _HostMetadataOnlyTensor((b_shape[0],), 4),
+        "CFG_N": gl.constexpr(N),
+        "CFG_K": gl.constexpr(K),
+    }
+    assert set(args) <= set(kernel.arg_names)
+
+    meta = moe_gemm_launch_metadata(
+        (1, 1, 1), types.SimpleNamespace(name=kernel.__name__), args
+    )
+    m = y_shape[1]
+    assert meta["name"] == f"{kernel.__name__} [M={m}, N={N}, K={K}]"
+    assert meta["flops32"] == 2.0 * m * N * K
+    assert meta["bytes"] == (
+        m * a_shape[-1] * a_es
+        + m * y_shape[-1] * y_es
+        + math.prod(b_shape) * b_es
+    )
+
+
+@pytest.mark.parametrize(
+    "dq_a, dq_b",
+    [
+        (DtypeQuant.BF16, DtypeQuant.MXFP4),
+        (DtypeQuant.MXFP4, DtypeQuant.BF16),
+        (DtypeQuant.BF16, DtypeQuant.MXFP8),
+    ],
+)
+def test_mixed_bf16_operands_are_rejected(config, dq_a, dq_b):
+    from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DotKind
+
+    assert not hasattr(DotKind, "UPCAST_MFMA")
+    fc = KernelFuncConfig(
+        *_func_spec()._replace(
+            token_dtype_quant=int(dq_a),
+            expert_dtype_quant=int(dq_b),
+            output_quant=None,
+        )
+    )
+    with pytest.raises(AssertionError, match="mixed BF16"):
+        fc.dot_kind()
+    tc = KernelTuningConfig(fc, *_tuning_spec(config))
+    with pytest.raises(AssertionError, match="mixed BF16"):
+        validate(tc, 4096, 7168)
+
+
+@pytest.mark.parametrize("kernel", [_moe_gluon_gemm1, _moe_gluon_gemm2])
+def test_entry_signature_drops_unread_arguments(kernel):
+    removed = {
+        "a_num_token",
+        "b_num_expert",
+        "rt_scatter_indx",
+        "A_DTYPE_QUANT",
+        "A_HIDDEN_DIM",
+        "A_TOPK",
+        "A_SCALE_SWIZZLE",
+        "B_DTYPE_QUANT",
+        "B_HIDDEN_DIM",
+        "B_FUSED_INTERMEDIATE_DIM",
+        "B_SCALE_SWIZZLE",
+        "RES_DTYPE_QUANT",
+        "RES_OUT_DIM",
+    }
+    assert removed.isdisjoint(kernel.arg_names)
+    assert kernel.arg_names == [
+        "a_ptr",
+        "a_scale_ptr",
+        "a_stride_m",
+        "a_scale_stride_m",
+        "b_ptr",
+        "b_scale_ptr",
+        "b_stride_e",
+        "b_stride_n",
+        "b_scale_stride_e",
+        "res_ptr",
+        "res_scale_ptr",
+        "res_stride_m",
+        "res_scale_stride_m",
+        "res_scale_stride_n",
+        "rt_expt_block_pid_map",
+        "rt_expt_hist",
+        "rt_expt_offs_raw",
+        "rt_expt_offs_sum",
+        "rt_gather_indx",
+        "rt_gammas",
+        "bias_ptr",
+        "stride_bias_e",
+        "x_static_scale_ptr",
+        "grid_m",
+        "grid_n",
+        "NUM_K",
+        "A_SCALE_STRIDE_K",
+        "B_STRIDE_K",
+        "B_SCALE_STRIDE_N",
+        "B_SCALE_STRIDE_K",
+        "RES_STRIDE_N",
+        "RT_N_EXPTS_ACT",
+        "CFG_FUNC",
+        "CFG_TUNING",
+        "CFG_N",
+        "CFG_K",
+        "CFG_TUNING_HALF",
+    ]
+
+
+@pytest.mark.parametrize("apply_swiglu", [True, False], ids=["gemm1", "gemm2"])
+def test_host_launch_args_align_with_entry_signature(config, apply_swiglu, monkeypatch):
+    import torch
+
+    m, n, k, experts, topk = 4, 512, 2560, 2, 2
+    expt_data = types.SimpleNamespace(
+        hist=torch.tensor([4, 4], dtype=torch.int32, device="cpu"),
+        token_offs_raw=torch.tensor([0, 4, 8], dtype=torch.int32, device="cpu"),
+        token_offs_pad=torch.tensor([0, 1, 2], dtype=torch.int32, device="cpu"),
+        block_pid_map=torch.tensor([0, 1], dtype=torch.int32, device="cpu"),
+    )
+    routing_data = types.SimpleNamespace(
+        block_m=128,
+        n_expts_tot=experts,
+        n_expts_act=topk,
+        expt_data=expt_data,
+        n_blocks=lambda *_: experts,
+    )
+    x = torch.empty((m, k // 2), dtype=torch.uint8, device="cpu")
+    w = torch.empty((experts, n, k // 2), dtype=torch.uint8, device="cpu").transpose(
+        1, 2
+    )
+    xs = torch.empty((m, k // 32), dtype=torch.uint8, device="cpu")
+    ws = torch.empty((experts, n, k // 32), dtype=torch.uint8, device="cpu").transpose(
+        1, 2
+    )
+    y = torch.empty(
+        (1, m * topk, n // (2 if apply_swiglu else 1)),
+        dtype=torch.bfloat16,
+        device="cpu",
+    )
+    gather = torch.arange(m * topk, dtype=torch.int32, device="cpu")
+    scatter = torch.arange(m * topk, dtype=torch.int32, device="cpu")
+    cfg = dict(
+        config,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=False,
+        B_PRESHUFFLED=False,
+        ALLOW_B_VIA_LDS=True,
+    )
+
+    captured = {}
+    sentinel = object()
+
+    def spy_fast_launch(kernel, grid_x, args, *metadata):
+        captured["kernel"] = kernel
+        captured["args"] = args
+        return sentinel
+
+    monkeypatch.setattr(host, "_fast_launch", spy_fast_launch)
+    monkeypatch.setattr(host, "_sorted_shuffle_a_scales", lambda *_: None)
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_HALF_M_TILE", "0")
+    result = host.moe_gemm_gluon(
+        y,
+        x,
+        w,
+        xs,
+        ws,
+        None,
+        None,
+        routing_data,
+        gather,
+        scatter,
+        n,
+        k,
+        apply_swiglu,
+        1.0,
+        None,
+        False,
+        config=cfg,
+        gate_up_split=apply_swiglu,
+    )
+    assert result is sentinel
+    kernel = captured["kernel"]
+    args = captured["args"]
+    assert kernel is (_moe_gluon_gemm1 if apply_swiglu else _moe_gluon_gemm2)
+    # Without HALF_M_TILE, CFG_TUNING_HALF uses its default None.
+    assert len(args) == len(kernel.arg_names) - 1
+    named = dict(zip(kernel.arg_names, args))
+    assert named["a_ptr"] is x
+    assert named["b_ptr"] is w
+    assert named["res_ptr"] is y
+    assert named["rt_gather_indx"] is gather
+    assert named["NUM_K"] == k // cfg["BLOCK_K"]
+    assert named["RT_N_EXPTS_ACT"] == topk
+    assert conf._cval(named["CFG_N"]) == n
+    assert conf._cval(named["CFG_K"]) == k
+    assert conf._cval(named["CFG_FUNC"]).token_dtype_quant == int(DtypeQuant.MXFP4)
+    assert conf._cval(named["CFG_TUNING"]).BLOCK_M == 128

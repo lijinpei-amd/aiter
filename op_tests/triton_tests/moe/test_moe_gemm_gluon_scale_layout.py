@@ -16,7 +16,6 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _mfma
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as buffered
-from aiter.ops.triton._gluon_kernels.gfx950.moe import moe_gemm as kernel
 from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
@@ -30,7 +29,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     PAYLOAD,
     SCALE,
     ActivationSpec,
-    ActKind,
     Component,
     DtypeQuant,
     EpilogueMode,
@@ -45,10 +43,8 @@ def _config(dtype=DtypeQuant.MXFP8, fused=True, **overrides):
     fc = KernelFuncConfig(
         dtype,
         dtype,
-        dtype,
-        dtype,
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        ActivationSpec(1.0, None, False),
         int(DtypeQuant.BF16),
         False,
         False,
@@ -68,8 +64,6 @@ def _config(dtype=DtypeQuant.MXFP8, fused=True, **overrides):
         "mfma_instr_shape": (16, 16, 128),
         "warps_per_cta": (2, 2),
         "tiles_per_warp": (2, 2),
-        "k_width": None,
-        "transposed": True,
         "WAVES_PER_EU": 1,
         "TILE_SCHED": 0,
         "GROUP_M": 1,
@@ -314,8 +308,8 @@ def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
     monkeypatch.setattr(gl, "static_range", range)
     monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma)
     monkeypatch.setattr(_mfma, "_dot", _mfma._dot.fn)
-    args = (("A", "A-scale"), ("B", "B-scale"), 13, 1, fc, tc, layout)
-    assert _mfma._maybe_block_dot.fn((), (), 13, 1, fc, tc, layout, False, phase) == 13
+    args = (("A", "A-scale"), ("B", "B-scale"), 13, fc, tc, layout)
+    assert _mfma._maybe_block_dot.fn((), (), 13, fc, tc, layout, False, phase) == 13
     assert calls == []
     assert _mfma._maybe_block_dot.fn(*args, True, phase) == 14
     assert len(calls) == 1
@@ -427,7 +421,7 @@ class _CopyRecorder:
             return (value,) * self._k_fragments(component)
 
     def _k_fragments(self, component):
-        return maybe_unwrap(self.layout.num_k_slots) * self.rs[component]
+        return self.rs[component]
 
     def _read(self, component, tile, buffer):
         r = self.rs[component]
@@ -436,28 +430,8 @@ class _CopyRecorder:
         self.reads[component, tile].append(stage)
         return self.lds[component, tile, buffer]
 
-    def ds_read_frag(
-        self,
-        operand,
-        buffer,
-        tile,
-        k,
-        READ_PAYLOAD,
-        READ_SCALE,
-        SCALE_READ_IDX=None,
-    ):
-        assert k == 0
-        payload = (
-            self._read(Component(operand, PAYLOAD), tile, buffer)
-            if READ_PAYLOAD
-            else None
-        )
-        scale = (
-            self._read(Component(operand, SCALE), tile, SCALE_READ_IDX)
-            if READ_SCALE
-            else None
-        )
-        return payload, scale
+    def ds_read_payload(self, operand, buffer, tile):
+        return self._read(Component(operand, PAYLOAD), tile, buffer)
 
     def ds_read_scale(self, operand, buffer, tile):
         component = Component(operand, SCALE)
@@ -470,10 +444,9 @@ class _CopyRecorder:
     def wait_buffer_load_groups(self, _groups):
         pass
 
-    def dot(self, a, b, acc, num_mini, _fc, _tc, _layout, enabled, phase):
+    def dot(self, a, b, acc, _fc, _tc, _layout, enabled, phase):
         if not enabled:
             return acc
-        assert num_mini == 1
         ap, asc = a
         bp, bsc = b
         history = self.dot_tiles[ap.tile, bp.tile]
@@ -520,6 +493,7 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
         patch.setattr(gl, "assume", check_assumption)
         patch.setattr(gl, "zeros", lambda *_args, **_kwargs: 0)
         patch.setattr(gl, "barrier", lambda: None)
+        patch.setattr(buffered, "amd_sched_barrier", lambda: None)
         patch.setattr(gl.amd.cdna4, "sched_barrier", lambda *_: None)
         patch.setattr(buffered.tl, "range", range)
         patch.setattr(buffered, "pick_stage", lambda _: lambda _name: nullcontext())
@@ -528,28 +502,28 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
             "_replace_fragments",
             "_rotate",
             "_rotate_buffers",
+            "_init_ring",
             "_init_buffers",
+            "_load_comp",
             "_buffer_load_pane",
             "_advance",
             "_ds_read_payload",
             "_ds_read_scale",
+            "_ds_read_comp",
             "_ds_read_pane",
             "_step",
             "_step_live",
-            "_take_reg_pairs",
             "_take_operand_pairs",
+            "_final_operand",
         ):
             patch.setattr(buffered, name, getattr(buffered, name).fn)
         patch.setattr(buffered, "_PipelinePointers", _Pointers)
         patch.setattr(buffered, "_PipelineRegFragments", _Fragments)
-        patch.setattr(kernel, "_PipelineRegFragments", _Fragments)
         patch.setattr(buffered, "_maybe_block_dot", sink.dot)
-        patch.setattr(kernel, "_maybe_block_dot", sink.dot)
-        patch.setattr(kernel, "_take_reg_pairs", kernel._take_reg_pairs.fn)
         ptrs, queues, regs = buffered._run_buffered_pipeline.fn(pc, _Pointers(), stages)
         final = buffered._drain_buffered_pipeline.fn(pc, ptrs, queues, regs, stages)
         if fused:
-            acc = kernel._drain_last_fused.fn(pc, final, None, None, fc, tc, layout)
+            acc = buffered._last_mfma.fn(pc, final, FUSE=True)
         else:
             acc = buffered._last_mfma.fn(pc, final)
     assert acc == (stages,) * 4
@@ -605,3 +579,80 @@ def test_pipeline_phases_and_packed_scale_addresses(
         assert validate(tc.config, 4096, stages * 128)
         assert validate_pipeline(tc.config, layout.config, stages * 128)
         _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused)
+
+
+def test_unpacked_register_scale_preserves_mapping_and_contiguity():
+    """Unpacked register scales only hoist register lead bases and match load width."""
+    # 32-row GEMM1 tile: [16, 0] is a warp basis and [0, 4] is a reg basis.
+    tc_warp16 = _config(
+        DtypeQuant.MXFP4,
+        fused=False,
+        BLOCK_M=32,
+        BLOCK_N=128,
+        BLOCK_K=256,
+        VGPR_PREFETCH_K=256,
+        SLOT_M=32,
+        SLOT_N=64,
+        NUM_LDS_BUFFER=2,
+        K_UNROLL=3,
+        warps_per_cta=(1, 4),
+        tiles_per_warp=(2, 1),
+        ALLOW_B_VIA_LDS=False,
+        B_PRESHUFFLED=True,
+        ALLOW_B_SCALE_VIA_LDS=False,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=True,
+    )
+    assert validate(tc_warp16, 4096, 7168)
+    layout = KernelLayout(tc_warp16)
+    assert not layout.scale_packed_ok(1)
+    frag = layout.scale_slot_fragment_layout(1)
+    hbm = layout.hbm_offset_layout(1, True)
+    assert [list(b) for b in hbm.warp_bases] == [list(b) for b in frag.warp_bases]
+    assert [list(b) for b in hbm.lane_bases] == [list(b) for b in frag.lane_bases]
+    assert [16, 0] in [list(b) for b in hbm.warp_bases]
+    assert [16, 0] not in [list(b) for b in hbm.reg_bases]
+    assert sorted(map(tuple, hbm.reg_bases)) == sorted(map(tuple, frag.reg_bases))
+    assert layout.scale_reg_load_contiguity(1) == 1
+    coords = {
+        _thread_coordinate(hbm, reg, lane, warp)
+        for warp in range(maybe_unwrap(layout.num_warps))
+        for lane in range(64)
+        for reg in range(1 << len(hbm.reg_bases))
+    }
+    assert len(coords) == hbm.shape[0] * hbm.shape[1]
+
+    # Unpacked K512 tile: both [16, 0] and [0, 4] are register bases -> contiguity 4.
+    tc_both = _config(
+        DtypeQuant.MXFP4,
+        BLOCK_N=256,
+        BLOCK_K=512,
+        VGPR_PREFETCH_K=512,
+        SLOT_N=128,
+        NUM_LDS_BUFFER=2,
+        K_UNROLL=2,
+        warps_per_cta=(1, 4),
+        tiles_per_warp=(2, 2),
+        ALLOW_B_VIA_LDS=False,
+        B_PRESHUFFLED=True,
+        ALLOW_B_SCALE_VIA_LDS=False,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=True,
+    )
+    assert validate(tc_both, 4096, 7168)
+    layout_both = KernelLayout(tc_both)
+    assert not layout_both.scale_packed_ok(1)
+    hbm_both = layout_both.hbm_offset_layout(1, True)
+    assert [list(b) for b in hbm_both.reg_bases[:2]] == [[16, 0], [0, 4]]
+    assert layout_both.scale_reg_load_contiguity(1) == 4
+
+    # Only [16, 0] leading -> contiguity 2.
+    tc_two = _config(
+        DtypeQuant.MXFP8,
+        BLOCK_K=128,
+        VGPR_PREFETCH_K=128,
+        ALLOW_B_SCALE_VIA_LDS=False,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=False,
+    )
+    assert KernelLayout(tc_two).scale_reg_load_contiguity(1) == 2

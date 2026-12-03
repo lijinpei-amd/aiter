@@ -12,23 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import (
-    DotKind,
-    DtypeQuant,
-    EpilogueMode,
-    ScaleSwizzle,
-    SchedMode,
-    WaitCommitScheme,
-    WarpPipeline,
-    dq_has_scale,
-    dq_mx_format,
-    dq_pack_divisor,
-    dq_uses_mfma_scaled,
-    strip_annotate,
-)
-from ._lang import (
-    const as _c,
-)
+from ._lang import strip_annotate
 
 __all__ = [
     "A_PAYLOAD",
@@ -43,7 +27,6 @@ __all__ = [
     "PAYLOAD",
     "SCALE",
     "A",
-    "ActKind",
     "ActivationSpec",
     "B",
     "CompSlot",
@@ -53,14 +36,11 @@ __all__ = [
     "DtypeQuant",
     "EpilogueMode",
     "FuncSpec",
-    "NonQuantExpertTensor",
-    "NonQuantTokenTensor",
     "Pane",
     "QuantExpertTensor",
     "QuantTokenTensor",
     "ResultTensor",
     "RoutingMeta",
-    "ScaleSwizzle",
     "SchedMode",
     "TileSched",
     "TuningSpec",
@@ -70,7 +50,6 @@ __all__ = [
     "dq_has_scale",
     "dq_mx_format",
     "dq_pack_divisor",
-    "dq_uses_mfma_scaled",
 ]
 
 
@@ -230,9 +209,98 @@ LDS_EPILOGUE_RESERVE_BYTES = 4096
 LDS_USABLE_BYTES = LDS_CAP_BYTES - LDS_EPILOGUE_RESERVE_BYTES
 
 
-class ActKind(IntEnum):
-    SILU = 0  # alpha == 1.0
-    SWIGLU_OAI = 1  # alpha != 1.0
+class DtypeQuant(IntEnum):
+    """Tensor payload dtype together with its quantisation scheme."""
+
+    BF16 = 0  # bf16, no scale
+    FP8_E4M3 = 1  # fp8 e4m3, unit scales (folded into V_MFMA_*_F8F6F4)
+    MXFP4 = 2  # E2M1, 2 per byte packed along K, uint8 E8M0 group 32 along K
+    MXFP8 = 3  # E4M3, uint8 E8M0 group 32 along K
+
+
+@gluon.constexpr_function
+def dq_has_scale(dq):
+    return dq in (int(DtypeQuant.MXFP4), int(DtypeQuant.MXFP8))
+
+
+@gluon.constexpr_function
+def dq_pack_divisor(dq):
+    """Logical elements per stored container along K."""
+    return 2 if dq == int(DtypeQuant.MXFP4) else 1
+
+
+@gluon.constexpr_function
+def dq_mx_format(dq):
+    """The ``a_format`` / ``b_format`` string ``mfma_scaled`` wants."""
+    if dq == int(DtypeQuant.MXFP4):
+        return "e2m1"
+    if dq in (int(DtypeQuant.MXFP8), int(DtypeQuant.FP8_E4M3)):
+        return "e4m3"
+    return None
+
+
+class EpilogueMode(IntEnum):
+    """Epilogue arithmetic, including shape-preserving benchmark ablations.
+
+    Both NOP modes keep the gated reduction (gate * up), output quantisation and
+    stores, so they preserve the output shape and traffic. NOP_ACTIVATION omits the
+    activation function; NOP also omits bias and gammas. Operand dequantisation,
+    including a per-tensor activation scale, still applies in every mode.
+    """
+
+    DEFAULT = 0
+    NOP_ACTIVATION = 1
+    NOP = 2
+
+
+class SchedMode(IntEnum):
+    """Backend scheduling hint for a K stage without compiler warp pipelining."""
+
+    NONE = 0
+    IGLP_0 = 1
+    IGLP_1 = 2
+    MFMA_16 = 3  # 4 x (16 MFMA, 6 LDS reads, 4 VMEM operations)
+    MFMA_8 = 4  # 8 x (8 MFMA, 3 LDS reads, 2 VMEM operations)
+
+
+class DotKind(IntEnum):
+    """Which CDNA4 matrix instruction an operand pair maps onto."""
+
+    MFMA = 0  # bf16 x bf16
+    MFMA_SCALED = 1  # any fp4/fp8 pair, incl. FP8 x FP8 with unit scales
+
+
+class WarpPipeline(IntEnum):
+    """Which inter-wave ping-pong the K-loop step is built for.
+
+    The step places MFMA and memory work in regions selected by
+    ``_lang.pick_warp_pipeline_stage``.
+
+    * ``NONE`` -- no borders. One wave group, the MFMAs and the memory work overlapped
+      only by the machine scheduler.
+    * ``COMPILER`` -- hand the ``mfma``/``mem`` halves to
+      ``TritonAMDGPUWarpPipeline``, which turns the interleave into a two-wave-group
+      ping-pong. Needs ``VGPR_PREFETCH_K == BLOCK_K`` and only applies inside the
+      ``tl.range`` body.
+    """
+
+    NONE = 0
+    COMPILER = 1
+
+
+class WaitCommitScheme(IntEnum):
+    """Commit granularity and wait placement for the live HBM-to-LDS pipeline.
+
+    ``PER_OP`` commits each asynchronous copy separately, ``PER_PANE`` commits after
+    each pane, and the per-stage modes commit once at their respective pipeline
+    boundary. Direct-register loads contribute no asynchronous group.
+    """
+
+    PER_OP = 1
+    PER_PANE = 2
+    # Preserve the whole-stage setting used by existing cold-bench recipes.
+    PER_STAGE_WHOLE = 3
+    PER_STAGE_WARP_PIPELINE = 4
 
 
 class DSReadOperand(IntFlag):
@@ -279,8 +347,6 @@ class FuncSpec(NamedTuple):
 
     token_dtype_quant: int
     expert_dtype_quant: int
-    token_online_quant: int
-    expert_online_quant: int
     mma_acc_dtype: object
     activation: object  # ActivationSpec | None
     output_quant: int | None
@@ -312,8 +378,6 @@ class TuningSpec(NamedTuple):
     mfma_instr_shape: tuple
     warps_per_cta: tuple
     tiles_per_warp: tuple
-    k_width: int
-    transposed: bool
     WAVES_PER_EU: int
     TILE_SCHED: int
     GROUP_M: int
@@ -402,107 +466,25 @@ class ActivationSpec(NamedTuple):
     that very function, so the numerics cannot drift from the Triton path.
     """
 
-    kind: int  # ActKind
     alpha: float  # 1.0 (GLM, DSv4) | 1.702 (M3)
     limit: float | None  # None (GLM) | 10.0 (DSv4) | 7.0 (M3)
     add_residual: bool  # False | False | True
 
 
-class NonQuantTokenTensor(NamedTuple):
-    """bf16 activations. ``stride_k`` is pinned to 1 by the layout contract."""
-
-    dtype_quant: gl.constexpr
-    ptr: gl.tensor
-    num_token: gl.tensor  # runtime
-    stride_m: gl.tensor
-    hidden_dim: gl.constexpr  # logical K extent
-    topk: gl.constexpr
-
-    @staticmethod
-    def make(dtype_quant, ptr, num_token, stride_m, hidden_dim, topk):
-        return NonQuantTokenTensor(
-            _c(int(dtype_quant)), ptr, num_token, stride_m, _c(hidden_dim), _c(topk)
-        )
-
-
 class QuantTokenTensor(NamedTuple):
-    """MXFP4 / MXFP8 activations plus their E8M0 scales."""
+    """Token activations plus their optional E8M0 scales."""
 
-    dtype_quant: gl.constexpr
     ptr: gl.tensor
     scale_ptr: gl.tensor
-    num_token: gl.tensor
     stride_m: gl.tensor  # payload elements, i.e. hidden_dim // 2 for MXFP4
     # Preserve row alignment below 16 bytes for direct-to-LDS scale copies.
     scale_stride_m: gl.constexpr
     scale_stride_k: gl.constexpr  # constexpr: folds the stage bump into the address
-    hidden_dim: gl.constexpr  # logical extent; packed extent from dtype_quant
-    topk: gl.constexpr
-    scale_swizzle: gl.constexpr
-
-    @staticmethod
-    def make(
-        dtype_quant,
-        ptr,
-        scale_ptr,
-        num_token,
-        stride_m,
-        scale_stride_m,
-        scale_stride_k,
-        hidden_dim,
-        topk,
-        scale_swizzle,
-    ):
-        return QuantTokenTensor(
-            _c(int(dtype_quant)),
-            ptr,
-            scale_ptr,
-            num_token,
-            stride_m,
-            scale_stride_m,
-            scale_stride_k,
-            _c(hidden_dim),
-            _c(topk),
-            _c(int(scale_swizzle)),
-        )
-
-
-class NonQuantExpertTensor(NamedTuple):
-    """bf16 weights, ``(E, K, N)`` with ``stride(-2) == 1``."""
-
-    dtype_quant: gl.constexpr
-    ptr: gl.tensor
-    stride_e: gl.tensor
-    stride_k: gl.tensor
-    stride_n: gl.tensor
-    num_expert: gl.tensor
-    hidden_dim: gl.constexpr
-    fused_intermediate_dim: gl.constexpr  # 2*I for stage 1, I for stage 2
-
-    @staticmethod
-    def make(
-        dtype_quant, ptr, stride_e, stride_k, stride_n, num_expert, hidden_dim, fused
-    ):
-        return NonQuantExpertTensor(
-            _c(int(dtype_quant)),
-            ptr,
-            stride_e,
-            stride_k,
-            stride_n,
-            num_expert,
-            _c(hidden_dim),
-            _c(fused),
-        )
 
 
 class QuantExpertTensor(NamedTuple):
-    """MXFP4 / MXFP8 weights, ``(E, K/2, N)`` with ``stride(-2) == 1``, plus scales.
+    """Expert weights, ``(E, K/pack, N)`` with ``stride(-2) == 1``, plus optional scales."""
 
-    ``hidden_dim`` is always the *logical* K extent; the stored extent is
-    ``hidden_dim // dq_pack_divisor(dtype_quant)``.
-    """
-
-    dtype_quant: gl.constexpr
     ptr: gl.tensor
     scale_ptr: gl.tensor
     stride_e: gl.tensor
@@ -511,42 +493,6 @@ class QuantExpertTensor(NamedTuple):
     scale_stride_e: gl.tensor
     scale_stride_n: gl.tensor
     scale_stride_k: gl.constexpr  # constexpr: folds the stage bump into the address
-    num_expert: gl.tensor
-    hidden_dim: gl.constexpr
-    fused_intermediate_dim: gl.constexpr
-    scale_swizzle: gl.constexpr
-
-    @staticmethod
-    def make(
-        dtype_quant,
-        ptr,
-        scale_ptr,
-        stride_e,
-        stride_k,
-        stride_n,
-        scale_stride_e,
-        scale_stride_n,
-        scale_stride_k,
-        num_expert,
-        hidden_dim,
-        fused,
-        scale_swizzle,
-    ):
-        return QuantExpertTensor(
-            _c(int(dtype_quant)),
-            ptr,
-            scale_ptr,
-            stride_e,
-            stride_k,
-            stride_n,
-            scale_stride_e,
-            scale_stride_n,
-            scale_stride_k,
-            num_expert,
-            _c(hidden_dim),
-            _c(fused),
-            _c(int(scale_swizzle)),
-        )
 
 
 class ResultTensor(NamedTuple):
@@ -554,40 +500,16 @@ class ResultTensor(NamedTuple):
 
     ``ptr`` addresses a ``(1, M, N)`` buffer -- ``reduce_grouped`` indexes the leading
     split-k axis even though ``split_k`` is unconditionally 1 here, so the axis must
-    not be dropped. ``scale_ptr`` is non-None only for the fused MXFP4 output quant,
-    in which case ``ptr`` holds the E2M1 payload (``N/2`` uint8 columns).
+    not be dropped. ``scale_ptr`` is non-None only for the fused MX output quant,
+    in which case ``ptr`` holds the quantized payload.
     """
 
-    dtype_quant: gl.constexpr
     ptr: gl.tensor
     scale_ptr: gl.tensor
     stride_m: gl.tensor
     stride_n: gl.tensor
     scale_stride_m: gl.tensor
     scale_stride_n: gl.tensor
-    out_dim: gl.constexpr  # emitted N (already halved for a gated activation)
-
-    @staticmethod
-    def make(
-        dtype_quant,
-        ptr,
-        scale_ptr,
-        stride_m,
-        stride_n,
-        scale_stride_m,
-        scale_stride_n,
-        out_dim,
-    ):
-        return ResultTensor(
-            _c(int(dtype_quant)),
-            ptr,
-            scale_ptr,
-            stride_m,
-            stride_n,
-            scale_stride_m,
-            scale_stride_n,
-            _c(out_dim),
-        )
 
 
 class RoutingMeta(NamedTuple):
@@ -599,28 +521,5 @@ class RoutingMeta(NamedTuple):
     expt_offs_raw: gl.tensor  # int32 [n_expts_tot + 1]
     expt_offs_sum: gl.tensor  # int32 scalar (token_offs_pad[-1])
     gather_indx: gl.tensor  # uint16 if n_gates <= 65535 else int32
-    scatter_indx: gl.tensor  # may be None
     gammas: gl.tensor  # fp32 [n_gates]; may be None
     n_expts_act: gl.constexpr
-
-    @staticmethod
-    def make(
-        expt_block_pid_map,
-        expt_hist,
-        expt_offs_raw,
-        expt_offs_sum,
-        gather_indx,
-        scatter_indx,
-        gammas,
-        n_expts_act,
-    ):
-        return RoutingMeta(
-            expt_block_pid_map,
-            expt_hist,
-            expt_offs_raw,
-            expt_offs_sum,
-            gather_indx,
-            scatter_indx,
-            gammas,
-            _c(n_expts_act),
-        )

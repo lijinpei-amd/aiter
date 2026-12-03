@@ -37,8 +37,6 @@ def _config(mask=0, pipeline=WarpPipeline.NONE):
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(1, 4),
         tiles_per_warp=(2, 2),
-        k_width=None,
-        transposed=True,
         WAVES_PER_EU=0,
         TILE_SCHED=0,
         GROUP_M=1,

@@ -21,7 +21,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import constexpr_fields
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
-    ActKind,
     DtypeQuant,
     FuncSpec,
     TuningSpec,
@@ -36,10 +35,8 @@ def _epilogue_config(split, num_warps):
     func = FuncSpec(
         int(DtypeQuant.MXFP4),
         int(DtypeQuant.MXFP4),
-        int(DtypeQuant.MXFP4),
-        int(DtypeQuant.MXFP4),
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.702, 7.0, True),
+        ActivationSpec(1.702, 7.0, True),
         int(DtypeQuant.MXFP4),
         False,
         False,
@@ -58,8 +55,6 @@ def _epilogue_config(split, num_warps):
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(num_warps // 4, 4),
         tiles_per_warp=(2, 2),
-        k_width=8,
-        transposed=True,
         WAVES_PER_EU=0,
         TILE_SCHED=0,
         GROUP_M=1,

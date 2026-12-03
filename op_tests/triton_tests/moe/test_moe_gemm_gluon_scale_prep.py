@@ -14,9 +14,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
-    ActKind,
     DtypeQuant,
-    ScaleSwizzle,
     WeightGuHbmLayout,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
@@ -44,7 +42,7 @@ def _spec(**overrides):
         "dq_a": DtypeQuant.MXFP8, "dq_b": DtypeQuant.MXFP8,
         "small_grid": False, "has_bias": False, "has_gammas": False,
         "has_gather": True, "has_x_static_scale": False,
-        "act": ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        "act": ActivationSpec(1.0, None, False),
         "out_quant": None, "config_items": None, "gate_up_split": False,
     }
     args.update(overrides)
@@ -365,12 +363,6 @@ def test_b_scale_layout_follows_the_input_and_a_sort_is_prepared_or_restored(
     assert args["a_scale_stride_m"] == (0 if a_shuffled else case.xs.stride(0))
     assert args["A_SCALE_STRIDE_K"] == (32 if a_shuffled else case.xs.stride(1))
     assert args["B_SCALE_STRIDE_K"] == (32 if cdna4 else case.ws.stride(1))
-    assert conf._cval(args["A_SCALE_SWIZZLE"]) == (
-        ScaleSwizzle.SORTED_SHUFFLED if a_shuffled else ScaleSwizzle.NONE
-    )
-    assert conf._cval(args["B_SCALE_SWIZZLE"]) == (
-        ScaleSwizzle.CDNA4_SCALE if cdna4 else ScaleSwizzle.NONE
-    )
 
 
 @pytest.mark.parametrize(

@@ -114,24 +114,6 @@ class _ScheduleConfig:
     def num_buffers(self, idx, scale=False):
         return 3
 
-    def commit_per_op(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_OP
-
-    def commit_per_pane(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_PANE
-
-    def commit_per_stage(self):
-        return self.WAIT_COMMIT_SCHEME in (
-            WaitCommitScheme.PER_STAGE_WARP_PIPELINE,
-            WaitCommitScheme.PER_STAGE_WHOLE,
-        )
-
-    def commit_per_stage_warp_pipeline(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_STAGE_WARP_PIPELINE
-
-    def commit_per_stage_whole(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_STAGE_WHOLE
-
     def ds_read_in_mfma(self, operand, scale=False):
         return False
 
@@ -304,7 +286,6 @@ def _steady_step(tc):
 def _trace_emitter(tc, monkeypatch, defer_stage_commit=False):
     tc.ALLOW_B_VIA_LDS = True
     tc.num_buffers = lambda operand, scale=False: 3
-    tc.num_k_slots = 1
     tc.operand_elem_ty = lambda operand: SimpleNamespace(primitive_bitwidth=8)
     sink = _LDSRecorder(tc)
     schedule, step = _steady_step(tc)
@@ -348,6 +329,7 @@ def _trace_emitter(tc, monkeypatch, defer_stage_commit=False):
         patch.setattr(_lds, "_buffer_load_to_lds", sink.copy)
         patch.setattr(buffered, "_index", buffered._index.fn)
         patch.setattr(buffered, "_replace_fragments", buffered._replace_fragments.fn)
+        patch.setattr(buffered, "_load_comp", buffered._load_comp.fn)
         patch.setattr(buffered.gl, "static_range", range)
         patch.setattr(buffered.gl, "assume", check_assumption)
         for pane in range(tc.nm * tc.nn):
@@ -457,12 +439,7 @@ def test_register_only_panes_need_no_cooperative_fence(scheme, monkeypatch):
 
     waits, barriers = [], []
     tc = _config((4, 2), scheme, False, "register-payloads")
-    tc.num_k_slots = 1
     tc.warp_pipeline_compiler = lambda: False
-    tc.commit_per_stage_warp_pipeline = lambda: (
-        scheme == WaitCommitScheme.PER_STAGE_WARP_PIPELINE
-    )
-    tc.commit_per_stage_whole = lambda: scheme == WaitCommitScheme.PER_STAGE_WHOLE
     tc.SCHED_MODE = 0
     tc.BLOCK_K = 256
     tc.ds_read_in_mfma = lambda *args: False
@@ -481,6 +458,7 @@ def test_register_only_panes_need_no_cooperative_fence(scheme, monkeypatch):
     )
     monkeypatch.setattr(pipeline.gl, "barrier", lambda: barriers.append(True))
     monkeypatch.setattr(pipeline.gl, "static_range", range)
+    monkeypatch.setattr(pipeline, "amd_sched_barrier", lambda: None)
     monkeypatch.setattr(pipeline, "_ds_read_pane", lambda *args: ((), (), (), ()))
     monkeypatch.setattr(
         pipeline,
@@ -529,12 +507,7 @@ def test_pipeline_stage_commit_boundaries(
     events = []
     tc = _config((2, 2), scheme, False, "no-scales")
     tc.num_buffers = lambda operand, scale=False: a_depth if operand == 0 else 3
-    tc.num_k_slots = 1
     tc.warp_pipeline_compiler = lambda: compiler
-    tc.commit_per_stage_warp_pipeline = lambda: (
-        scheme == WaitCommitScheme.PER_STAGE_WARP_PIPELINE
-    )
-    tc.commit_per_stage_whole = lambda: scheme == WaitCommitScheme.PER_STAGE_WHOLE
     tc.SCHED_MODE = 0
     tc.BLOCK_K = 256
     tc.ds_read_in_mfma = lambda *args: False
@@ -573,14 +546,20 @@ def test_pipeline_stage_commit_boundaries(
         assert bool(maybe_unwrap(enabled)) == (compiler and in_loop)
         return stage
 
+    buffer_load_fn = pipeline._buffer_load_pane.fn
+
     def buffer_load(pc, ptrs, buffers, *args, **kwargs):
-        assert kwargs["MARK_TILE"] is False
+        assert bool(maybe_unwrap(kwargs["MARK_TILE"])) == (
+            scheme == WaitCommitScheme.PER_STAGE_WARP_PIPELINE
+        )
         events.append(("load",))
-        return buffers
+        return buffer_load_fn(pc, ptrs, buffers, *args, **kwargs)
 
     monkeypatch.setattr(pipeline, "pick_stage", pick_stage)
     monkeypatch.setattr(pipeline.gl, "static_range", range)
+    monkeypatch.setattr(pipeline, "amd_sched_barrier", lambda: None)
     monkeypatch.setattr(pipeline.gl.amd.cdna4, "sched_barrier", lambda mask: None)
+    monkeypatch.setattr(pipeline, "_load_comp", lambda pc, ptrs, ring, *args: ring)
     monkeypatch.setattr(pipeline, "_buffer_load_pane", buffer_load)
     monkeypatch.setattr(pipeline, "_ds_read_pane", lambda *args: ((), (), (), ()))
     monkeypatch.setattr(pipeline, "_take_operand_pairs", lambda *args: ())

@@ -204,7 +204,7 @@ steps that run; `emitted` counts the step bodies in the code, each one entry in 
 | loop | `peeled .. peeled + iters * unroll - 1` | `iters * unroll` | `unroll` | all | yes | yes | a `tl.range` loop whose body is `unroll` steps |
 | remainder | `peeled + iters * unroll .. main - 1` | `rem` | `unroll - 1` if `static_remainder`, else 1 | all | yes | yes | see Remainder below |
 | drain | `main .. num_k - 2` | `depth - 1` | `drain_phases * (depth - 1)` | components with `x < num_k - F` | yes | yes | `_drain_buffered_pipeline`; see Drain below |
-| final MFMA | `num_k - 1` | 1 | - | - | - | yes | `_last_mfma` or `_drain_last_fused`; no wait |
+| final MFMA | `num_k - 1` | 1 | - | - | - | yes | `_last_mfma` (with or without `FUSE`); no wait |
 
 - Prologue step `-1` copies for every component, since `x + F >= 0` at `F >= 1`, and is
   the only prologue step that passes the DS read's `x + 1 >= 0`: it DS-reads K tile 0.
@@ -388,8 +388,11 @@ at every step.
 - A join keeps at most the 16 newest marks. With exactly 16 held, LLVM clamps a larger
   immediate to 15, which waits for more than needed. But a commit after a join that
   dropped marks leaves 17 or more, and a wait with an immediate at least that large
-  then gets no `s_waitcnt vmcnt` at all, although its group may still be in flight
-  (TODO.md). Production immediates are at most 11.
+  then gets no `s_waitcnt vmcnt` at all, although its group may still be in flight. To
+  prevent that, `Schedule` clamps every post-join step's (loop, remainder, and drain)
+  wait immediates to at most 15 while keeping prologue, peeled, and the peeling replay
+  exact. In T0, `prod-a8w8-t1024` and `prod-a8w8-t4096` had post-join immediates of 17
+  and now clamp to 15.
 
 `_compute_wait_plan` computes every immediate:
 
@@ -405,22 +408,25 @@ at every step.
 - **Emitted, not executed.** Remainder steps this `K` does not run take their immediates
   from a second replay with the longest remainder: static-remainder steps past `rem`,
   and the dynamic remainder step when `rem == 0`. The drain copies for the other phases
-  borrow the executed phase's immediates, which are exact for them too (Precondition).
+  borrow the executed phase's immediates, which match theirs up to the post-join clamp
+  of 15 (Precondition).
 - **Epilogue groups.** `_stage_epilogue_inputs` commits `epilogue_groups` groups (bias
   and gammas staged in LDS) between the main loop and the drain. The replay counts them
-  there, so they lengthen only the drain waits whose newest needed copy is older. After
-  the drain, `wait_group(epilogue_wait())` and a barrier retire them.
+  there, so they lengthen only the drain waits whose newest needed copy is older (before
+  the post-join clamp of 15). After the drain, `wait_group(epilogue_wait())` and a
+  barrier retire them.
 - **Precondition.** The replay uses `num_k_tiles(K)` with `K` constexpr, while the loop
   bound `NUM_K` is a runtime argument. The host passes `num_k_tiles(K)`, but any `NUM_K`
   that `validate` accepts, at least `depth + peeled + unroll` and a multiple of every
-  `R`, gets exact immediates too. Loop steps are steady from `peeled` on, and remainder
+  `R`, gets the same immediates (exact for straight-line steps, and exact up to the
+  15-mark clamp for post-join steps). Loop steps are steady from `peeled` on, and remainder
   steps this `K` skips take the longest replay's. With `NUM_K % R == 0`, a drain step's
   copies, DS reads and the history its waits reach back into depend only on `j`, so
   every drain phase's borrowed immediates are its own. Between such `K` the tables
   differ only in the drain rows' `phase`, which the emitter uses modulo `R`. Checked
   2026-10-21: the symbolic emitter (`_execute` in `test_moe_gemm_gluon_buffered_schedule`)
   ran a schedule built for one `num_k` at every other valid `num_k` over two unroll
-  periods, for 26 configs under all 4 schemes, and every wait was exact.
+  periods, for 26 configs under all 4 schemes, and every wait matched the model.
 
 ## Emission invariants
 

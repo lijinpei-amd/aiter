@@ -66,7 +66,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
-    ActKind,
     DtypeQuant,
     EpilogueMode,
     FuncSpec,
@@ -188,10 +187,8 @@ def _config_func_spec(epilogue=EpilogueMode.DEFAULT):
     return FuncSpec(
         int(DQ.MXFP4),
         int(DQ.MXFP4),
-        int(DQ.MXFP4),
-        int(DQ.MXFP4),
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        ActivationSpec(1.0, None, False),
         int(DQ.MXFP4),
         True,
         False,
@@ -207,10 +204,8 @@ def _scale_config(dtype=DQ.MXFP8, fused=True, **overrides):
     fc = KernelFuncConfig(
         dtype,
         dtype,
-        dtype,
-        dtype,
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.0, None, False),
+        ActivationSpec(1.0, None, False),
         int(DQ.BF16),
         False,
         False,
@@ -230,8 +225,6 @@ def _scale_config(dtype=DQ.MXFP8, fused=True, **overrides):
         "mfma_instr_shape": (16, 16, 128),
         "warps_per_cta": (2, 2),
         "tiles_per_warp": (2, 2),
-        "k_width": None,
-        "transposed": True,
         "WAVES_PER_EU": 1,
         "TILE_SCHED": 0,
         "GROUP_M": 1,
@@ -264,8 +257,6 @@ def _register_config(dtype):
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(1, 4),
         tiles_per_warp=(2, 2),
-        k_width=None,
-        transposed=True,
         WAVES_PER_EU=0,
         TILE_SCHED=0,
         GROUP_M=1,
@@ -307,10 +298,8 @@ def _epilogue_config(split, num_warps):
     func = FuncSpec(
         int(DQ.MXFP4),
         int(DQ.MXFP4),
-        int(DQ.MXFP4),
-        int(DQ.MXFP4),
         gl.float32,
-        ActivationSpec(int(ActKind.SILU), 1.702, 7.0, True),
+        ActivationSpec(1.702, 7.0, True),
         int(DQ.MXFP4),
         False,
         False,
@@ -329,8 +318,6 @@ def _epilogue_config(split, num_warps):
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(num_warps // 4, 4),
         tiles_per_warp=(2, 2),
-        k_width=8,
-        transposed=True,
         WAVES_PER_EU=0,
         TILE_SCHED=0,
         GROUP_M=1,
@@ -352,7 +339,7 @@ def _epilogue_config(split, num_warps):
 #
 # Every case is (name, thunk); the thunk returns a KernelTuningConfig.
 
-SILU = ActivationSpec(int(ActKind.SILU), 1.0, None, False)
+SILU = ActivationSpec(1.0, None, False)
 E_TOT, TOPK = 33, 8
 TOKENS = (16, 64, 128, 256, 1024, 4096)
 DTYPES = (
@@ -371,8 +358,6 @@ def tc_from(cfg, func_spec):
 
 def func_spec(dq_a, dq_b, act, out_quant, split, *, gather, gammas, epilogue=0):
     return FuncSpec(
-        int(dq_a),
-        int(dq_b),
         int(dq_a),
         int(dq_b),
         gl.float32,
@@ -514,10 +499,6 @@ def sched_cases():
         # tensor: the 16-row byte-unit LDS order.
         ("bpre-lds", DQ.MXFP4, DQ.MXFP4, {"B_PRESHUFFLED": True}),
         ("bpre-lds-a8w8", DQ.MXFP8, DQ.MXFP8, {"B_PRESHUFFLED": True}),
-        # An explicit k_width override (the default value, through the other branch).
-        ("kwidth16", DQ.MXFP4, DQ.MXFP4, {"k_width": 16}),
-        # transposed=False is asserted against by the result layout: exception path.
-        ("transposed0", DQ.MXFP4, DQ.MXFP4, {"transposed": False}),
         # Raw (unshuffled) scales on the base geometry.
         (
             "raw-scales",
@@ -598,8 +579,6 @@ def _bf16_func():
     return _config_func_spec()._replace(
         token_dtype_quant=int(DQ.BF16),
         expert_dtype_quant=int(DQ.BF16),
-        token_online_quant=int(DQ.BF16),
-        expert_online_quant=int(DQ.BF16),
     )
 
 
@@ -940,7 +919,7 @@ def register_test_cases():
 
 
 def epilogue_test_cases():
-    """test_moe_gemm_gluon_epilogue._epilogue_config: k_width=8 override, 4/8 warps."""
+    """test_moe_gemm_gluon_epilogue._epilogue_config: 4/8 warps."""
     out = []
     for split in (False, True):
         for warps in (4, 8):

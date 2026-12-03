@@ -231,8 +231,6 @@ class KernelLayout:
     _mfma_instr_shape: gl.constexpr
     _weight_gu_hbm_layout: gl.constexpr
     num_warps: gl.constexpr
-    num_k_slots: gl.constexpr
-    num_prefetch_k_slots: gl.constexpr
     num_m_slots: gl.constexpr
     num_n_slots: gl.constexpr
     _component_via_lds: gl.constexpr
@@ -254,7 +252,6 @@ class KernelLayout:
     any_scale_packed: gl.constexpr
     _scale_shape_tile: gl.constexpr
     _scale_slot_shape_storage: gl.constexpr
-    _scale_slot_shape_logical: gl.constexpr
     _scale_fragment_shape_slot: gl.constexpr
     _scale_hbm_offset_layout: gl.constexpr
     _scale_lds_layout: gl.constexpr
@@ -272,9 +269,7 @@ class KernelLayout:
     #: 32 or 128 bits per thread), else 1.
     epilogue_bias_copies: gl.constexpr
     epilogue_input_lds_layout: gl.constexpr
-    epilogue_gamma_shape: gl.constexpr
     epilogue_gamma_buffer_load_lds_layout: gl.constexpr
-    epilogue_bias_shape: gl.constexpr
     epilogue_bias_buffer_load_lds_layout: gl.constexpr
     quant_staging_rows: gl.constexpr
     quant_staging_rotates: gl.constexpr
@@ -348,17 +343,12 @@ class KernelLayout:
             assert (
                 sk & (sk - 1) == 0 and sk % scale_block_k == 0
             ), "SCALE_SLOT_K must be a power of two and a multiple of BLOCK_K / 32"
-        assert (
-            tc.transposed.value
-        ), "transposed=True is pinned, see the module docstring"
         scale_slot_span = tuple(
             (scale_slot_nonk[idx] // slot_nonk[idx], scale_slot_k[idx] // scale_block_k)
             for idx in ops
         )
 
         num_warps = warps[0] * warps[1]
-        num_k_slots = 1
-        num_prefetch_k_slots = 1 if tc.VGPR_PREFETCH_K.value else 0
         num_m_slots = BM // SLOT_M
         num_n_slots = BN // SLOT_N
 
@@ -401,15 +391,7 @@ class KernelLayout:
             for idx in ops
         )
         is_16x16x128 = list(instr) == [16, 16, 128]
-        k_width_override = tc.k_width.value
-        k_width_for = tuple(
-            (
-                payload_copy_contiguity[idx]
-                if k_width_override is None
-                else k_width_override
-            )
-            for idx in ops
-        )
+        k_width_for = payload_copy_contiguity
         lds_unit_rows = tuple(16 if pre else 32 for pre in payload_preshuffled)
         lds_unit_k_bytes = tuple(
             LDS_LANE_BYTES if pre else LDS_UNIT_K_BYTES for pre in payload_preshuffled
@@ -488,9 +470,6 @@ class KernelLayout:
             for idx in ops
         )
 
-        scale_slot_shape_logical = tuple(
-            [scale_slot_nonk[idx], scale_slot_k[idx]] for idx in ops
-        )
         # Storage is one row per scale_unit_nonk rows (a 32-row stripe when
         # shuffled), so an unshuffled scale is stored in its logical shape.
         scale_slot_shape_storage = tuple(
@@ -539,11 +518,12 @@ class KernelLayout:
             if not has_scale[idx]:
                 continue
             frag = payload_fragment_layout[idx]
+            nonk, k = scale_slot_nonk[idx], scale_slot_k[idx]
             scale_fragment_layout_slot[idx] = gl.amd.cdna4.get_mfma_scale_layout(
                 frag, scale_fragment_shape_slot[idx], MX_GROUP
             )
             scale_slot_fragment_layout[idx] = gl.amd.cdna4.get_mfma_scale_layout(
-                frag, scale_slot_shape_logical[idx], MX_GROUP
+                frag, [nonk, k], MX_GROUP
             )
             if scale_via_lds[idx]:
                 lanes_k = WARP_SIZE if scale_preshuffled[idx] else scale_block_k // 4
@@ -553,7 +533,6 @@ class KernelLayout:
                     warps_per_cta=[num_warps, 1],
                     order=[1, 0],
                 )
-            nonk, k = scale_slot_nonk[idx], scale_slot_k[idx]
             scale_slot_lds_view_layout[idx] = gl.SharedLinearLayout(
                 offset_bases=[[16, 0], [0, 4]]
                 + _pow2_bases(0, 2, [1, 2, 4, 8])
@@ -571,14 +550,16 @@ class KernelLayout:
         scale_packed_sel = []
         for idx in ops:
             frag = payload_fragment_layout[idx]
-            sel = (None, None)
-            if (
-                HAS_MFMA_SCALED_PACKED.value
+            nonk, k = scale_slot_nonk[idx], scale_slot_k[idx]
+            packed = (
+                packed_scale_layout(frag, nonk, k)
+                if HAS_MFMA_SCALED_PACKED.value
                 and scale_preshuffled[idx]
                 and slot_nonk[idx] % 32 == 0
-                and packed_scale_layout(frag, scale_slot_nonk[idx], scale_slot_k[idx])
-                is not None
-            ):
+                else None
+            )
+            sel = (None, None)
+            if packed is not None:
                 sel = tuple(
                     packed_scale_sel(
                         frag,
@@ -591,26 +572,19 @@ class KernelLayout:
                 if None in sel:
                     sel = (None, None)
             scale_packed_sel.append(sel)
+            if sel[0] is not None:
+                # A packed scale slot is read and held in its storage order as i32.
+                scale_fragment_shape_slot[idx] = packed_scale_dot_shape(
+                    slot_nonk[idx], scale_block_k, sel[0]
+                )
+                scale_fragment_layout_slot[idx] = packed_scale_dot_layout(
+                    frag, slot_nonk[idx], scale_block_k, sel[0]
+                )
+                scale_slot_fragment_layout[idx] = packed
+                scale_slot_lds_view_layout[idx] = packed_scale_lds_view_layout(nonk, k)
         scale_packed_sel = tuple(scale_packed_sel)
         scale_packed_ok = tuple(sel[0] is not None for sel in scale_packed_sel)
         any_scale_packed = scale_packed_ok[0] or scale_packed_ok[1]
-        # A packed scale slot is read and held in its storage order, as i32: its
-        # storage shape with every four bytes of a row one element. Its slot
-        # fragments stay i32.
-        for idx in ops:
-            sel = scale_packed_sel[idx][0]
-            if sel is None:
-                continue
-            frag = payload_fragment_layout[idx]
-            nonk, k = scale_slot_nonk[idx], scale_slot_k[idx]
-            scale_fragment_shape_slot[idx] = packed_scale_dot_shape(
-                slot_nonk[idx], scale_block_k, sel
-            )
-            scale_fragment_layout_slot[idx] = packed_scale_dot_layout(
-                frag, slot_nonk[idx], scale_block_k, sel
-            )
-            scale_slot_fragment_layout[idx] = packed_scale_layout(frag, nonk, k)
-            scale_slot_lds_view_layout[idx] = packed_scale_lds_view_layout(nonk, k)
         scale_fragment_shape_slot = tuple(scale_fragment_shape_slot)
         scale_fragment_layout_slot = tuple(scale_fragment_layout_slot)
         scale_slot_fragment_layout = tuple(scale_slot_fragment_layout)
@@ -628,8 +602,9 @@ class KernelLayout:
                 layout = scale_slot_fragment_layout[idx]
             else:
                 frag = scale_slot_fragment_layout[idx]
-                lead = [[16, 0], [0, 4]]
-                rest = [list(b) for b in frag.reg_bases if list(b) not in lead]
+                reg = [list(b) for b in frag.reg_bases]
+                lead = [b for b in ([16, 0], [0, 4]) if b in reg]
+                rest = [b for b in reg if b not in lead]
                 layout = gl.DistributedLinearLayout(
                     reg_bases=lead + rest,
                     lane_bases=[list(b) for b in frag.lane_bases],
@@ -654,8 +629,6 @@ class KernelLayout:
         epilogue_input_lds_layout = gl.SwizzledSharedLayout(
             vec=1, per_phase=1, max_phase=1, order=[0]
         )
-        epilogue_gamma_shape = [epilogue_threads]
-        epilogue_bias_shape = [BN]
         epilogue_gamma_buffer_load_lds_layout = None
         epilogue_bias_buffer_load_lds_layout = None
         if epilogue_inputs_via_lds:
@@ -691,8 +664,6 @@ class KernelLayout:
         self._mfma_instr_shape = gl.constexpr(list(instr))
         self._weight_gu_hbm_layout = gl.constexpr(fc.weight_gu_hbm_layout.value)
         self.num_warps = gl.constexpr(num_warps)
-        self.num_k_slots = gl.constexpr(num_k_slots)
-        self.num_prefetch_k_slots = gl.constexpr(num_prefetch_k_slots)
         self.num_m_slots = gl.constexpr(num_m_slots)
         self.num_n_slots = gl.constexpr(num_n_slots)
 
@@ -717,7 +688,6 @@ class KernelLayout:
         self.any_scale_packed = gl.constexpr(any_scale_packed)
         self._scale_shape_tile = gl.constexpr(scale_shape_tile)
         self._scale_slot_shape_storage = gl.constexpr(scale_slot_shape_storage)
-        self._scale_slot_shape_logical = gl.constexpr(scale_slot_shape_logical)
         self._scale_fragment_shape_slot = gl.constexpr(scale_fragment_shape_slot)
         self._scale_hbm_offset_layout = gl.constexpr(scale_hbm_offset_layout)
         self._scale_lds_layout = gl.constexpr(scale_lds_layout)
@@ -737,11 +707,9 @@ class KernelLayout:
         self.epilogue_inputs_via_lds = gl.constexpr(epilogue_inputs_via_lds)
         self.epilogue_bias_copies = gl.constexpr(epilogue_bias_copies)
         self.epilogue_input_lds_layout = gl.constexpr(epilogue_input_lds_layout)
-        self.epilogue_gamma_shape = gl.constexpr(epilogue_gamma_shape)
         self.epilogue_gamma_buffer_load_lds_layout = gl.constexpr(
             epilogue_gamma_buffer_load_lds_layout
         )
-        self.epilogue_bias_shape = gl.constexpr(epilogue_bias_shape)
         self.epilogue_bias_buffer_load_lds_layout = gl.constexpr(
             epilogue_bias_buffer_load_lds_layout
         )
@@ -841,10 +809,6 @@ class KernelLayout:
         return list(self._scale_slot_shape_storage.value[idx])
 
     @gluon.constexpr_function
-    def scale_slot_shape_logical(self, idx):
-        return list(self._scale_slot_shape_logical.value[idx])
-
-    @gluon.constexpr_function
     def scale_packed_ok(self, idx):
         return self._scale_packed_ok.value[idx]
 
@@ -868,6 +832,16 @@ class KernelLayout:
     @gluon.constexpr_function
     def scale_slot_fragment_layout(self, idx):
         return self._scale_slot_fragment_layout.value[idx]
+
+    @gluon.constexpr_function
+    def scale_reg_load_contiguity(self, idx):
+        """Byte contiguity of an unpacked shuffled scale register load."""
+        reg = [list(b) for b in self._scale_hbm_offset_layout.value[idx].reg_bases]
+        if reg[:2] == [[16, 0], [0, 4]]:
+            return 4
+        if reg[:1] == [[16, 0]]:
+            return 2
+        return 1
 
     @gluon.constexpr_function
     def result_store_layout(self, extent_m, extent_n, storage_bits):
@@ -999,6 +973,40 @@ class KernelLayout:
         return b_hbm_offsets_tile
 
     @gluon.jit
+    def _preshuffled_scale_slot_offsets(
+        self,
+        operand: gl.constexpr,
+        nonk0,
+        K,
+        split_extent: gl.constexpr = 0,
+        split_stride=0,
+    ):
+        layout: gl.constexpr = self.hbm_offset_layout(operand, True)
+        if require_constexpr(self.component_in_reg(Component(operand, True))):
+            offsets = _shuffled_scale_register_offsets(
+                layout,
+                nonk0,
+                self.scale_slot_nonk(operand),
+                self.scale_slot_k(operand),
+                K,
+                self.scale_packed_ok(operand),
+                split_extent,
+                split_stride,
+            )
+        else:
+            fill_shape: gl.constexpr = self.scale_slot_shape_storage(operand)
+            offsets = _shuffled_scale_stage_offsets(
+                layout,
+                nonk0,
+                fill_shape[0],
+                K,
+                fill_shape[1],
+                split_extent,
+                split_stride,
+            )
+        return offsets
+
+    @gluon.jit
     def a_scale_hbm_offsets(
         self, a, rt, block_id, M_e, start_m, pid_m, K, func_cfg, tuning_cfg
     ):
@@ -1010,46 +1018,26 @@ class KernelLayout:
         NUM_M_SLOTS: gl.constexpr = self.num_m_slots
         SCALE_BLOCK_K: gl.constexpr = self.scale_block_k
         layout_a_scale_slot: gl.constexpr = self.hbm_offset_layout(0, True)
+        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(0, True)
         SCALE_M: gl.constexpr = self.scale_slot_nonk(0)
-        SCALE_K: gl.constexpr = self.scale_slot_k(0)
         q: gl.constexpr = SCALE_M // M_SLOT
 
         if require_constexpr(
-            tuning_cfg.preshuffled(0, True) and self.component_in_reg(Component(0, True))
+            PRESHUFFLED and self.component_via_lds(Component(0, True))
         ):
-            a_scale_hbm_offsets_tile = ()
-            for m_slot_idx in gl.static_range(NUM_M_SLOTS):
-                a_scale_hbm_offsets_tile = a_scale_hbm_offsets_tile + (
-                    _shuffled_scale_register_offsets(
-                        layout_a_scale_slot,
-                        pid_m * M_TILE + (m_slot_idx // q) * SCALE_M,
-                        SCALE_M,
-                        SCALE_K,
-                        K,
-                        self.scale_packed_ok(0),
-                    ),
-                )
-        elif require_constexpr(tuning_cfg.A_SCALE_SORTED_SHUFFLED):
             gl.static_assert(
                 self.payload_a_sorted_shuffled_ok,
                 "A_SCALE_SORTED_SHUFFLED requires MFMA 16x16x128 "
                 "and whole 32-row A stripes",
             )
-            SCALE_FILL_SHAPE: gl.constexpr = self.scale_slot_shape_storage(0)
-            a_scale_hbm_offsets_tile = ()
-            for m_slot_idx in gl.static_range(NUM_M_SLOTS):
-                a_scale_hbm_offsets_tile = a_scale_hbm_offsets_tile + (
-                    _shuffled_scale_stage_offsets(
-                        layout_a_scale_slot,
-                        pid_m * M_TILE + (m_slot_idx // q) * SCALE_M,
-                        SCALE_FILL_SHAPE[0],
-                        K,
-                        SCALE_FILL_SHAPE[1],
-                    ),
+
+        a_scale_hbm_offsets_tile = ()
+        for m_slot_idx in gl.static_range(NUM_M_SLOTS):
+            if require_constexpr(PRESHUFFLED):
+                offs = self._preshuffled_scale_slot_offsets(
+                    0, pid_m * M_TILE + (m_slot_idx // q) * SCALE_M, K
                 )
-        else:
-            a_scale_hbm_offsets_tile = ()
-            for m_slot_idx in gl.static_range(NUM_M_SLOTS):
+            else:
                 rows_a_scale_slot = _gather_rows(
                     rt,
                     block_id,
@@ -1061,15 +1049,16 @@ class KernelLayout:
                     M_SLOT,
                     func_cfg.has_gather,
                 )
-                a_scale_hbm_offsets_tile = a_scale_hbm_offsets_tile + (
+                offs = (
                     rows_a_scale_slot[:, None] * a.scale_stride_m
                     + gl.arange(
                         0,
                         SCALE_BLOCK_K,
                         layout=gl.SliceLayout(0, layout_a_scale_slot),
                     )[None, :]
-                    * a.scale_stride_k,
+                    * a.scale_stride_k
                 )
+            a_scale_hbm_offsets_tile = a_scale_hbm_offsets_tile + (offs,)
         return a_scale_hbm_offsets_tile
 
     @gluon.jit
@@ -1081,63 +1070,36 @@ class KernelLayout:
         NUM_N_SLOTS: gl.constexpr = self.num_n_slots
         SCALE_BLOCK_K: gl.constexpr = self.scale_block_k
         layout_b_scale_slot: gl.constexpr = self.hbm_offset_layout(1, True)
-        SCALE_N: gl.constexpr = self.scale_slot_nonk(1)
-        SCALE_K: gl.constexpr = self.scale_slot_k(1)
-        q: gl.constexpr = SCALE_N // N_SLOT
+        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(1, True)
+        q: gl.constexpr = self.scale_slot_nonk(1) // N_SLOT
         SPLIT_EXTENT: gl.constexpr = (
             N_SLOT if func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and q > 1 else 0
         )
 
-        if require_constexpr(
-            tuning_cfg.preshuffled(1, True) and self.component_in_reg(Component(1, True))
-        ):
-            b_scale_hbm_offsets_tile = ()
-            for n_slot_idx in gl.static_range(NUM_N_SLOTS):
-                b_scale_hbm_offsets_tile = b_scale_hbm_offsets_tile + (
-                    _shuffled_scale_register_offsets(
-                        layout_b_scale_slot,
-                        self.n_start(pid_n, n_slot_idx // q * q, N),
-                        SCALE_N,
-                        SCALE_K,
-                        K,
-                        self.scale_packed_ok(1),
-                        SPLIT_EXTENT,
-                        N // 2,
-                    ),
+        b_scale_hbm_offsets_tile = ()
+        for n_slot_idx in gl.static_range(NUM_N_SLOTS):
+            if require_constexpr(PRESHUFFLED):
+                offs = self._preshuffled_scale_slot_offsets(
+                    1,
+                    self.n_start(pid_n, n_slot_idx // q * q, N),
+                    K,
+                    SPLIT_EXTENT,
+                    N // 2,
                 )
-        elif require_constexpr(tuning_cfg.B_SCALE_SHUFFLED):
-            SCALE_FILL_SHAPE: gl.constexpr = self.scale_slot_shape_storage(1)
-            b_scale_hbm_offsets_tile = ()
-            for n_slot_idx in gl.static_range(NUM_N_SLOTS):
-                b_scale_hbm_offsets_tile = b_scale_hbm_offsets_tile + (
-                    _shuffled_scale_stage_offsets(
-                        layout_b_scale_slot,
-                        self.n_start(pid_n, n_slot_idx // q * q, N),
-                        SCALE_FILL_SHAPE[0],
-                        K,
-                        SCALE_FILL_SHAPE[1],
-                        SPLIT_EXTENT,
-                        N // 2,
-                    ),
-                )
-        else:
-            b_scale_hbm_offsets_tile = ()
-            for n_slot_idx in gl.static_range(NUM_N_SLOTS):
-                b_scale_hbm_offsets_tile = b_scale_hbm_offsets_tile + (
-                    (
-                        self.n_start(pid_n, n_slot_idx, N)
-                        + gl.arange(
-                            0,
-                            N_SLOT,
-                            layout=gl.SliceLayout(1, layout_b_scale_slot),
-                        )
-                    )[:, None]
-                    * b.scale_stride_n
+            else:
+                offs = (
+                    self.n_start(pid_n, n_slot_idx, N)
                     + gl.arange(
                         0,
-                        SCALE_BLOCK_K,
-                        layout=gl.SliceLayout(0, layout_b_scale_slot),
-                    )[None, :]
-                    * b.scale_stride_k,
-                )
+                        N_SLOT,
+                        layout=gl.SliceLayout(1, layout_b_scale_slot),
+                    )
+                )[:, None] * b.scale_stride_n + gl.arange(
+                    0,
+                    SCALE_BLOCK_K,
+                    layout=gl.SliceLayout(0, layout_b_scale_slot),
+                )[
+                    None, :
+                ] * b.scale_stride_k
+            b_scale_hbm_offsets_tile = b_scale_hbm_offsets_tile + (offs,)
         return b_scale_hbm_offsets_tile

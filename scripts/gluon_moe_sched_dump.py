@@ -31,7 +31,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import DtypeQuant as DQ  # noqa: E402
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap  # noqa: E402
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (  # noqa: E402
     KernelLayout,
@@ -42,6 +41,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import (  # noqa: E402
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (  # noqa: E402
     COMPONENTS,
     CompSlot,
+    DtypeQuant as DQ,
     Pane,
     WaitCommitScheme,
 )
@@ -59,7 +59,7 @@ BASE = dict(
     BLOCK_M=128, BLOCK_N=256, BLOCK_K=256, K_UNROLL=3,
     SLOT_M=64, SLOT_N=128, NUM_LDS_BUFFER=3,
     mfma_instr_shape=(16, 16, 128), warps_per_cta=(1, 4), tiles_per_warp=(2, 2),
-    k_width=None, transposed=True, WAVES_PER_EU=0, TILE_SCHED=2, GROUP_M=4, NUM_XCDS=8,
+    WAVES_PER_EU=0, TILE_SCHED=2, GROUP_M=4, NUM_XCDS=8,
     token_cache_modifier="", token_scale_cache_modifier="",
     expert_cache_modifier="", expert_scale_cache_modifier="",
     result_cache_modifier="", result_scale_cache_modifier="",
@@ -194,7 +194,7 @@ def dump_case(name, cfg, dq_a, dq_b, K, out):
     )
 
     out(f"== {name}")
-    out(f"  geom NM={nm} NN={nn} slots={panes} mk={maybe_unwrap(layout.num_k_slots)} "
+    out(f"  geom NM={nm} NN={nn} slots={panes} mk=1 "
         f"num_k={maybe_unwrap(schedule.num_k)} scheme={int(tc.WAIT_COMMIT_SCHEME)}")
     out(f"  sizing depth={maybe_unwrap(schedule.depth)} "
         f"unroll={maybe_unwrap(schedule.unroll)} "

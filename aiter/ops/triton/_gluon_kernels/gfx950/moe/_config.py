@@ -14,20 +14,19 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import (
+from ._lang import strip_annotate
+from ._types import (
     DotKind,
     DtypeQuant,
     EpilogueMode,
-    SchedMode,
-    WaitCommitScheme,
+    FuncSpec,
+    TuningSpec,
     WarpPipeline,
+    WeightGuHbmLayout,
     dq_has_scale,
     dq_mx_format,
     dq_pack_divisor,
-    dq_uses_mfma_scaled,
-    strip_annotate,
 )
-from ._types import WeightGuHbmLayout
 
 __all__ = ["KernelFuncConfig", "KernelTuningConfig"]
 
@@ -43,10 +42,6 @@ class KernelFuncConfig:
     # token / expert dtype and quant-scheme as stored in HBM
     token_dtype_quant: gl.constexpr
     expert_dtype_quant: gl.constexpr
-    # MMA operand-A / operand-B representation. v1: format selection only, no in-kernel
-    # requantisation, so these equal the stored formats. Selects mfma vs mfma_scaled.
-    token_online_quant: gl.constexpr
-    expert_online_quant: gl.constexpr
     mma_acc_dtype: gl.constexpr
     activation: gl.constexpr  # ActivationSpec | None
     output_quant: gl.constexpr  # DtypeQuant | None
@@ -64,39 +59,18 @@ class KernelFuncConfig:
     epilogue: gl.constexpr  # EpilogueMode
 
     @gluon.constexpr_function
-    def __init__(
-        self,
-        token_dtype_quant,
-        expert_dtype_quant,
-        token_online_quant,
-        expert_online_quant,
-        mma_acc_dtype,
-        activation,
-        output_quant,
-        has_bias,
-        has_gammas,
-        has_gather,
-        has_x_static_scale,
-        weight_gu_hbm_layout=int(WeightGuHbmLayout.INTERLEAVED),
-        epilogue=int(EpilogueMode.DEFAULT),
-    ):
-        self.token_dtype_quant = gl.constexpr(token_dtype_quant)
-        self.expert_dtype_quant = gl.constexpr(expert_dtype_quant)
-        self.token_online_quant = gl.constexpr(token_online_quant)
-        self.expert_online_quant = gl.constexpr(expert_online_quant)
-        self.mma_acc_dtype = gl.constexpr(mma_acc_dtype)
-        self.activation = gl.constexpr(activation)
-        self.output_quant = gl.constexpr(output_quant)
-        self.has_bias = gl.constexpr(has_bias)
-        self.has_gammas = gl.constexpr(has_gammas)
-        self.has_gather = gl.constexpr(has_gather)
-        self.has_x_static_scale = gl.constexpr(has_x_static_scale)
-        self.weight_gu_hbm_layout = gl.constexpr(
-            int(weight_gu_hbm_layout)
-            if activation is not None
-            else int(WeightGuHbmLayout.INTERLEAVED)
+    def __init__(self, *args, **kwargs):
+        spec = FuncSpec(*args, **kwargs)
+        spec = spec._replace(
+            weight_gu_hbm_layout=(
+                int(spec.weight_gu_hbm_layout)
+                if spec.activation is not None
+                else int(WeightGuHbmLayout.INTERLEAVED)
+            ),
+            epilogue=int(spec.epilogue),
         )
-        self.epilogue = gl.constexpr(int(epilogue))
+        for name, value in spec._asdict().items():
+            setattr(self, name, gl.constexpr(value))
 
     # -- activation --
     @gluon.constexpr_function
@@ -141,12 +115,6 @@ class KernelFuncConfig:
         return self.expert_dtype_quant.value
 
     @gluon.constexpr_function
-    def online_quant(self, idx):
-        if idx == 0:
-            return self.token_online_quant.value
-        return self.expert_online_quant.value
-
-    @gluon.constexpr_function
     def dot_kind(self):
         """Which dot the operand pair maps onto.
 
@@ -156,26 +124,19 @@ class KernelFuncConfig:
           goes here, including FP8 x FP8 with both scales ``None``: the backend folds
           the synthesized unit scales back into ``V_MFMA_*_F8F6F4`` and only that path
           reaches the double-rate K=64/128 pipes.
-        * ``DotKind.UPCAST_MFMA`` -- exactly one operand is bf16. ``mfma_scaled`` cannot
-          mix a bf16 operand with a microscaled one, so the low-precision side is
-          expanded with ``gl.amd.cdna4.scaled_upcast`` first and the dot is a plain
-          ``mfma``.
         """
-        a_bf16 = self.online_quant(0) == int(DtypeQuant.BF16)
-        b_bf16 = self.online_quant(1) == int(DtypeQuant.BF16)
-        if a_bf16 and b_bf16:
+        a_bf16 = self.dtype_quant(0) == int(DtypeQuant.BF16)
+        b_bf16 = self.dtype_quant(1) == int(DtypeQuant.BF16)
+        assert a_bf16 == b_bf16, (
+            "mixed BF16 and low-precision operands are not supported"
+        )
+        if a_bf16:
             return int(DotKind.MFMA)
-        if a_bf16 or b_bf16:
-            return int(DotKind.UPCAST_MFMA)
         return int(DotKind.MFMA_SCALED)
 
     @gluon.constexpr_function
-    def uses_mfma_scaled(self):
-        return dq_uses_mfma_scaled(self.token_online_quant, self.expert_online_quant)
-
-    @gluon.constexpr_function
     def mx_format(self, idx):
-        return dq_mx_format(self.online_quant(idx))
+        return dq_mx_format(self.dtype_quant(idx))
 
     @gluon.constexpr_function
     def has_scale(self, idx):
@@ -224,8 +185,6 @@ class KernelTuningConfig:
     mfma_instr_shape: gl.constexpr
     warps_per_cta: gl.constexpr
     tiles_per_warp: gl.constexpr
-    k_width: gl.constexpr
-    transposed: gl.constexpr
     WAVES_PER_EU: gl.constexpr
     TILE_SCHED: gl.constexpr
     GROUP_M: gl.constexpr
@@ -267,110 +226,20 @@ class KernelTuningConfig:
     OUT_SCALE_SORTED_SHUFFLED: gl.constexpr
 
     @gluon.constexpr_function
-    def __init__(
-        self,
-        func_cfg,
-        BLOCK_M,
-        BLOCK_N,
-        BLOCK_K,
-        K_UNROLL,
-        SLOT_M,
-        SLOT_N,
-        NUM_LDS_BUFFER,
-        mfma_instr_shape,
-        warps_per_cta,
-        tiles_per_warp,
-        k_width,
-        transposed,
-        WAVES_PER_EU,
-        TILE_SCHED,
-        GROUP_M,
-        NUM_XCDS,
-        token_cache_modifier,
-        token_scale_cache_modifier,
-        expert_cache_modifier,
-        expert_scale_cache_modifier,
-        result_cache_modifier,
-        result_scale_cache_modifier,
-        WARP_PIPELINE,
-        VGPR_PREFETCH_K,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
-        B_PRESHUFFLED=False,
-        ACT_FAST_RCP=False,
-        WAIT_COMMIT_SCHEME=int(WaitCommitScheme.PER_OP),
-        DS_READ_A_PAYLOAD_IN_MFMA=False,
-        DS_READ_A_SCALE_IN_MFMA=False,
-        DS_READ_B_PAYLOAD_IN_MFMA=False,
-        DS_READ_B_SCALE_IN_MFMA=False,
-        SCHED_MODE=int(SchedMode.NONE),
-        SOFF_UNROLL=False,
-        SCALE_FILL_MID=False,
-        ALLOW_B_VIA_LDS=True,
-        ALLOW_B_SCALE_VIA_LDS=True,
-        ALLOW_A_SCALE_VIA_LDS=True,
-        A_NUM_BUFFER=0,
-        B_NUM_BUFFER=0,
-        A_SCALE_NUM_BUFFER=0,
-        B_SCALE_NUM_BUFFER=0,
-        SCALE_SLOT_M=0,
-        SCALE_SLOT_N=0,
-        SCALE_SLOT_K=0,
-        UNROLL_EPILOGUE=True,
-        HALF_M_TILE=False,
-        OUT_SCALE_SORTED_SHUFFLED=False,
-    ):
+    def __init__(self, func_cfg, *args, **kwargs):
+        spec = TuningSpec(*args, **kwargs)
         self.func_cfg = func_cfg
-        self.BLOCK_M = gl.constexpr(BLOCK_M)
-        self.BLOCK_N = gl.constexpr(BLOCK_N)
-        self.BLOCK_K = gl.constexpr(BLOCK_K)
-        self.K_UNROLL = gl.constexpr(K_UNROLL)
-        self.SLOT_M = gl.constexpr(SLOT_M)
-        self.SLOT_N = gl.constexpr(SLOT_N)
-        self.NUM_LDS_BUFFER = gl.constexpr(NUM_LDS_BUFFER)
-        self.mfma_instr_shape = gl.constexpr(list(mfma_instr_shape))
-        self.warps_per_cta = gl.constexpr(list(warps_per_cta))
-        self.tiles_per_warp = gl.constexpr(list(tiles_per_warp))
-        self.k_width = gl.constexpr(k_width)
-        self.transposed = gl.constexpr(transposed)
-        self.WAVES_PER_EU = gl.constexpr(WAVES_PER_EU)
-        self.TILE_SCHED = gl.constexpr(TILE_SCHED)
-        self.GROUP_M = gl.constexpr(GROUP_M)
-        self.NUM_XCDS = gl.constexpr(NUM_XCDS)
-        self.token_cache_modifier = gl.constexpr(token_cache_modifier)
-        self.token_scale_cache_modifier = gl.constexpr(token_scale_cache_modifier)
-        self.expert_cache_modifier = gl.constexpr(expert_cache_modifier)
-        self.expert_scale_cache_modifier = gl.constexpr(expert_scale_cache_modifier)
-        self.result_cache_modifier = gl.constexpr(result_cache_modifier)
-        self.result_scale_cache_modifier = gl.constexpr(result_scale_cache_modifier)
-        # int, not bool: WarpPipeline has two values and True still lands on COMPILER.
-        self.WARP_PIPELINE = gl.constexpr(int(WARP_PIPELINE))
-        self.VGPR_PREFETCH_K = gl.constexpr(int(VGPR_PREFETCH_K))
-        self.A_SCALE_SORTED_SHUFFLED = gl.constexpr(bool(A_SCALE_SORTED_SHUFFLED))
-        self.B_SCALE_SHUFFLED = gl.constexpr(bool(B_SCALE_SHUFFLED))
-        self.B_PRESHUFFLED = gl.constexpr(bool(B_PRESHUFFLED))
-        self.ACT_FAST_RCP = gl.constexpr(bool(ACT_FAST_RCP))
-        self.WAIT_COMMIT_SCHEME = gl.constexpr(int(WAIT_COMMIT_SCHEME))
-        self.DS_READ_A_PAYLOAD_IN_MFMA = gl.constexpr(bool(DS_READ_A_PAYLOAD_IN_MFMA))
-        self.DS_READ_A_SCALE_IN_MFMA = gl.constexpr(bool(DS_READ_A_SCALE_IN_MFMA))
-        self.DS_READ_B_PAYLOAD_IN_MFMA = gl.constexpr(bool(DS_READ_B_PAYLOAD_IN_MFMA))
-        self.DS_READ_B_SCALE_IN_MFMA = gl.constexpr(bool(DS_READ_B_SCALE_IN_MFMA))
-        self.SCHED_MODE = gl.constexpr(int(SCHED_MODE))
-        self.SOFF_UNROLL = gl.constexpr(bool(SOFF_UNROLL))
-        self.SCALE_FILL_MID = gl.constexpr(bool(SCALE_FILL_MID))
-        self.ALLOW_B_VIA_LDS = gl.constexpr(bool(ALLOW_B_VIA_LDS))
-        self.ALLOW_B_SCALE_VIA_LDS = gl.constexpr(bool(ALLOW_B_SCALE_VIA_LDS))
-        self.ALLOW_A_SCALE_VIA_LDS = gl.constexpr(bool(ALLOW_A_SCALE_VIA_LDS))
-        self.A_NUM_BUFFER = gl.constexpr(int(A_NUM_BUFFER))
-        self.B_NUM_BUFFER = gl.constexpr(int(B_NUM_BUFFER))
-        self.A_SCALE_NUM_BUFFER = gl.constexpr(int(A_SCALE_NUM_BUFFER))
-        self.B_SCALE_NUM_BUFFER = gl.constexpr(int(B_SCALE_NUM_BUFFER))
-        self.SCALE_SLOT_M = gl.constexpr(int(SCALE_SLOT_M))
-        self.SCALE_SLOT_N = gl.constexpr(int(SCALE_SLOT_N))
-        self.SCALE_SLOT_K = gl.constexpr(int(SCALE_SLOT_K))
-        self.UNROLL_EPILOGUE = gl.constexpr(bool(UNROLL_EPILOGUE))
-        self.HALF_M_TILE = gl.constexpr(bool(HALF_M_TILE))
-        self.OUT_SCALE_SORTED_SHUFFLED = gl.constexpr(bool(OUT_SCALE_SORTED_SHUFFLED))
+        annotations = TuningSpec.__annotations__
+        for name, value in spec._asdict().items():
+            kind = annotations[name]
+            if kind is tuple:
+                value = list(value)
+            elif kind is bool:
+                value = bool(value)
+            elif kind is int:
+                # int, not bool: e.g. WarpPipeline True still lands on COMPILER.
+                value = int(value)
+            setattr(self, name, gl.constexpr(value))
 
     @gluon.constexpr_function
     def num_buffers(self, operand, scale=False):
@@ -452,36 +321,6 @@ class KernelTuningConfig:
     # See _lang.pick_warp_pipeline_stage.
 
     @gluon.constexpr_function
-    def warp_pipeline_enabled(self):
-        """Any ping-pong at all -- what the VGPR_PREFETCH_K precondition keys on."""
-        return self.WARP_PIPELINE.value != int(WarpPipeline.NONE)
-
-    @gluon.constexpr_function
     def warp_pipeline_compiler(self):
         """Hand the mfma/mem halves to TritonAMDGPUWarpPipeline."""
         return self.WARP_PIPELINE.value == int(WarpPipeline.COMPILER)
-
-    # -- commit-group granularity (WaitCommitScheme) --------------------------------
-    # Emission and wait arithmetic use the same copy schedule and group boundaries.
-
-    @gluon.constexpr_function
-    def commit_per_op(self):
-        return self.WAIT_COMMIT_SCHEME.value == int(WaitCommitScheme.PER_OP)
-
-    @gluon.constexpr_function
-    def commit_per_pane(self):
-        return self.WAIT_COMMIT_SCHEME.value == int(WaitCommitScheme.PER_PANE)
-
-    @gluon.constexpr_function
-    def commit_per_stage(self):
-        return self.commit_per_stage_warp_pipeline() or self.commit_per_stage_whole()
-
-    @gluon.constexpr_function
-    def commit_per_stage_warp_pipeline(self):
-        return self.WAIT_COMMIT_SCHEME.value == int(
-            WaitCommitScheme.PER_STAGE_WARP_PIPELINE
-        )
-
-    @gluon.constexpr_function
-    def commit_per_stage_whole(self):
-        return self.WAIT_COMMIT_SCHEME.value == int(WaitCommitScheme.PER_STAGE_WHOLE)

@@ -11,9 +11,14 @@ from triton.language.core import _aggregate as aggregate
 
 from ._lang import maybe_unwrap as _v
 from ._lang import strip_annotate
-from ._types import A, A_PAYLOAD, B_PAYLOAD, COMPONENTS, CompSlot
+from ._types import A, A_PAYLOAD, B_PAYLOAD, COMPONENTS, CompSlot, WaitCommitScheme
 
 __all__ = ["Schedule", "Step", "StepKind"]
+
+# LLVM's SIInsertWaitcnts keeps at most 16 asyncmarks across a CFG join and only
+# clamps waits when exactly 16 marks are held; a commit after a join pushes the
+# queue past 16 and lets a wait >= 17 emit no s_waitcnt vmcnt.
+_MAX_POST_JOIN_WAIT = 15
 
 
 class StepKind(IntEnum):
@@ -341,27 +346,27 @@ class Schedule:
         unroll = math.lcm(k_unroll, buffer_period)
 
         fill_mid = bool(_v(tc.SCALE_FILL_MID)) and nm == 2 and nn == 2
-        slots = {
+        slots = tuple(
             CompSlot(c, slot)
             for c in COMPONENTS
             for slot in range(nm if c.operand_index.value == A else nn)
-        }
+        )
         first_slots = {
-            comp_slot
-            for comp_slot in slots
-            if component_present[comp_slot.component.index()]
-            and comp_slot.index.value % _scale_q(scale_slot_span, comp_slot.component)
-            == 0
+            cs
+            for cs in slots
+            if component_present[cs.component.index()]
+            and cs.index.value % _scale_q(scale_slot_span, cs.component) == 0
         }
         # The pane index that issues each component slot's buffer load.
         buffer_load_pane = {
-            CompSlot(c, slot): (
-                (1, 2)[slot]
-                if fill_mid and c.is_scale.value
-                else _payload_buffer_load_pane(nm, nn, c.operand_index.value, slot)
+            cs: (
+                (1, 2)[cs.index.value]
+                if fill_mid and cs.component.is_scale.value
+                else _payload_buffer_load_pane(
+                    nm, nn, cs.component.operand_index.value, cs.index.value
+                )
             )
-            for c in COMPONENTS
-            for slot in range(nm if c.operand_index.value == A else nn)
+            for cs in slots
         }
         # Every mapped pane exists, and no pane copies two slots of one component: a
         # pane carries one optional copy per component. Components may share a pane.
@@ -377,11 +382,13 @@ class Schedule:
         # A slot is DS-read in the pane that buffer-loads its operand's payload slot.
         # Only LDS components have a DS read: the MFMA reads a register ring itself.
         ds_read_pane = {
-            CompSlot(c, slot): buffer_load_pane[
-                CompSlot(A_PAYLOAD if c.operand_index.value == A else B_PAYLOAD, slot)
+            cs: buffer_load_pane[
+                CompSlot(
+                    A_PAYLOAD if cs.component.operand_index.value == A else B_PAYLOAD,
+                    cs.index.value,
+                )
             ]
-            for c in COMPONENTS
-            for slot in range(nm if c.operand_index.value == A else nn)
+            for cs in slots
         }
         ds_read_slots = _by_pane_index(
             ds_read_pane,
@@ -389,11 +396,16 @@ class Schedule:
             num_panes,
         )
 
+        scheme = int(_v(tc.WAIT_COMMIT_SCHEME))
         commit = (
-            bool(tc.commit_per_op()),
-            bool(tc.commit_per_pane()),
-            bool(tc.commit_per_stage()),
-            bool(tc.commit_per_stage_whole()),
+            scheme == int(WaitCommitScheme.PER_OP),
+            scheme == int(WaitCommitScheme.PER_PANE),
+            scheme
+            in (
+                int(WaitCommitScheme.PER_STAGE_WARP_PIPELINE),
+                int(WaitCommitScheme.PER_STAGE_WHOLE),
+            ),
+            scheme == int(WaitCommitScheme.PER_STAGE_WHOLE),
         )
         static_remainder = bool(_v(tc.UNROLL_EPILOGUE))
         static_drain = (
@@ -576,6 +588,15 @@ class Schedule:
                 executed_copy = drain + phase * (depth - 1) + j
                 if executed_copy in waits:
                     waits[drain + p * (depth - 1) + j] = waits[executed_copy]
+        for index, (tile, pane_waits) in waits.items():
+            if index >= loop:
+                waits[index] = (
+                    None if tile is None else min(_MAX_POST_JOIN_WAIT, tile),
+                    tuple(
+                        None if w is None else min(_MAX_POST_JOIN_WAIT, w)
+                        for w in pane_waits
+                    ),
+                )
         idle = (None, (None,) * num_panes)
 
         self._steps = gl.constexpr(tuple(steps))

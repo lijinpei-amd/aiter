@@ -9,7 +9,7 @@ that file stays below 2000 lines; the helpers are unchanged.
 """
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule, StepKind
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -192,8 +192,12 @@ def _audit_buffer_schedule(tc, layout, num_k, epilogue_groups=0):
             else None
         )
         # One immediate serves every execution of an emitted step, so this checks
-        # each loop-body step once per loop iteration.
-        assert schedule.wait(_executed_step(schedule, num_k, stage), pane) == expected
+        # each loop-body step once per loop iteration. Post-join steps clamp to 15
+        # because LLVM retains at most 16 asyncmarks across a CFG join.
+        step = _executed_step(schedule, num_k, stage)
+        if expected is not None and maybe_unwrap(step.kind) >= StepKind.LOOP:
+            expected = min(15, expected)
+        assert schedule.wait(step, pane) == expected
 
     def mfma_reads_registers(stage):
         # The MFMAs of `stage` read K tile `stage`; a register value is consumed by

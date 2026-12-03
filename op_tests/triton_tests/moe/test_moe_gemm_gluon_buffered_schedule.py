@@ -19,7 +19,7 @@ import pytest
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as pipeline
 from aiter.ops.triton._gluon_kernels.gfx950.moe import moe_gemm as kernel
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule, StepKind
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -112,8 +112,6 @@ class _Config(_ScheduleConfig):
     def minimum_num_k(self):
         return sum(self.sizing())
 
-    num_k_slots = num_prefetch_k_slots = 1
-
     def slot_nonk(self, operand):
         return (self.SLOT_M, self.SLOT_N)[operand]
 
@@ -145,12 +143,6 @@ class _Config(_ScheduleConfig):
 
     def warp_pipeline_compiler(self):
         return self.compiler_pipeline
-
-    def commit_per_stage_warp_pipeline(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_STAGE_WARP_PIPELINE
-
-    def commit_per_stage_whole(self):
-        return self.WAIT_COMMIT_SCHEME == WaitCommitScheme.PER_STAGE_WHOLE
 
     dot_result_fragment_layout = None
 
@@ -200,6 +192,7 @@ class _Machine:
         self.steps = []
         self.current_in_loop = False
         self.current_drain = False
+        self.current_post_join = False
         self.events = []
         # The latest wait as (immediate, groups committed and events recorded when it
         # issued), held until the reads it guards are checked against it.
@@ -219,7 +212,6 @@ class _Machine:
         tile = pointer
         r = tc.scale_r(operand) if is_scale else 1
         q = tc.scale_q(operand) if is_scale else 1
-        mk = tc.num_k_slots
         assert 0 <= tile < self.num_k, "HBM load exceeded the K strip"
         live_span = (tc.depths[component] - 1) * r + 1
         load_to_mfma_distance = live_span - int(tc.component_in_reg(component))
@@ -240,9 +232,9 @@ class _Machine:
             )
         )
         fragments = tuple(
-            _Fragment(component, tile + k // mk, mini + mn, k % mk)
+            _Fragment(component, tile + k, mini + mn, 0)
             for mn in range(q)
-            for k in range(mk * r)
+            for k in range(r)
         )
         if tc.component_via_lds(component):
             self.copy_events[token] = len(self.events) - 1
@@ -350,10 +342,14 @@ class _Machine:
             self.windows.append(
                 (self.current_step, pane, self.current_in_loop, (actual, tuple(window)))
             )
-            assert actual == committed - youngest - 1, (
+            expected = committed - youngest - 1
+            if self.current_post_join:
+                expected = min(15, expected)
+            assert actual == expected, (
                 self.current_step,
                 pane,
                 actual,
+                expected,
                 youngest,
                 self.committed[:committed],
             )
@@ -361,28 +357,14 @@ class _Machine:
             assert self.wait is None, (self.current_step, pane, self.wait)
         self.wait = None
 
-    def read(self, component, ring, mini, k):
+    def ds_read_payload(self, operand, ring, mini):
+        component = Component(operand, PAYLOAD)
         token = component, mini, self.ds_read_tile
         assert token in self.completed, "DS read issued before its async copy completed"
         actual, fragments = self.lds[component, mini, ring]
         assert actual == self.ds_read_tile
         self.reads.add(token)
-        return fragments[k]
-
-    def ds_read_frag(
-        self, operand, ring, mini, k, *, READ_PAYLOAD, READ_SCALE, SCALE_READ_IDX=None
-    ):
-        payload = (
-            self.read(Component(operand, PAYLOAD), ring, mini, k)
-            if READ_PAYLOAD
-            else None
-        )
-        scale = (
-            self.read(Component(operand, SCALE), SCALE_READ_IDX, mini, k)
-            if READ_SCALE and self.tc.has_scale(operand)
-            else None
-        )
-        return payload, scale
+        return fragments[0]
 
     def ds_read_scale(self, operand, ring, mini):
         component = Component(operand, SCALE)
@@ -393,7 +375,7 @@ class _Machine:
         self.reads.add(token)
         return fragments
 
-    def dot(self, a, b, accumulator, mk, fc, tc, layout, enabled, phase):
+    def dot(self, a, b, accumulator, fc, tc, layout, enabled, phase):
         if not enabled:
             return accumulator
         self.events.append(
@@ -409,28 +391,25 @@ class _Machine:
         )
         assert 0 <= accumulator < self.num_k
         assert phase == accumulator * tc.BLOCK_K // 128 % 2
-        for operand, fragments in zip(OPERANDS, (a, b)):
-            for k in range(mk):
-                payload, scale = fragments[k * 2 : k * 2 + 2]
-                assert payload.component == Component(operand, PAYLOAD)
-                assert payload.k == k
-                assert payload.tile == accumulator, (
-                    "MFMA consumed stale or overwritten registers"
+        for operand, (payload, scale) in zip(OPERANDS, (a, b)):
+            assert payload.component == Component(operand, PAYLOAD)
+            assert payload.k == 0
+            assert payload.tile == accumulator, (
+                "MFMA consumed stale or overwritten registers"
+            )
+            if tc.has_scale(operand):
+                assert scale == _Fragment(
+                    Component(operand, SCALE), accumulator, payload.mini, 0
                 )
-                if tc.has_scale(operand):
-                    assert scale == _Fragment(
-                        Component(operand, SCALE), accumulator, payload.mini, k
+            self.reads.add((payload.component, payload.mini, accumulator))
+            if tc.has_scale(operand):
+                self.reads.add(
+                    (
+                        scale.component,
+                        scale.mini - scale.mini % tc.scale_q(operand),
+                        accumulator - accumulator % tc.scale_r(operand),
                     )
-                self.reads.add((payload.component, payload.mini, accumulator))
-                if tc.has_scale(operand):
-                    self.reads.add(
-                        (
-                            scale.component,
-                            scale.mini
-                            - scale.mini % tc.scale_q(operand),
-                            accumulator - accumulator % tc.scale_r(operand),
-                        )
-                    )
+                )
         token = a[0].mini, b[0].mini, accumulator
         assert token not in self.mfmas, "K tile accumulated twice"
         self.mfmas.add(token)
@@ -441,7 +420,10 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
     machine = _Machine(tc, num_k)
     machine.runtime_ranges = []
     schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups)
-    per_tile = tc.commit_per_stage()
+    per_tile = tc.WAIT_COMMIT_SCHEME in (
+        WaitCommitScheme.PER_STAGE_WARP_PIPELINE,
+        WaitCommitScheme.PER_STAGE_WHOLE,
+    )
     pc = SimpleNamespace(
         tuning_cfg=tc,
         layout=tc,
@@ -470,6 +452,7 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
         machine.current_step = args[4]
         machine.current_in_loop = schedule.in_loop(args[5])
         machine.current_drain = schedule.is_drain(args[5])
+        machine.current_post_join = maybe_unwrap(args[5].kind) >= StepKind.LOOP
         machine.steps.append((args[4], machine.current_in_loop))
         return step_fn(*args, **kwargs)
 
@@ -515,7 +498,6 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
                 * (
                     tc.depths[component]
                     * (tc.nm if component.operand_index.value == A else tc.nn)
-                    * tc.num_k_slots
                     * (
                         tc.scale_r(component.operand_index.value)
                         if component.is_scale.value
@@ -535,13 +517,15 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
             "_replace_fragments",
             "_rotate",
             "_rotate_buffers",
+            "_load_comp",
             "_advance",
             "_ds_read_payload",
             "_ds_read_scale",
+            "_ds_read_comp",
             "_ds_read_pane",
             "_step_live",
-            "_take_reg_pairs",
             "_take_operand_pairs",
+            "_final_operand",
         ):
             patch.setattr(pipeline, name, getattr(pipeline, name).fn)
         patch.setattr(kernel, "_PipelineRegFragments", _fragments)
@@ -562,6 +546,7 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
         patch.setattr(pipeline.gl, "zeros", lambda *args, **kwargs: 0)
         patch.setattr(pipeline.gl, "barrier", lambda: None)
         patch.setattr(pipeline.gl.amd.cdna4, "sched_barrier", sched_barrier)
+        patch.setattr(pipeline, "amd_sched_barrier", lambda: sched_barrier(0))
         pointers, buffers, regs = pipeline._run_buffered_pipeline.fn(
             pc, _pointers(0, 0, 0, 0), num_k
         )
@@ -1088,6 +1073,11 @@ def _assert_minimal_peel(schedule, layout):
             return None if waits[step] is None else waits[step][0]
         return tuple(None if wait is None else wait[0] for wait in waits[step])
 
+    def clamp(val):
+        if per_tile:
+            return None if val is None else min(15, val)
+        return tuple(None if w is None else min(15, w) for w in val)
+
     differs = [x for x in range(depth * 2) if waits[x] != steady(x)]
     assert peeled == max(1, (max(differs) + 1) if differs else 0)
     for u in range(unroll):
@@ -1096,7 +1086,7 @@ def _assert_minimal_peel(schedule, layout):
     for x in range(peeled):
         assert emitted(schedule.peeled_step(x)) == immediates(x)
     for u in range(unroll):
-        assert emitted(schedule.loop_step(u)) == immediates(peeled + u + settled)
+        assert emitted(schedule.loop_step(u)) == clamp(immediates(peeled + u + settled))
 
     # The bound: a wait of step x reaches back to the newest copy it needs, and every
     # component copies from step -min(F) on, so step x is steady once
@@ -1333,3 +1323,97 @@ def test_absent_scale_ring_indices_ignore_invalid_unused_depths(scale_depths):
             for buffer_load in (False, True):
                 index = pipeline._index.fn(schedule, 7, step, component, buffer_load)
                 assert index == 0
+
+
+@pytest.mark.parametrize("unroll_epilogue", [True, False], ids=["static-rem", "dynamic-rem"])
+@pytest.mark.parametrize("depths", [(3, 3, 3, 3), (4, 4, 4, 4)], ids=["static-drain", "dynamic-drain"])
+def test_post_join_waits_clamp_to_15_while_straight_line_stays_exact(
+    unroll_epilogue, depths, monkeypatch
+):
+    """Post-join (loop, remainder, drain) waits clamp to 15; prologue/peeled stay exact.
+
+    Matches the 4x2 PER_OP schedule from test_rectangular_read_schedule (where raw
+    pane waits reach 22..23 with epilogue_groups=1) across both static and dynamic
+    remainder/drain emission.
+    """
+    from op_tests.triton_tests.moe.gluon_buffer_audit import _audit_buffer_schedule
+
+    tc = _Config(
+        WaitCommitScheme.PER_OP,
+        depths,
+        0,
+        shape=(4, 2),
+        unroll_epilogue=unroll_epilogue,
+    )
+    num_k = tc.minimum_num_k() + 2
+    schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
+    assert maybe_unwrap(schedule.static_remainder) is unroll_epilogue
+    assert maybe_unwrap(schedule.static_drain) is (depths[0] == 3)
+
+    raw_steady = (depths[0] - 1) * 12 - 2
+    assert raw_steady > 15
+    assert [schedule.wait(schedule.prologue_step(-1), p) for p in range(8)] == [
+        raw_steady
+    ] * 6 + [None, None]
+    assert [schedule.wait(schedule.peeled_step(0), p) for p in range(8)] == [
+        raw_steady
+    ] * 6 + [None, None]
+
+    for step in _emitted_steps(schedule):
+        if maybe_unwrap(step.kind) >= StepKind.LOOP:
+            tile = schedule.wait(step)
+            assert tile is None or tile <= 15
+            for pane in range(8):
+                w = schedule.wait(step, pane)
+                assert w is None or w <= 15
+
+    # Loop and remainder active panes clamp from raw_steady to 15; idle panes stay None.
+    assert [schedule.wait(schedule.loop_step(0), p) for p in range(8)] == [15] * 6 + [
+        None,
+        None,
+    ]
+    assert [schedule.wait(schedule.remainder_step(0), p) for p in range(8)] == [
+        15
+    ] * 6 + [None, None]
+    # Drain step 0 starts above 15 and drops below 15 on later panes (kept exact).
+    drain0 = [schedule.wait(schedule.drain_step(0, 0), p) for p in range(8)]
+    assert drain0[0] == 15
+    if depths[0] == 3:
+        assert drain0 == [15, 15, 15, 15, 15, 13, None, None]
+        assert [schedule.wait(schedule.drain_step(0, 1), p) for p in range(8)] == [
+            11,
+            9,
+            7,
+            5,
+            3,
+            1,
+            None,
+            None,
+        ]
+    # Both the emitter oracle and the chronological buffer audit confirm the clamped
+    # waits retire all required copies across every region.
+    _execute(tc, num_k, monkeypatch, epilogue_groups=1)
+    _audit_buffer_schedule(tc, tc, num_k, epilogue_groups=1)
+
+
+def test_post_join_tile_wait_clamps_to_15():
+    """Per-stage tile waits above 15 also clamp on loop, remainder, and drain steps."""
+    tc = _Config(
+        WaitCommitScheme.PER_STAGE_WHOLE,
+        (18, 18, 18, 18),
+        0,
+        scales=False,
+        unroll=1,
+    )
+    num_k = tc.minimum_num_k() + 1
+    schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
+    # D=18 (F=18): prologue steps -18..-2 commit 17 groups (0..16), so step -1 waits
+    # for group 0 before committing its own group: count - latest - 1 = 17 - 0 - 1 = 16.
+    assert schedule.wait(schedule.prologue_step(-1)) == 16
+    assert schedule.wait(schedule.peeled_step(0)) == 16
+    assert schedule.wait(schedule.loop_step(0)) == 15
+    assert schedule.wait(schedule.remainder_step(0)) == 15
+    assert schedule.wait(schedule.drain_step(0, 0)) == 15
+    assert schedule.wait(schedule.drain_step(0, 1)) == 15
+    assert schedule.wait(schedule.drain_step(0, 2)) == 15
+    assert schedule.wait(schedule.drain_step(0, 3)) == 14

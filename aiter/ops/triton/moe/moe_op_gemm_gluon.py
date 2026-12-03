@@ -44,15 +44,9 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     LDS_USABLE_BYTES,
     ActivationSpec,
-    ActKind,
     DtypeQuant,
     EpilogueMode,
     FuncSpec,
-    QuantExpertTensor,
-    QuantTokenTensor,
-    ResultTensor,
-    RoutingMeta,
-    ScaleSwizzle,
     TuningSpec,
     WeightGuHbmLayout,
 )
@@ -420,8 +414,6 @@ def _launch_spec(
     # The flag tells the kernel that it gets a half-height tile.
     c = dict(c, HALF_M_TILE=half_items is not None)
     func_spec = FuncSpec(
-        int(dq_a),
-        int(dq_b),
         int(dq_a),
         int(dq_b),
         gl.float32,
@@ -874,7 +866,7 @@ def _spec_key(vals, out):
     the element type of each pointer (an output can be bf16 or fp32 under one launch
     spec), its 16-byte alignment (Triton bakes it in as ``tt.divisibility``), the
     runtime scalars, and the constexpr fields that ``_launch_spec`` does not take
-    (``topk`` and ``n_expts_act``). The ``constexpr_args`` values are the objects of
+    (``n_expts_act``). The ``constexpr_args`` values are the objects of
     the stored spec, so each costs one identity test.
 
     Recurses into the aggregates, whose fields are ordinary launch arguments. The int
@@ -1114,7 +1106,6 @@ def moe_gemm_gluon(
 
     if apply_swiglu:
         act = ActivationSpec(
-            kind=int(ActKind.SILU if alpha == 1.0 else ActKind.SWIGLU_OAI),
             alpha=alpha,
             limit=limit,
             add_residual=bool(swiglu_add_residual),
@@ -1162,7 +1153,7 @@ def moe_gemm_gluon(
 
     # Tuning flags request preparation of the public raw scale inputs. Only pass an
     # effective shuffle flag to the kernel when preparation actually succeeded.
-    a_scales, a_swizzle = x_scales, ScaleSwizzle.NONE
+    a_scales, a_shuffled = x_scales, False
     a_scale_stride_m = 0 if x_scales is None else x_scales.stride(0)
     a_scale_stride_k = 0 if x_scales is None else x_scales.stride(1)
     if x_scales_sorted_shuffled:
@@ -1180,28 +1171,27 @@ def moe_gemm_gluon(
                 "x_scales_sorted_shuffled needs sorted rows (gather_indx=None), K % 256 "
                 "== 0 and a config whose A scale tile takes the sorted-shuffled layout"
             )
-        a_scales, a_swizzle = x_scales.reshape(-1), ScaleSwizzle.SORTED_SHUFFLED
+        a_scales, a_shuffled = x_scales.reshape(-1), True
         a_scale_stride_m, a_scale_stride_k = 0, 32
     elif _a_sort_requested(_cfg, apply_swiglu, gather_indx):
         shuffled = _sorted_shuffle_a_scales(
             x_scales, routing_data, gather_indx, K, _cfg
         )
         if shuffled is not None:
-            a_scales, a_swizzle = shuffled, ScaleSwizzle.SORTED_SHUFFLED
+            a_scales, a_shuffled = shuffled, True
             # The gather and the row stride are baked into the buffer; all the kernel
             # still needs is the packed K stride: eight scales span 256 bytes. A scale
             # load wider than BLOCK_K is retained for its scale-K/BLOCK_K payload steps.
             a_scale_stride_m, a_scale_stride_k = 0, 32
-    a_shuffled = a_swizzle == ScaleSwizzle.SORTED_SHUFFLED
     # The input sets the B-scale layout. The kernel reads the tile as given.
-    b_scales, b_swizzle = w_scales, ScaleSwizzle.NONE
+    b_scales = w_scales
     b_scale_stride_k = 0 if w_scales is None else w_scales.stride(1)
     if b_cdna4:
         config_error = _cdna4_config_error(_cfg)
         if config_error is not None:
             raise ValueError(config_error)
         # The (E, N/32, K) view is the contiguous tile. Eight scales span 256 bytes.
-        b_scales, b_swizzle = w_scales.transpose(-1, -2), ScaleSwizzle.CDNA4_SCALE
+        b_scales = w_scales.transpose(-1, -2)
         b_scale_stride_k = 32
     b_shuffled = b_cdna4
     if (
@@ -1222,21 +1212,6 @@ def moe_gemm_gluon(
             _cfg_key(_cfg)
         )
 
-    # The Quant* tuples carry the scale pointer and strides unconditionally; when the
-    # operand has no scale the kernel never reads them, so a null pointer and zero
-    # strides keep one tuple type for every dtype instead of four launch sites.
-    a = QuantTokenTensor.make(
-        dq_a,
-        x,
-        a_scales,
-        x.shape[0],
-        x.stride(0),
-        a_scale_stride_m,
-        a_scale_stride_k,
-        K,
-        routing_data.n_expts_act,
-        a_swizzle,
-    )
     w_payload = w
     # A direct-register B tile is read through the operand fragment layout, which is
     # only coalesced on a preshuffled weight, so a config that asks for registers is
@@ -1259,95 +1234,43 @@ def moe_gemm_gluon(
     if _half_tc is not None:
         _validate_launch_config(_half_tc, N, K)
 
-    # The preshuffled copy is packed, so its expert stride is not the stride of ``w``.
-    # The kernel reads only the expert stride of a preshuffled payload.
-    b = QuantExpertTensor.make(
-        dq_b,
+    # Every argument is passed flat because torch.compile / AOTInductor cannot lift
+    # tensors inside a tuple kernel argument into the FX graph -- see _moe_gluon_gemm1.
+    # The preshuffled copy is packed, so its expert stride comes from w_payload.
+    kernel = _moe_gluon_gemm1 if apply_swiglu else _moe_gluon_gemm2
+    args = (
+        x,
+        a_scales,
+        x.stride(0),
+        a_scale_stride_m,
         w_payload,
         b_scales,
         w_payload.stride(0),
-        w.stride(1),
         w.stride(2),
         0 if b_scales is None else b_scales.stride(0),
-        0 if b_scales is None else b_scales.stride(b_scales.ndim - 1),
-        b_scale_stride_k,
-        w.shape[0],
-        K,
-        N,
-        b_swizzle,
-    )
-    res = ResultTensor.make(
-        out_quant if out_quant is not None else int(DtypeQuant.BF16),
         y,
         y_scales,
         y.stride(1),
-        y.stride(2),
         0 if y_scales is None else y_scales.stride(0),
         0 if y_scales is None else y_scales.stride(1),
-        N // (2 if apply_swiglu else 1),
-    )
-    rt = RoutingMeta.make(
         expt_data.block_pid_map,
         expt_data.hist,
         expt_data.token_offs_raw,
         expt_data.token_offs_pad[-1],
         gather_indx,
-        scatter_indx,
         gammas,
-        routing_data.n_expts_act,
-    )
-
-    # Every aggregate is spelled out. The kernel signature is flat because
-    # torch.compile / AOTInductor cannot lift the tensors inside a tuple kernel argument
-    # into the FX graph -- see _moe_gluon_gemm1. Field order must track the NamedTuple
-    # definitions in _types.py.
-    kernel = _moe_gluon_gemm1 if apply_swiglu else _moe_gluon_gemm2
-    args = (
-        a.ptr,
-        a.scale_ptr,
-        a.num_token,
-        a.stride_m,
-        a.scale_stride_m,
-        b.ptr,
-        b.scale_ptr,
-        b.stride_e,
-        b.stride_n,
-        b.scale_stride_e,
-        b.num_expert,
-        res.ptr,
-        res.scale_ptr,
-        res.stride_m,
-        res.scale_stride_m,
-        res.scale_stride_n,
-        rt.expt_block_pid_map,
-        rt.expt_hist,
-        rt.expt_offs_raw,
-        rt.expt_offs_sum,
-        rt.gather_indx,
-        rt.scatter_indx,
-        rt.gammas,
         bias,
         0 if bias is None else bias.stride(0),
         x_static_scale,
         grid_m,
         grid_n,
         K // int(_cfg["BLOCK_K"]),
-        a.dtype_quant,
-        a.hidden_dim,
-        a.topk,
-        a.scale_stride_k,
-        a.scale_swizzle,
-        b.dtype_quant,
-        b.stride_k,
-        b.scale_stride_n,
-        b.scale_stride_k,
-        b.hidden_dim,
-        b.fused_intermediate_dim,
-        b.scale_swizzle,
-        res.dtype_quant,
-        res.stride_n,
-        res.out_dim,
-        rt.n_expts_act,
+        a_scale_stride_k,
+        w.stride(1),
+        0 if b_scales is None else b_scales.stride(b_scales.ndim - 1),
+        b_scale_stride_k,
+        y.stride(2),
+        routing_data.n_expts_act,
         *constexpr_args,
     )
     grid_x = grid_m * grid_n

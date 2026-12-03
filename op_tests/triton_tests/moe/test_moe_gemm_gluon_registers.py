@@ -782,3 +782,39 @@ def test_unequal_buffers_overlap_epilogue_inputs(register_case, split, epilogue)
             assert torch.equal(
                 case.output.view(torch.int32), first.view(torch.int32)
             ), repeat
+
+
+def test_unpacked_register_b_scale_gemm1_block_m32(monkeypatch):
+    """Unpacked shuffled B scales in registers match LDS when [16, 0] is a warp basis."""
+    _clean_register_environment(monkeypatch)
+    case = _build_register_case("mxfp4", m=48, n=512, k=3072, experts=16, topk=8)
+    assert case.route.block_m == 32
+    config = _register_config("mxfp4")
+    config.update(
+        BLOCK_M=32,
+        BLOCK_N=128,
+        BLOCK_K=256,
+        VGPR_PREFETCH_K=256,
+        SLOT_M=32,
+        SLOT_N=64,
+        NUM_LDS_BUFFER=2,
+        K_UNROLL=3,
+        warps_per_cta=(1, 4),
+        tiles_per_warp=(2, 1),
+        WAVES_PER_EU=2,
+        ALLOW_B_VIA_LDS=False,
+        B_PRESHUFFLED=True,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=True,
+    )
+    reg_cfg = dict(config, ALLOW_B_SCALE_VIA_LDS=False)
+    layout = KernelLayout(
+        conf._probe_tuning_config(reg_cfg, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
+    )
+    assert not layout.scale_packed_ok(1)
+    assert layout.scale_reg_load_contiguity(1) == 1
+
+    _launch_register_case(case, dict(config, ALLOW_B_SCALE_VIA_LDS=True))
+    torch.testing.assert_close(case.output[0], case.expected, rtol=3e-4, atol=3e-5)
+    case.baseline = case.output.clone()
+    _assert_register_case(case, reg_cfg)
