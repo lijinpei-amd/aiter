@@ -72,7 +72,8 @@ def test_preshuffled_b_lds_keeps_hbm_order(dtype, instr, block_k):
     if block_k is not None:
         config["BLOCK_K"] = block_k
     layout = KernelLayout(conf._probe_tuning_config(config, quant, quant))
-    assert maybe_unwrap(layout.payload_byte_unit_lds_ok(1))
+    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(1)) is True
+    assert maybe_unwrap(layout.payload_raw_lds_ok(1)) is False
     shape = [int(x) for x in maybe_unwrap(layout.lds_shape_slot(1, False))]
     bases = maybe_unwrap(layout.lds_layout(1, False)).offset_bases
     k_storage, itemsize = shape[0], storage.itemsize
@@ -117,7 +118,8 @@ def test_preshuffled_a_lds_keeps_hbm_order_and_reads_conflict_free(
     tc = conf._probe_tuning_config(config, quant, quant)
     assert maybe_unwrap(tc.preshuffled(0)) is True
     layout = KernelLayout(tc)
-    assert maybe_unwrap(layout.payload_byte_unit_lds_ok(0)) is True
+    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(0)) is True
+    assert maybe_unwrap(layout.payload_raw_lds_ok(0)) is False
     assert maybe_unwrap(layout.component_via_lds(A_PAYLOAD)) is True
     assert maybe_unwrap(layout.payload_hbm_step(0)) == (block_k // pack) * 16
     shape = [int(x) for x in maybe_unwrap(layout.lds_shape_slot(0, False))]
@@ -153,7 +155,8 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     layout = KernelLayout(tc)
-    assert maybe_unwrap(layout.payload_byte_unit_lds_ok(0)) is True
+    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(0)) is True
+    assert maybe_unwrap(layout.payload_raw_lds_ok(0)) is False
     assert maybe_unwrap(layout.component_via_lds(A_PAYLOAD)) is False
     assert maybe_unwrap(layout.component_in_reg(A_PAYLOAD)) is True
     assert maybe_unwrap(layout.payload_hbm_step(0)) == 128 * 16

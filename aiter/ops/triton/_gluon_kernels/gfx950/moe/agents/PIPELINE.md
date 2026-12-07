@@ -5,7 +5,7 @@ The pipelined K loop is split in two files. `_schedule.py` plans it:
 into tables keyed by emitted step, a `Step`. `_pipeline.py` emits it: its `@gluon.jit`
 functions read those tables through constexpr lookups and decide nothing themselves.
 
-Step, pane, slot, component, ring, `D`, `R`, `Q` and DS read are defined in CONCEPTS.md.
+Step, pane, slot, component, ring, `D`, `R` and `Q` are defined in CONCEPTS.md.
 
 ## The life of a K tile
 

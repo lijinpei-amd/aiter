@@ -101,34 +101,46 @@ def _padded_slot_bytes(lds_layout, shape, elem_bytes):
 
 
 @gluon.constexpr_function
-def byte_unit_lds_layout(shape, nk_dim, storage_bits, unit_rows, preshuffled):
+def preshuffled_payload_lds_layout(shape, nk_dim, storage_bits):
+    shape = [int(x) for x in shape]
+    rank = len(shape)
+    kd = 1 - nk_dim
+    rows, k_storage = shape[nk_dim], shape[kd]
+    V = LDS_LANE_BYTES * 8 // storage_bits
+    K = lambda vs: _pow2_bases(kd, rank, vs)
+    NK = lambda vs: _pow2_bases(nk_dim, rank, vs)
+    bases = (
+        K(_ramp(1, V))
+        + NK(_ramp(1, 16))
+        + K(_ramp(V, k_storage))
+        + NK(_ramp(16, rows))
+    )
+    return gl.PaddedSharedLayout(
+        interval_padding_pairs=[[1 << (rows * k_storage).bit_length(), 16]],
+        offset_bases=bases,
+        cga_layout=[],
+        shape=shape,
+    )
+
+
+@gluon.constexpr_function
+def raw_payload_lds_layout(shape, nk_dim, storage_bits):
     shape = [int(x) for x in shape]
     rank = len(shape)
     kd = 1 - nk_dim
     els = lambda nbytes: nbytes * 8 // storage_bits
-
     rows, k_storage = shape[nk_dim], shape[kd]
-
+    U = els(LDS_UNIT_K_BYTES)
     K = lambda vs: _pow2_bases(kd, rank, vs)
     NK = lambda vs: _pow2_bases(nk_dim, rank, vs)
-
-    if preshuffled:
-        V = els(LDS_LANE_BYTES)
-        bases = K(_ramp(1, V)) + NK(_ramp(1, unit_rows)) + K(_ramp(V, k_storage))
-    else:
-        check(
-            unit_rows == 32, "the 1, 4, 16, 2, 8 permutation is a 32-row order"
-        )
-        U = els(LDS_UNIT_K_BYTES)
-        bases = K(_ramp(1, U)) + NK([1, 4, 16, 2, 8]) + K(_ramp(U, k_storage))
-    bases = bases + NK(_ramp(unit_rows, rows))
-
-    if preshuffled:
-        pairs = [[1 << (rows * k_storage).bit_length(), 16]]
-    else:
-        pairs = [[els(LDS_PAD_INTERVAL_BYTES), els(LDS_PAD_BYTES)]]
+    bases = (
+        K(_ramp(1, U))
+        + NK([1, 4, 16, 2, 8])
+        + K(_ramp(U, k_storage))
+        + NK(_ramp(32, rows))
+    )
     return gl.PaddedSharedLayout(
-        interval_padding_pairs=pairs,
+        interval_padding_pairs=[[els(LDS_PAD_INTERVAL_BYTES), els(LDS_PAD_BYTES)]],
         offset_bases=bases,
         cga_layout=[],
         shape=shape,
@@ -186,7 +198,8 @@ class KernelLayout:
     _component_via_lds: gl.constexpr
     _payload_block_k_storage: gl.constexpr
     _payload_hbm_step: gl.constexpr
-    _payload_byte_unit_lds_ok: gl.constexpr
+    _payload_preshuffled_lds_ok: gl.constexpr
+    _payload_raw_lds_ok: gl.constexpr
     payload_a_sorted_shuffled_ok: gl.constexpr
     _payload_storage_shape_tile: gl.constexpr
     _payload_storage_shape_slot: gl.constexpr
@@ -246,7 +259,9 @@ class KernelLayout:
             (tc.SCALE_SLOT_N.value or SLOT_N) if scale_preshuffled[1] else SLOT_N,
         )
         scale_slot_k = tuple(
-            tc.SCALE_SLOT_K.value or scale_stage_k[idx] for idx in ops
+            (tc.SCALE_SLOT_K.value if scale_preshuffled[idx] else 0)
+            or scale_stage_k[idx]
+            for idx in ops
         )
 
         slot_nonk = (SLOT_M, SLOT_N)
@@ -377,26 +392,24 @@ class KernelLayout:
         )
         is_16x16x128 = list(instr) == [16, 16, 128]
         k_width_for = payload_storage_copy_contiguity
-        lds_unit_rows = tuple(16 if pre else 32 for pre in payload_preshuffled)
-        lds_unit_k_bytes = tuple(
-            LDS_LANE_BYTES if pre else LDS_UNIT_K_BYTES for pre in payload_preshuffled
+        payload_preshuffled_lds_ok = tuple(
+            payload_preshuffled[idx]
+            and payload_storage_shape_slot[idx][idx] % 16 == 0
+            and payload_storage_shape_slot[idx][1 - idx]
+            % (LDS_LANE_BYTES * 8 // storage_bits[idx])
+            == 0
+            for idx in ops
         )
-        payload_byte_unit_lds_ok = []
-        for idx in ops:
-            rows = payload_storage_shape_slot[idx][idx]
-            k_storage = payload_storage_shape_slot[idx][1 - idx]
-            unit_k = lds_unit_k_bytes[idx] * 8 // storage_bits[idx]
-            read_fits = True
-            if not payload_preshuffled[idx]:
-                read_fits = list(instr[:2]) == [16, 16]
-                if storage_bits[idx] == 8:
-                    read_fits = read_fits and tiles_per_warp[idx] >= 2
-            payload_byte_unit_lds_ok.append(
-                read_fits
-                and rows % lds_unit_rows[idx] == 0
-                and k_storage % unit_k == 0
-            )
-        payload_byte_unit_lds_ok = tuple(payload_byte_unit_lds_ok)
+        payload_raw_lds_ok = tuple(
+            not payload_preshuffled[idx]
+            and list(instr[:2]) == [16, 16]
+            and (storage_bits[idx] != 8 or tiles_per_warp[idx] >= 2)
+            and payload_storage_shape_slot[idx][idx] % 32 == 0
+            and payload_storage_shape_slot[idx][1 - idx]
+            % (LDS_UNIT_K_BYTES * 8 // storage_bits[idx])
+            == 0
+            for idx in ops
+        )
         payload_a_sorted_shuffled_ok = (
             is_16x16x128 and BM % 32 == 0 and SLOT_M % 32 == 0
         )
@@ -414,14 +427,10 @@ class KernelLayout:
             if not payload_via_lds[idx]:
                 continue
             shape = payload_storage_shape_slot[idx]
-            if payload_byte_unit_lds_ok[idx]:
-                layout = byte_unit_lds_layout(
-                    shape,
-                    idx,
-                    storage_bits[idx],
-                    lds_unit_rows[idx],
-                    payload_preshuffled[idx],
-                )
+            if payload_preshuffled_lds_ok[idx]:
+                layout = preshuffled_payload_lds_layout(shape, idx, storage_bits[idx])
+            elif payload_raw_lds_ok[idx]:
+                layout = raw_payload_lds_layout(shape, idx, storage_bits[idx])
             else:
                 layout = gl.amd.cdna4.compute_efficient_padded_shared_layout(
                     payload_fragment_layout[idx],
@@ -649,7 +658,8 @@ class KernelLayout:
 
         self._payload_block_k_storage = gl.constexpr(payload_block_k_storage)
         self._payload_hbm_step = gl.constexpr(payload_hbm_step)
-        self._payload_byte_unit_lds_ok = gl.constexpr(payload_byte_unit_lds_ok)
+        self._payload_preshuffled_lds_ok = gl.constexpr(payload_preshuffled_lds_ok)
+        self._payload_raw_lds_ok = gl.constexpr(payload_raw_lds_ok)
         self.payload_a_sorted_shuffled_ok = gl.constexpr(payload_a_sorted_shuffled_ok)
         self._payload_storage_shape_tile = gl.constexpr(payload_storage_shape_tile)
         self._payload_storage_shape_slot = gl.constexpr(payload_storage_shape_slot)
@@ -763,8 +773,12 @@ class KernelLayout:
         return self._payload_hbm_step.value[idx]
 
     @gluon.constexpr_function
-    def payload_byte_unit_lds_ok(self, idx):
-        return self._payload_byte_unit_lds_ok.value[idx]
+    def payload_preshuffled_lds_ok(self, idx):
+        return self._payload_preshuffled_lds_ok.value[idx]
+
+    @gluon.constexpr_function
+    def payload_raw_lds_ok(self, idx):
+        return self._payload_raw_lds_ok.value[idx]
 
     @gluon.constexpr_function
     def component_via_lds(self, component):

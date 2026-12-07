@@ -869,8 +869,8 @@ def _preshuffled_b(w, cfg, N, K, dq_b):
     every dtype, so this is the permute ``aiter/ops/shuffle.py::shuffle_weight(w,
     (16, 16))`` applies, and the one FlyDSL's port requires of its caller.
 
-    ``byte_unit_lds_layout`` gives the shared tile the matching permutation, so the
-    direct-to-LDS copy stays one linear run and the unit drops from 32 rows to 16 and
+    ``preshuffled_payload_lds_layout`` gives the shared tile the matching permutation, so
+    the direct-to-LDS copy stays one linear run and the unit drops from 32 rows to 16 and
     loses its padding. A padded tensor (logical N or K below the stored extent) gets
     no copy.
     """

@@ -8,7 +8,8 @@ import pytest
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     KernelLayout,
-    byte_unit_lds_layout,
+    preshuffled_payload_lds_layout,
+    raw_payload_lds_layout,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -77,8 +78,9 @@ def test_production_payloads_read_conflict_free(dtype, block_m, expected):
         block_m, 4096, 7168, quant, quant, False, True, True
     )
     layout = KernelLayout(conf._probe_tuning_config(config, quant, quant))
-    ok = tuple(bool(maybe_unwrap(layout.payload_byte_unit_lds_ok(i))) for i in (0, 1))
+    ok = tuple(bool(maybe_unwrap(layout.payload_raw_lds_ok(i))) for i in (0, 1))
     assert ok == expected
+    assert not any(maybe_unwrap(layout.payload_preshuffled_lds_ok(i)) for i in (0, 1))
     for idx in (0, 1):
         if not ok[idx]:
             continue
@@ -97,7 +99,7 @@ def test_preshuffled_reads_conflict_free_below_128_bytes(k_bytes, width):
     # A preshuffled slot keeps the 16 x 16 B HBM order at any K extent, so one narrower
     # than the 128 B non-preshuffled unit reads like the wider ones.
     shape = [k_bytes // 2, 64]
-    lds = byte_unit_lds_layout(shape, 1, 16, 16, True)
+    lds = preshuffled_payload_lds_layout(shape, 1, 16)
     addresses = _byte_addresses(lds, shape, 0, 2)
     assert _worst_read(addresses, 64, k_bytes, width) == 1
 
@@ -106,7 +108,7 @@ def test_32_wide_reads_are_excluded():
     # The 32-row unit is 2-way for a 32-wide MFMA (lane rows 20-23 share banks with
     # rows 0-3), which is why a non-preshuffled operand needs a 16-wide one.
     shape = [64, 128]
-    lds = byte_unit_lds_layout(shape, 0, 16, 32, False)
+    lds = raw_payload_lds_layout(shape, 0, 16)
     addresses = _byte_addresses(lds, shape, 1, 2)
     assert _worst_read(addresses, 64, 256, 16) == 1
     assert _worst_read(addresses, 64, 256, 32) == 2
@@ -117,4 +119,5 @@ def test_32_wide_reads_are_excluded():
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.BF16, DtypeQuant.BF16)
     layout = KernelLayout(tc)
-    assert not any(maybe_unwrap(layout.payload_byte_unit_lds_ok(i)) for i in (0, 1))
+    assert not any(maybe_unwrap(layout.payload_raw_lds_ok(i)) for i in (0, 1))
+    assert not any(maybe_unwrap(layout.payload_preshuffled_lds_ok(i)) for i in (0, 1))
