@@ -10,6 +10,7 @@ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w8 import (
     _moe_gemm_a8w8,
 )
 from aiter.ops.triton.moe.moe_op_gemm_gluon import (
+    infer_routed_m as _infer_routed_m,
     try_gluon_grouped_gemm as _try_gluon,
 )
 from aiter.ops.triton.moe.moe_routing.routing import RoutingData
@@ -46,11 +47,12 @@ def allocate_output(
     scatter_indx,
     block_m,
     split_k,
+    routed_m=None,
 ):
     # ---- output ------
     N = w.shape[-1]
     # by default - M is number of rows in the activations
-    M = x.shape[-2]
+    M = x.shape[-2] if routed_m is None else routed_m
     # if the activations are gathered, then M is number of gather indices
     if gather_indx is not None:
         M = gather_indx.shape[0]
@@ -192,6 +194,8 @@ def moe_gemm_a8w8(
     unpadded_K=None,
     x_token_scale=None,
     w_expt_scale=None,
+    x_scales_sorted_shuffled=False,
+    x_payload_sorted_preshuffled=False,
 ):
     """
     Y[:, :] = 0.
@@ -255,7 +259,23 @@ def moe_gemm_a8w8(
         stride_x_mx_m = 0
         stride_x_mx_k = 0
     # determine shapes
-    M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
+    if x_payload_sorted_preshuffled:
+        if gather_indx is not None:
+            raise ValueError(
+                "x_payload_sorted_preshuffled requires sorted rows (gather_indx=None)"
+            )
+        M = _infer_routed_m(
+            x=x,
+            gather_indx=gather_indx,
+            scatter_indx=scatter_indx,
+            gammas=gammas,
+            x_scales=x_scales,
+            routing_data=routing_data,
+            x_payload_sorted_preshuffled=True,
+            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+        )
+    else:
+        M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
     K, N = x.shape[-1], w.shape[-1]
     block_m = routing_data.block_m
     if unpadded_N and block_m == 16:
@@ -304,6 +324,7 @@ def moe_gemm_a8w8(
         scatter_indx,
         config["block_m"],
         config["split_k"],
+        routed_m=M if x_payload_sorted_preshuffled else None,
     )
     stride_bias = None if bias is None else bias.stride(0)
     # moe metadata
@@ -339,6 +360,8 @@ def moe_gemm_a8w8(
             quant_static_scale=quant_static_scale,
             swizzle_mx_scale=swizzle_mx_scale,
             w_static_scale=w_static_scale,
+            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
         )
     ):
         group_indx = (
@@ -356,6 +379,17 @@ def moe_gemm_a8w8(
             reduction_n_reduction,
             out_dtype=out_dtype,
             swiglu_add_residual=swiglu_add_residual,
+        )
+
+    if x_scales_sorted_shuffled:
+        raise ValueError(
+            "x_scales_sorted_shuffled needs the gfx950 Gluon kernel, which declined "
+            "this call; the Triton kernel reads raw (M, K/32) scales only"
+        )
+    if x_payload_sorted_preshuffled:
+        raise ValueError(
+            "x_payload_sorted_preshuffled needs the gfx950 Gluon kernel, which declined "
+            "this call; the Triton kernel reads raw row-major x only"
         )
 
     # spmd grid

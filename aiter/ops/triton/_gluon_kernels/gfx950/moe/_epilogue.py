@@ -110,8 +110,9 @@ class _EpilogueInputs:
 class _EpilogueOutputs:
     """Where the epilogue stores: the result and, with an MX output quant, its scales.
 
-    The pointers are at the first row of the expert, except for sorted-shuffled scales,
-    which are addressed in the padded block space of the launch.
+    The pointers are at the first row of the expert, except for sorted-preshuffled
+    payloads and sorted-shuffled scales, which are addressed in the padded block space
+    of the launch.
     """
 
     y_hbm_ptr: gl.tensor
@@ -236,34 +237,60 @@ def _out_n0(pid_n, ni: gl.constexpr, layout):
 
 @gluon.jit
 def _store_2d(
-    val, out, block_id, mi: gl.constexpr, n0, M_e, tuning_cfg,
-    IS_SCALE: gl.constexpr = False, COL_DIV: gl.constexpr = 1,
+    val,
+    out,
+    block_id,
+    mi: gl.constexpr,
+    n0,
+    M_e,
+    tuning_cfg,
+    IS_SCALE: gl.constexpr = False,
+    COL_DIV: gl.constexpr = 1,
+    pid_m=None,
+    OUT_N: gl.constexpr = 0,
 ):
     """Store a 2-D tile at ``(block_id, mi, n0 // COL_DIV)`` with mask ``row < M_e``."""
     BM: gl.constexpr = tuning_cfg.BLOCK_M
     SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
     L: gl.constexpr = val.type.layout
-    rows = BM * block_id + mi * SLOT_M + gl.arange(
-        0, val.shape[0], layout=gl.SliceLayout(1, L)
-    )
+    sm = gl.arange(0, val.shape[0], layout=gl.SliceLayout(1, L))
+    rows = BM * block_id + mi * SLOT_M + sm
     cols = gl.arange(0, val.shape[1], layout=gl.SliceLayout(0, L))
     ptr = out.ys_hbm_ptr if IS_SCALE else out.y_hbm_ptr
-    stride_m = out.ys_stride_m if IS_SCALE else out.y_stride_m
-    stride_n = out.ys_stride_n if IS_SCALE else out.y_stride_n
     cache: gl.constexpr = (
         tuning_cfg.result_scale_cache_modifier
         if IS_SCALE
         else tuning_cfg.result_cache_modifier
     )
-    row_offs = rows[:, None] * stride_m
     col_base = n0 if COL_DIV == 1 else n0 // COL_DIV
-    gl.amd.cdna4.buffer_store(
-        val,
-        ptr,
-        row_offs + (col_base + cols)[None, :] * stride_n,
-        mask=(rows < M_e)[:, None],
-        cache=cache,
-    )
+    if require_constexpr(not IS_SCALE and tuning_cfg.OUT_PAYLOAD_SORTED_PRESHUFFLED):
+        OUT_N_STORAGE: gl.constexpr = OUT_N if COL_DIV == 1 else OUT_N // COL_DIV
+        RUN: gl.constexpr = 128 // ptr.dtype.element_ty.primitive_bitwidth
+        gl.static_assert(OUT_N_STORAGE % RUN == 0 and val.shape[1] % RUN == 0)
+        p0 = pid_m * BM + mi * SLOT_M
+        offs = (
+            (p0 * OUT_N_STORAGE + col_base * 16)
+            + ((sm // 16) * (OUT_N_STORAGE * 16) + (sm % 16) * RUN)[:, None]
+            + ((cols // RUN) * (16 * RUN) + (cols % RUN))[None, :]
+        )
+        gl.amd.cdna4.buffer_store(
+            val,
+            ptr,
+            offs,
+            mask=(rows < M_e)[:, None],
+            cache=cache,
+        )
+    else:
+        stride_m = out.ys_stride_m if IS_SCALE else out.y_stride_m
+        stride_n = out.ys_stride_n if IS_SCALE else out.y_stride_n
+        row_offs = rows[:, None] * stride_m
+        gl.amd.cdna4.buffer_store(
+            val,
+            ptr,
+            row_offs + (col_base + cols)[None, :] * stride_n,
+            mask=(rows < M_e)[:, None],
+            cache=cache,
+        )
 
 
 @gluon.jit
@@ -279,6 +306,8 @@ def _epi_flush_staged(
     M_e,
     tuning_cfg,
     layout,
+    pid_m=None,
+    OUT_N: gl.constexpr = 0,
 ):
     """Store the MXFP4 payload and scales that are staged in LDS.
 
@@ -293,7 +322,18 @@ def _epi_flush_staged(
     n0 = _out_n0(pid_n, ni, layout)
     pv = gl.amd.cdna4.async_copy.load_shared_relaxed(qp_lds_ptr, PL)
     sv = gl.amd.cdna4.async_copy.load_shared_relaxed(qs_lds_ptr, SL)
-    _store_2d(pv, out, block_id, mi, n0, M_e, tuning_cfg, COL_DIV=2)
+    _store_2d(
+        pv,
+        out,
+        block_id,
+        mi,
+        n0,
+        M_e,
+        tuning_cfg,
+        COL_DIV=2,
+        pid_m=pid_m,
+        OUT_N=OUT_N,
+    )
     _store_2d(
         sv, out, block_id, mi, n0, M_e, tuning_cfg, IS_SCALE=True, COL_DIV=MX_GROUP
     )
@@ -322,6 +362,7 @@ def _epilogue_pane(
     GATE_PRE: gl.constexpr = False,
     pid_m=None,
     OUT_SCALE_CK1: gl.constexpr = 0,
+    OUT_N: gl.constexpr = 0,
 ):
     """bias -> activation -> gammas -> output quant -> store, for the pane (mi, ni).
 
@@ -417,13 +458,31 @@ def _epilogue_pane(
         sm = gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, store_layout))
         sn = gl.arange(0, OUT_SLOT_N, layout=gl.SliceLayout(0, store_layout))
         rows = BM * block_id + mi * SLOT_M + sm
-        gl.amd.cdna4.buffer_store(
-            val,
-            out.y_hbm_ptr,
-            rows[:, None] * out.y_stride_m + (out_n0 + sn)[None, :] * out.y_stride_n,
-            mask=(rows < M_e)[:, None],
-            cache=tuning_cfg.result_cache_modifier,
-        )
+        if require_constexpr(tuning_cfg.OUT_PAYLOAD_SORTED_PRESHUFFLED):
+            RUN: gl.constexpr = 128 // out_ty.primitive_bitwidth
+            gl.static_assert(OUT_N % RUN == 0 and OUT_SLOT_N % RUN == 0)
+            p0 = pid_m * BM + mi * SLOT_M
+            offs = (
+                (p0 * OUT_N + out_n0 * 16)
+                + ((sm // 16) * (OUT_N * 16) + (sm % 16) * RUN)[:, None]
+                + ((sn // RUN) * (16 * RUN) + (sn % RUN))[None, :]
+            )
+            gl.amd.cdna4.buffer_store(
+                val,
+                out.y_hbm_ptr,
+                offs,
+                mask=(rows < M_e)[:, None],
+                cache=tuning_cfg.result_cache_modifier,
+            )
+        else:
+            gl.amd.cdna4.buffer_store(
+                val,
+                out.y_hbm_ptr,
+                rows[:, None] * out.y_stride_m
+                + (out_n0 + sn)[None, :] * out.y_stride_n,
+                mask=(rows < M_e)[:, None],
+                cache=tuning_cfg.result_cache_modifier,
+            )
     elif require_constexpr(func_cfg.output_quant == _DQ_MXFP8):
         # One E8M0 scale per 32 emitted columns, with the power-of-two amax scale of
         # dynamic_mxfp8_quant. One byte per value needs no LDS staging.
@@ -432,7 +491,17 @@ def _epilogue_pane(
         x_fp8, bs = mxfp8_quant_gluon(res, OUT_SLOT_N, SLOT_M, MX_GROUP, LANE8)
         PL8: gl.constexpr = layout.result_store_layout(SLOT_M, OUT_SLOT_N, 8)
         pv = gl.convert_layout(x_fp8, PL8, assert_trivial=False)
-        _store_2d(pv, out, block_id, mi, out_n0, M_e, tuning_cfg)
+        _store_2d(
+            pv,
+            out,
+            block_id,
+            mi,
+            out_n0,
+            M_e,
+            tuning_cfg,
+            pid_m=pid_m,
+            OUT_N=OUT_N,
+        )
         S8_COLS: gl.constexpr = OUT_SLOT_N // MX_GROUP
         SL8: gl.constexpr = layout.result_store_layout(SLOT_M, S8_COLS, 8)
         sv = gl.convert_layout(bs, SL8, assert_trivial=False)
@@ -517,8 +586,9 @@ def _epilogue_store(
     BM: gl.constexpr = tuning_cfg.BLOCK_M
     SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
     OUT_SLOT_N: gl.constexpr = layout.output_n_slot
+    OUT_N: gl.constexpr = N // func_cfg.activation_reduction_n()
     # K256 runs per 32-row stripe of the sorted-shuffled output scales.
-    CK1: gl.constexpr = N // func_cfg.activation_reduction_n() // 256
+    CK1: gl.constexpr = OUT_N // 256
     NN: gl.constexpr = layout.num_n_slots
     NM: gl.constexpr = layout.num_m_slots
 
@@ -580,6 +650,7 @@ def _epilogue_store(
                 GATE_PRE=GATE_PRE,
                 pid_m=pid_m,
                 OUT_SCALE_CK1=CK1,
+                OUT_N=OUT_N,
             )
         if require_constexpr(func_cfg.output_quant == _DQ_MXFP4):
             # Each warp reads rows that other warps staged.
@@ -596,6 +667,8 @@ def _epilogue_store(
                 M_e,
                 tuning_cfg,
                 layout,
+                pid_m=pid_m,
+                OUT_N=OUT_N,
             )
     elif require_constexpr(ROT):
         # Store the previous pane, stage this one, then one barrier. The two banks
@@ -614,6 +687,8 @@ def _epilogue_store(
                     M_e,
                     tuning_cfg,
                     layout,
+                    pid_m=pid_m,
+                    OUT_N=OUT_N,
                 )
             _epilogue_pane(
                 acc[Pane(k // NN, k % NN).linear_index(NM)],
@@ -632,6 +707,8 @@ def _epilogue_store(
                 layout,
                 qp2_lds_ptr if k % 2 else qp_lds_ptr,
                 qs2_lds_ptr if k % 2 else qs_lds_ptr,
+                pid_m=pid_m,
+                OUT_N=OUT_N,
             )
             gl.barrier()
         LK: gl.constexpr = NM * NN - 1
@@ -647,6 +724,8 @@ def _epilogue_store(
             M_e,
             tuning_cfg,
             layout,
+            pid_m=pid_m,
+            OUT_N=OUT_N,
         )
     else:
         for mi in gl.static_range(NM):
@@ -668,4 +747,5 @@ def _epilogue_store(
                     layout,
                     pid_m=pid_m,
                     OUT_SCALE_CK1=CK1,
+                    OUT_N=OUT_N,
                 )

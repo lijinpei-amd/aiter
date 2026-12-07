@@ -286,7 +286,7 @@ def _steady_step(tc):
 def _trace_emitter(tc, monkeypatch, defer_stage_commit=False):
     tc.ALLOW_B_VIA_LDS = True
     tc.num_buffers = lambda operand, scale=False: 3
-    tc.operand_elem_ty = lambda operand: SimpleNamespace(primitive_bitwidth=8)
+    tc.operand_storage_ty = lambda operand: SimpleNamespace(primitive_bitwidth=8)
     sink = _LDSRecorder(tc)
     schedule, step = _steady_step(tc)
     pc = SimpleNamespace(

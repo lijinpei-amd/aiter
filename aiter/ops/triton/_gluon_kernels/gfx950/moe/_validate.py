@@ -29,6 +29,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     WaitCommitScheme,
     WarpPipeline,
     WeightGuHbmLayout,
+    dq_pack_divisor,
 )
 
 __all__ = [
@@ -248,21 +249,32 @@ def validate_layout(tc, layout, N, K):
             f"the B scale slot (got {tiles[1]})",
         )
 
-    if tc.preshuffled(1):
-        # The 16-column-blocked global offsets only stay inside the N slot while
-        # every extent is a whole number of 16-column, 16-byte blocks.
-        pk_b = BK // fc.pack_divisor(1)
-        pk_b_bytes = pk_b * fc.operand_elem_ty(1).primitive_bitwidth // 8
-        check(
-            BN % 16 == 0 and tc.SLOT_N.value % 16 == 0,
-            f"B_PRESHUFFLED needs BLOCK_N ({BN}) and SLOT_N "
-            f"({tc.SLOT_N.value}) to be multiples of the 16-column block",
-        )
-        check(
-            pk_b_bytes % 16 == 0,
-            f"B_PRESHUFFLED needs BLOCK_K/pack ({pk_b} elements, {pk_b_bytes} B) "
-            "to be a multiple of the 16-byte block",
-        )
+    for idx in (0, 1):
+        if tc.preshuffled(idx):
+            # The 16x16 B blocked global offsets only stay inside the slot while
+            # every extent is a whole number of 16-row, 16-byte blocks.
+            axis = "MN"[idx]
+            block = tc.BLOCK_M.value if idx == 0 else BN
+            slot = tc.SLOT_M.value if idx == 0 else tc.SLOT_N.value
+            flag = "A_PAYLOAD_SORTED_PRESHUFFLED" if idx == 0 else "B_PRESHUFFLED"
+            pk = BK // fc.pack_divisor(idx)
+            pk_bytes = pk * fc.operand_storage_ty(idx).primitive_bitwidth // 8
+            check(
+                block % 16 == 0 and slot % 16 == 0,
+                f"{flag} needs BLOCK_{axis} ({block}) and SLOT_{axis} "
+                f"({slot}) to be multiples of the 16-row block",
+            )
+            check(
+                pk_bytes % 16 == 0,
+                f"{flag} needs BLOCK_K/pack ({pk} elements, {pk_bytes} B) "
+                "to be a multiple of the 16-byte block",
+            )
+            if idx == 0:
+                check(
+                    not fc.has_gather.value,
+                    "A_PAYLOAD_SORTED_PRESHUFFLED requires sorted rows "
+                    "(has_gather=False)",
+                )
 
     # -- WeightGuHbmLayout.SPLIT: an N slot must be exactly one operand side --
     if fc.weight_gu_hbm_layout.value == WeightGuHbmLayout.SPLIT:
@@ -328,6 +340,32 @@ def validate_layout(tc, layout, N, K):
             out_n % 256 == 0,
             f"OUT_SCALE_SORTED_SHUFFLED writes whole K256 runs: the output width "
             f"{out_n} must be a multiple of 256",
+        )
+
+    # -- sorted-preshuffled output payload: 16x16 B tiles in padded BLOCK_M space --
+    if tc.OUT_PAYLOAD_SORTED_PRESHUFFLED.value:
+        BM = tc.BLOCK_M.value
+        SLOT_M = tc.SLOT_M.value
+        check(
+            BM % 16 == 0 and SLOT_M % 16 == 0,
+            f"OUT_PAYLOAD_SORTED_PRESHUFFLED needs BLOCK_M ({BM}) and SLOT_M "
+            f"({SLOT_M}) to be multiples of 16",
+        )
+        oq = fc.output_quant.value
+        out_pack = dq_pack_divisor(oq) if oq is not None else 1
+        out_elem_bytes = 1 if oq is not None else 2
+        out_n = N // fc.activation_reduction_n()
+        out_slot_n = layout.output_n_slot.value
+        check(
+            out_n % out_pack == 0 and (out_n // out_pack * out_elem_bytes) % 16 == 0,
+            f"OUT_PAYLOAD_SORTED_PRESHUFFLED needs emitted storage width "
+            f"({out_n} // {out_pack} * {out_elem_bytes} B) to be a multiple of 16 B",
+        )
+        check(
+            out_slot_n % out_pack == 0
+            and (out_slot_n // out_pack * out_elem_bytes) % 16 == 0,
+            f"OUT_PAYLOAD_SORTED_PRESHUFFLED needs output_n_slot storage width "
+            f"({out_slot_n} // {out_pack} * {out_elem_bytes} B) to be a multiple of 16 B",
         )
 
     return True

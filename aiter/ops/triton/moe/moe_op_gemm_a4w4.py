@@ -14,6 +14,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_op_gemm_a4w4 import (
 )
 from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a4w4 import _moe_gemm_a4w4
 from aiter.ops.triton.moe.moe_op_gemm_gluon import (
+    infer_routed_m as _infer_routed_m,
     try_gluon_grouped_gemm as _try_gluon,
 )
 from aiter.ops.triton.moe.moe_routing.routing import RoutingData
@@ -88,13 +89,14 @@ def allocate_output(
     skip_final=False,
     skip_matmul=False,
     out_mx_quant=False,
+    routed_m=None,
 ):
     # ---- output ------
     N = w.shape[-1]
     if preshuffle_weights:
         N = N * 16
     # by default - M is number of rows in the activations
-    M = x.shape[-2]
+    M = x.shape[-2] if routed_m is None else routed_m
     # if the activations are gathered, then M is number of gather indices
     if gather_indx is not None:
         M = gather_indx.shape[0]
@@ -319,6 +321,10 @@ def moe_gemm_a4w4(
     # directly and that separate launch over the intermediate disappears.
     # GEMM1-style only -- requires split_k == 1 and no scatter_indx.
     out_mx_quant: bool = False,
+    # x is already in the 16x16 B sorted-preshuffled layout in padded block_m space
+    # (from moe_gemm1_a4w4_mxfp4_out(..., payload_layout="sorted_preshuffled")):
+    # sorted rows, gather_indx=None. Only the gfx950 Gluon kernel reads that layout.
+    x_payload_sorted_preshuffled: bool = False,
 ):
     """
     Y[:, :] = 0.
@@ -349,7 +355,22 @@ def moe_gemm_a4w4(
 
     # determine shapes
     num_tokens = x.shape[-2]
-    M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
+    if x_payload_sorted_preshuffled:
+        if gather_indx is not None:
+            raise ValueError(
+                "x_payload_sorted_preshuffled requires sorted rows (gather_indx=None)"
+            )
+        M = _infer_routed_m(
+            x=x,
+            gather_indx=gather_indx,
+            scatter_indx=scatter_indx,
+            gammas=gammas,
+            x_scales=x_scales,
+            routing_data=routing_data,
+            x_payload_sorted_preshuffled=True,
+        )
+    else:
+        M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
     K, N = x.shape[-1] * 2, w.shape[-1]
     if preshuffle_weights:
         N = N * 16
@@ -448,6 +469,7 @@ def moe_gemm_a4w4(
         # (M x hidden) matmul buffer is never read. Skip allocating it.
         skip_matmul=fused_ep_scatter,
         out_mx_quant=out_mx_quant,
+        routed_m=M if x_payload_sorted_preshuffled else None,
     )
     if fused_ep_scatter:
         # `Y` and its strides now name the staging window; the kernel indexes it
@@ -516,6 +538,7 @@ def moe_gemm_a4w4(
             x_static_scale=None,
             quant_static_scale=None,
             swizzle_mx_scale=swizzle_mx_scale,
+            x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
         )
     ):
         group_indx = (
@@ -538,6 +561,12 @@ def moe_gemm_a4w4(
                 if (gate_valid is None or scatter_indx is None)
                 else gate_valid.view(-1, routing_data.n_expts_act)
             ),
+        )
+
+    if x_payload_sorted_preshuffled:
+        raise ValueError(
+            "x_payload_sorted_preshuffled needs the gfx950 Gluon kernel, which declined "
+            "this call; the Triton kernel reads raw row-major x only"
         )
 
     # spmd grid

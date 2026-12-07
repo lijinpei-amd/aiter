@@ -240,7 +240,7 @@ def _init_ring(pc, component):
         ty: gl.constexpr = (
             layout.scale_fragment_dtype(op)
             if is_scale
-            else pc.func_cfg.operand_elem_ty(op)
+            else pc.func_cfg.operand_storage_ty(op)
         )
         for _ in gl.static_range(
             sched.num_buffers(component)
@@ -303,7 +303,7 @@ def _load_comp(
             soff: gl.constexpr = (
                 offset_step
                 * hbm_step
-                * (pc.func_cfg.operand_elem_ty(op).primitive_bitwidth // 8)
+                * (pc.func_cfg.operand_storage_ty(op).primitive_bitwidth // 8)
             )
         if require_constexpr(layout.component_via_lds(component)):
             buf = _index(sched, ds_read_tile, STEP, component, True)

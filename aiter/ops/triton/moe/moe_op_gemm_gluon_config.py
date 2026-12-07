@@ -680,6 +680,8 @@ def get_gluon_config_uncached(
             "A_SCALE_SORTED_SHUFFLED": False,
             "B_SCALE_SHUFFLED": False,
             "B_PRESHUFFLED": False,
+            "OUT_PAYLOAD_SORTED_PRESHUFFLED": False,
+            "A_PAYLOAD_SORTED_PRESHUFFLED": False,
             "ALLOW_B_VIA_LDS": bool(
                 _env_int("AITER_TRITON_MOE_GLUON_ALLOW_B_VIA_LDS", 1)
             ),
@@ -1030,19 +1032,32 @@ def _gemm2_half_m_config(
     if (dq_a, dq_b) in _GEMM2_FAMILIES:
         tile = _family_entry(_GEMM2_FAMILIES[(dq_a, dq_b)], block_m, "half_tile")
         half.update((k, v) for k, v in tile.items() if k not in env_keys)
-    # The half tile reads the launch's A-scale buffer, so it takes its layout: the
-    # sorted-shuffled buffer is addressed in the launch's block space (2 * pid_m).
+    # The half tile reads the launch's A-scale and A-payload buffers, so it takes
+    # their layouts: sorted buffers are addressed in the launch's block space
+    # (2 * pid_m).
     half["A_SCALE_SORTED_SHUFFLED"] = bool(cfg.get("A_SCALE_SORTED_SHUFFLED", False))
+    half["A_PAYLOAD_SORTED_PRESHUFFLED"] = bool(
+        cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False)
+    )
+    half["OUT_PAYLOAD_SORTED_PRESHUFFLED"] = bool(
+        cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False)
+    )
     # The half tile reads the launch's weight scales, so it takes their layout too.
     half["B_SCALE_SHUFFLED"] = bool(cfg.get("B_SCALE_SHUFFLED", False))
     shared = (
         "warps_per_cta",
         "WAVES_PER_EU",
+        "A_PAYLOAD_SORTED_PRESHUFFLED",
         "A_SCALE_SORTED_SHUFFLED",
+        "OUT_PAYLOAD_SORTED_PRESHUFFLED",
         "B_SCALE_SHUFFLED",
         "B_PRESHUFFLED",
     )
-    if half["BLOCK_N"] % cfg["BLOCK_N"] or any(half[key] != cfg[key] for key in shared):
+    if half["BLOCK_N"] % cfg["BLOCK_N"] or any(
+        half.get(key, TuningSpec._field_defaults.get(key))
+        != cfg.get(key, TuningSpec._field_defaults.get(key))
+        for key in shared
+    ):
         return None
     items = _cfg_key(half)
     return None if _launch_error(items, dq_a, dq_b, N, K) else items
@@ -1449,7 +1464,9 @@ def _default_launch_config(
 #: that the launch prepares (the GEMM1 kernel reads one copy of each for both tiles),
 #: and the cache policies of the result and its scales, which both tiles write.
 _HALF_M_LAUNCH_KEYS = (
+    "A_PAYLOAD_SORTED_PRESHUFFLED",
     "A_SCALE_SORTED_SHUFFLED",
+    "OUT_PAYLOAD_SORTED_PRESHUFFLED",
     "OUT_SCALE_SORTED_SHUFFLED",
     "B_SCALE_SHUFFLED",
     "B_PRESHUFFLED",

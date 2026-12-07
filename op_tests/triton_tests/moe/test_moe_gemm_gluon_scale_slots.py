@@ -59,7 +59,7 @@ def test_scale_slots_only_change_the_shuffled_operand(shuffled):
         assert layout.scale_slot_nonk(operand) == (
             128 if shuffled[operand] else 64
         )
-        assert layout.scale_slot_k(operand) == (16 if shuffled[operand] else 4)
+        assert layout.scale_slot_k(operand) == 16
     assert validate(tc, 4096, 7168)
 
 
@@ -77,7 +77,6 @@ def test_invalid_unused_scale_slots_are_ignored():
         B_SCALE_SHUFFLED=False,
         SCALE_SLOT_M=-1,
         SCALE_SLOT_N=3,
-        SCALE_SLOT_K=1,
     )
     assert validate(tc, 4096, 7168)
     layout = KernelLayout(tc)

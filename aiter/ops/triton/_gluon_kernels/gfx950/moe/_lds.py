@@ -158,7 +158,7 @@ def _alloc_comp(func_cfg, layout, component):
         (not is_scale or func_cfg.has_scale(op))
         and layout.component_via_lds(component)
     ):
-        ty: gl.constexpr = gl.uint8 if is_scale else func_cfg.operand_elem_ty(op)
+        ty: gl.constexpr = gl.uint8 if is_scale else func_cfg.operand_storage_ty(op)
         lds_ptr = gl.allocate_shared_memory(
             ty,
             layout.shape_tile(op, is_scale),

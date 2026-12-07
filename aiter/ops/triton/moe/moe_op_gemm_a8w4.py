@@ -22,6 +22,7 @@ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import (
     _moe_gemm_a8w4 as _moe_gemm_a8w4_triton,
 )
 from aiter.ops.triton.moe.moe_op_gemm_gluon import (
+    infer_routed_m as _infer_routed_m,
     try_gluon_grouped_gemm as _try_gluon,
 )
 from aiter.ops.triton.moe.moe_routing.routing import RoutingData
@@ -383,6 +384,10 @@ def moe_gemm_a8w4(
     # moe_gemm1_a8w4_mxfp8_out(..., scale_layout="sorted_shuffled")): sorted rows,
     # gather_indx=None. Only the gfx950 Gluon kernel reads that layout.
     x_scales_sorted_shuffled=False,
+    # x is already in the 16x16 B sorted-preshuffled layout in padded block_m space
+    # (from moe_gemm1_a8w4_mxfp8_out(..., payload_layout="sorted_preshuffled")):
+    # sorted rows, gather_indx=None. Only the gfx950 Gluon kernel reads that layout.
+    x_payload_sorted_preshuffled=False,
     # Destination for the grouped reduction's result, instead of a freshly
     # allocated buffer. May be a slice of a taller tensor -- the reduce writes
     # through `out`'s strides -- which lets a caller whose consumer wants more
@@ -431,7 +436,23 @@ def moe_gemm_a8w4(
         stride_x_mx_k = 0
     # determine shapes
     num_tokens = x.shape[-2]
-    M = num_tokens if gather_indx is None else gather_indx.shape[0]
+    if x_payload_sorted_preshuffled:
+        if gather_indx is not None:
+            raise ValueError(
+                "x_payload_sorted_preshuffled requires sorted rows (gather_indx=None)"
+            )
+        M = _infer_routed_m(
+            x=x,
+            gather_indx=gather_indx,
+            scatter_indx=scatter_indx,
+            gammas=gammas,
+            x_scales=x_scales,
+            routing_data=routing_data,
+            x_payload_sorted_preshuffled=True,
+            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+        )
+    else:
+        M = num_tokens if gather_indx is None else gather_indx.shape[0]
     K, N = x.shape[-1], w.shape[-1]
     if preshuffled:
         # preshuffle layout is (E, K_packed*16, N//16); w.shape[-1] = N//16
@@ -603,6 +624,7 @@ def moe_gemm_a8w4(
             quant_static_scale=quant_static_scale,
             swizzle_mx_scale=swizzle_mx_scale,
             x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
         )
     ):
         group_indx = (
@@ -632,6 +654,11 @@ def moe_gemm_a8w4(
         raise ValueError(
             "x_scales_sorted_shuffled needs the gfx950 Gluon kernel, which declined "
             "this call; the Triton kernel reads raw (M, K/32) scales only"
+        )
+    if x_payload_sorted_preshuffled:
+        raise ValueError(
+            "x_payload_sorted_preshuffled needs the gfx950 Gluon kernel, which declined "
+            "this call; the Triton kernel reads raw row-major x only"
         )
     expt_data = routing_data.expt_data
     expt_hist = None if expt_data is None else expt_data.hist

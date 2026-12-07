@@ -455,8 +455,16 @@ class TuningSpec(NamedTuple):
     #: Fused MX output quant: write the output's E8M0 scales in the sorted-shuffled
     #: layout gemm2 reads with A_SCALE_SORTED_SHUFFLED (moe_sort_scales.cuh: one 256 B
     #: run per 32-row stripe and K256, rows at their padded routing position) instead
-    #: of the raw (M, N/32) tensor. The payload stays in sorted, unpadded rows.
+    #: of the raw (M, N/32) tensor. The payload stays in sorted, unpadded rows unless
+    #: OUT_PAYLOAD_SORTED_PRESHUFFLED is also set.
     OUT_SCALE_SORTED_SHUFFLED: bool = False
+    #: Write the output payload in the 16x16 B preshuffled order in padded
+    #: ``pid_m * BLOCK_M`` block space so gemm2 can read it directly with
+    #: ``A_PAYLOAD_SORTED_PRESHUFFLED``.
+    OUT_PAYLOAD_SORTED_PRESHUFFLED: bool = False
+    #: Read operand A's payload from a 16x16 B preshuffled tensor in padded
+    #: ``pid_m * BLOCK_M`` block space (sorted rows, no gather).
+    A_PAYLOAD_SORTED_PRESHUFFLED: bool = False
 
 
 class ActivationSpec(NamedTuple):

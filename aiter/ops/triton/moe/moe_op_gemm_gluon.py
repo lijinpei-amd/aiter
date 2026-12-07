@@ -189,6 +189,43 @@ def _swizzle_error(swizzle_mx_scale, w_scales, N: int, K: int) -> str | None:
     return _cdna4_scale_error(w_scales, N, K)
 
 
+def infer_routed_m(
+    *,
+    x: torch.Tensor,
+    gather_indx: torch.Tensor | None = None,
+    scatter_indx: torch.Tensor | None = None,
+    gammas: torch.Tensor | None = None,
+    x_scales: torch.Tensor | None = None,
+    routing_data=None,
+    x_payload_sorted_preshuffled: bool = False,
+    x_scales_sorted_shuffled: bool = False,
+    y: torch.Tensor | None = None,
+    out_payload_sorted_preshuffled: bool = False,
+) -> int:
+    """True routed row count M (never the padded n_blocks * block_m buffer height)."""
+    if y is not None and not out_payload_sorted_preshuffled:
+        return int(y.shape[1])
+    if gather_indx is not None:
+        return int(gather_indx.shape[0])
+    if scatter_indx is not None:
+        return int(scatter_indx.shape[0])
+    if gammas is not None:
+        return int(gammas.shape[0])
+    if not x_payload_sorted_preshuffled:
+        return int(x.shape[-2])
+    if x_scales is not None and not x_scales_sorted_shuffled:
+        return int(x_scales.shape[0])
+    if routing_data is not None:
+        if routing_data.gate_scal is not None:
+            return int(routing_data.gate_scal.numel())
+        if routing_data.topk_ids is not None:
+            return int(routing_data.topk_ids.numel())
+    raise ValueError(
+        "cannot infer routed row count M when x is sorted-preshuffled without "
+        "scatter_indx, gammas, raw x_scales, or routing gate_scal/topk_ids"
+    )
+
+
 def gluon_supported(
     *,
     x: torch.Tensor,
@@ -208,6 +245,10 @@ def gluon_supported(
     w_static_scale=None,
     apply_swiglu: bool = False,
     gate_up_split: bool = False,
+    routed_m: int | None = None,
+    out_payload_sorted_preshuffled: bool = False,
+    x_payload_sorted_preshuffled: bool = False,
+    has_gather: bool = False,
 ) -> tuple[bool, str]:
     """The capability predicate. Returns ``(ok, reason)``; ``reason`` is logged when
     the call falls back to the Triton kernel.
@@ -257,6 +298,35 @@ def gluon_supported(
     if block_m not in _SUPPORTED_BLOCK_M:
         return False, f"block_m {block_m} outside {_SUPPORTED_BLOCK_M}"
 
+    M = y.shape[1] if routed_m is None else routed_m
+    n_blocks = routing_data.n_blocks(M, block_m)
+    if x_payload_sorted_preshuffled:
+        if has_gather:
+            return False, "x_payload_sorted_preshuffled requires sorted rows (gather_indx=None)"
+        if block_m % 16 != 0:
+            return False, f"x_payload_sorted_preshuffled needs block_m ({block_m}) % 16 == 0"
+        if x.ndim != 2 or not x.is_contiguous():
+            return False, "x_payload_sorted_preshuffled requires contiguous 2-D x"
+        if x.shape[0] < n_blocks * block_m:
+            return False, (
+                f"x_payload_sorted_preshuffled needs x.shape[0] >= {n_blocks * block_m}, "
+                f"got {x.shape[0]}"
+            )
+        if x.shape[1] != K // _k_pack(dq_a) or (x.shape[1] * x.element_size()) % 16 != 0:
+            return False, "x_payload_sorted_preshuffled needs 16-byte aligned K/pack width"
+    if out_payload_sorted_preshuffled:
+        if block_m % 16 != 0:
+            return False, f"out_payload_sorted_preshuffled needs block_m ({block_m}) % 16 == 0"
+        if y.stride(2) != 1 or y.stride(1) != y.shape[2]:
+            return False, "out_payload_sorted_preshuffled requires contiguous y"
+        if y.shape[1] < n_blocks * block_m:
+            return False, (
+                f"out_payload_sorted_preshuffled needs y.shape[1] >= {n_blocks * block_m}, "
+                f"got {y.shape[1]}"
+            )
+        if (y.shape[2] * y.element_size()) % 16 != 0:
+            return False, "out_payload_sorted_preshuffled needs 16-byte aligned output width"
+
     b_cdna4 = swizzle_mx_scale == "CDNA4_SCALE"
     cfg = _default_launch_config(
         block_m,
@@ -264,24 +334,35 @@ def gluon_supported(
         K,
         dq_a,
         dq_b,
-        _small_grid(routing_data, y.shape[1], N),
+        _small_grid(routing_data, M, N),
         apply_swiglu,
         _stream_mxfp8_gemm1_expert_payload(
-            y.shape[1],
+            M,
             routing_data.n_expts_tot,
             block_m,
             dq_a,
             dq_b,
             apply_swiglu,
         ),
-        _multi_block(routing_data, y.shape[1]),
+        _multi_block(routing_data, M),
         _reads_b_directly(w, N, K, dq_b),
-        _half_block(routing_data, y.shape[1]),
+        _half_block(routing_data, M),
         b_cdna4,
     )
-    # The launch reads the weight scales in the layout of the input.
-    flag_changed = bool(cfg.get("B_SCALE_SHUFFLED", False)) != b_cdna4
-    cfg = dict(cfg, B_SCALE_SHUFFLED=b_cdna4)
+    # The launch reads the weight scales and payloads in the layout of the input.
+    flag_changed = (
+        bool(cfg.get("B_SCALE_SHUFFLED", False)) != b_cdna4
+        or bool(cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False))
+        != bool(x_payload_sorted_preshuffled)
+        or bool(cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False))
+        != bool(out_payload_sorted_preshuffled)
+    )
+    cfg = dict(
+        cfg,
+        B_SCALE_SHUFFLED=b_cdna4,
+        A_PAYLOAD_SORTED_PRESHUFFLED=bool(x_payload_sorted_preshuffled),
+        OUT_PAYLOAD_SORTED_PRESHUFFLED=bool(out_payload_sorted_preshuffled),
+    )
     if b_cdna4:
         config_error = _cdna4_config_error(cfg)
         if config_error is not None:
@@ -1026,13 +1107,20 @@ def moe_gemm_gluon(
     out_scale_sorted_shuffled: bool = False,
     x_scales_sorted_shuffled: bool = False,
     swizzle_mx_scale: str | None = None,
+    out_payload_sorted_preshuffled: bool = False,
+    x_payload_sorted_preshuffled: bool = False,
 ):
-    """Launch the Gluon grouped GEMM into ``y`` (shape ``(1, M, N // ARN)``).
+    """Launch the Gluon grouped GEMM into ``y`` (shape ``(1, M, N // ARN)``, or
+    ``(1, n_blocks * block_m, out_n_storage)`` when ``out_payload_sorted_preshuffled``).
 
     ``out_scale_sorted_shuffled``: with the fused MXFP8 output quant, write ``y_scales``
     in the sorted-shuffled layout gemm2 reads (OUT_SCALE_SORTED_SHUFFLED).
     ``x_scales_sorted_shuffled``: ``x_scales`` is already in that layout (sorted rows,
     gather_indx=None); it is read as is.
+    ``out_payload_sorted_preshuffled``: write ``y`` in the 16x16 B preshuffled layout
+    in padded ``pid_m * BLOCK_M`` block space (OUT_PAYLOAD_SORTED_PRESHUFFLED).
+    ``x_payload_sorted_preshuffled``: ``x`` is already in that layout (sorted rows,
+    gather_indx=None); it is read directly through ``A_PAYLOAD_SORTED_PRESHUFFLED``.
 
     Operand dtypes are inferred from the tensors -- ``uint8`` + scales is MXFP4, fp8 +
     scales is MXFP8, fp8 alone is FP8_E4M3 (unit scales, still on the scaled pipe),
@@ -1090,20 +1178,79 @@ def moe_gemm_gluon(
     epilogue = _resolve_epilogue(epilogue)
     block_m = routing_data.block_m
     expt_data = routing_data.expt_data
-    grid_m = routing_data.n_blocks(y.shape[1], block_m)
+    out_preshuffled = bool(out_payload_sorted_preshuffled) or bool(
+        config and config.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False)
+    )
+    a_preshuffled = bool(x_payload_sorted_preshuffled) or bool(
+        config and config.get("A_PAYLOAD_SORTED_PRESHUFFLED", False)
+    )
+    M = infer_routed_m(
+        x=x,
+        gather_indx=gather_indx,
+        scatter_indx=scatter_indx,
+        gammas=gammas,
+        x_scales=x_scales,
+        routing_data=routing_data,
+        x_payload_sorted_preshuffled=a_preshuffled,
+        x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+        y=y,
+        out_payload_sorted_preshuffled=out_preshuffled,
+    )
+    grid_m = routing_data.n_blocks(M, block_m)
     dq_a = infer_dtype_quant(x, x_scales)
     dq_b = infer_dtype_quant(w, w_scales)
+    if a_preshuffled:
+        if gather_indx is not None:
+            raise ValueError(
+                "x_payload_sorted_preshuffled requires sorted rows (gather_indx=None)"
+            )
+        if block_m % 16:
+            raise ValueError(
+                f"x_payload_sorted_preshuffled needs routing block_m ({block_m}) "
+                "to be a multiple of 16"
+            )
+        if x.ndim != 2 or not x.is_contiguous():
+            raise ValueError("x_payload_sorted_preshuffled requires contiguous 2-D x")
+        if x.shape[0] < grid_m * block_m:
+            raise ValueError(
+                f"x_payload_sorted_preshuffled needs x.shape[0] >= {grid_m * block_m} "
+                f"(grid_m={grid_m} * block_m={block_m}), got {x.shape[0]}"
+            )
+        if x.shape[1] != K // _k_pack(dq_a) or (x.shape[1] * x.element_size()) % 16:
+            raise ValueError(
+                f"x_payload_sorted_preshuffled needs x.shape[1] == K/pack "
+                f"({K // _k_pack(dq_a)}) with a 16-byte aligned row width, "
+                f"got shape {tuple(x.shape)} ({x.element_size()} B/elem)"
+            )
+    if out_preshuffled:
+        if block_m % 16:
+            raise ValueError(
+                f"out_payload_sorted_preshuffled needs routing block_m ({block_m}) "
+                "to be a multiple of 16"
+            )
+        if y.stride(2) != 1 or y.stride(1) != y.shape[2]:
+            raise ValueError("out_payload_sorted_preshuffled requires contiguous y")
+        if y.shape[1] < grid_m * block_m:
+            raise ValueError(
+                f"out_payload_sorted_preshuffled needs y.shape[1] >= {grid_m * block_m} "
+                f"(grid_m={grid_m} * block_m={block_m}), got {y.shape[1]}"
+            )
+        if (y.shape[2] * y.element_size()) % 16:
+            raise ValueError(
+                f"out_payload_sorted_preshuffled needs row byte width "
+                f"{y.shape[2] * y.element_size()} to be a multiple of 16"
+            )
     stream_expert_payload = _stream_mxfp8_gemm1_expert_payload(
-        y.shape[1],
+        M,
         routing_data.n_expts_tot,
         block_m,
         dq_a,
         dq_b,
         apply_swiglu,
     )
-    small_grid = _small_grid(routing_data, y.shape[1], N)
-    multi_block = _multi_block(routing_data, y.shape[1])
-    half_block = _half_block(routing_data, y.shape[1])
+    small_grid = _small_grid(routing_data, M, N)
+    multi_block = _multi_block(routing_data, M)
+    half_block = _half_block(routing_data, M)
     direct_b = _reads_b_directly(w, N, K, dq_b)
 
     if apply_swiglu:
@@ -1199,9 +1346,15 @@ def moe_gemm_gluon(
     if (
         bool(_cfg.get("A_SCALE_SORTED_SHUFFLED", False)) != a_shuffled
         or bool(_cfg.get("B_SCALE_SHUFFLED", False)) != b_shuffled
+        or bool(_cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False)) != a_preshuffled
+        or bool(_cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False)) != out_preshuffled
     ):
         _cfg = dict(
-            _cfg, A_SCALE_SORTED_SHUFFLED=a_shuffled, B_SCALE_SHUFFLED=b_shuffled
+            _cfg,
+            A_SCALE_SORTED_SHUFFLED=a_shuffled,
+            B_SCALE_SHUFFLED=b_shuffled,
+            A_PAYLOAD_SORTED_PRESHUFFLED=a_preshuffled,
+            OUT_PAYLOAD_SORTED_PRESHUFFLED=out_preshuffled,
         )
         grid_n, constexpr_args, num_warps, waves_per_eu, _cfg, _tc, _half_tc = _spec(
             _cfg_key(_cfg)
@@ -1345,6 +1498,7 @@ def try_gluon_grouped_gemm(
     swizzle_mx_scale=None,
     w_static_scale=None,
     x_scales_sorted_shuffled=False,
+    x_payload_sorted_preshuffled=False,
 ) -> bool:
     """The one hook every ``moe_gemm_*`` wrapper calls.
 
@@ -1373,6 +1527,8 @@ def try_gluon_grouped_gemm(
         K=K,
         w_static_scale=w_static_scale,
         apply_swiglu=apply_swiglu,
+        x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
+        has_gather=gather_indx is not None,
     )
     if not ok:
         _LOGGER.debug(f"{op_name}: falling back to the Triton kernel: {why}")
@@ -1397,6 +1553,7 @@ def try_gluon_grouped_gemm(
         x_static_scale=x_static_scale,
         x_scales_sorted_shuffled=x_scales_sorted_shuffled,
         swizzle_mx_scale=swizzle_mx_scale,
+        x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
     )
     return True
 
@@ -1417,6 +1574,7 @@ def moe_gemm1_a4w4_mxfp4_out(
     config: dict | None = None,
     gate_up_split: bool | None = None,
     epilogue: EpilogueMode | int | None = None,
+    payload_layout: str = "raw",
     swizzle_mx_scale: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """gemm1 with the activation **and** the MXFP4 output quant fused into the epilogue.
@@ -1426,6 +1584,11 @@ def moe_gemm1_a4w4_mxfp4_out(
     the whole point of the two-kernel split -- today's flow writes bf16, reads it back
     and runs a third full pass (``mxfp4_quant``, which even upcasts to fp32 first),
     roughly 2.5x the necessary intermediate traffic.
+
+    ``payload_layout="sorted_preshuffled"`` writes ``y_fp4`` in the 16x16 B preshuffled
+    order in padded ``routing_data.block_m`` block space ``(n_blocks * block_m, N/4)``
+    so gemm2 can consume it directly with ``x_payload_sorted_preshuffled=True``. Only
+    routed rows are written; padding rows are left uninitialised.
 
     ``gate_up_split=True`` expects ``w`` (and ``w_scales`` and ``bias``) permuted so
     gate occupies ``[0, N/2)`` and up ``[N/2, N)`` along N; see
@@ -1437,12 +1600,25 @@ def moe_gemm1_a4w4_mxfp4_out(
     Raises if the shape is outside the Gluon path; there is no silent fallback here
     because the caller is asking for the fused format specifically.
     """
+    assert payload_layout in ("raw", "sorted_preshuffled"), payload_layout
     M = x.shape[0] if gather_indx is None else gather_indx.shape[0]
     N = w.shape[-1]
     K = x.shape[-1] * 2
     out_n = N // 2  # gated activation halves the emitted width
+    preshuffled = payload_layout == "sorted_preshuffled"
+    block_m = int(routing_data.block_m)
+    if preshuffled:
+        if block_m % 16:
+            raise ValueError(
+                "sorted-preshuffled payloads are written in 16-row stripes: routing "
+                f"block_m {block_m} must be a multiple of 16"
+            )
+        assert (out_n // 2) % 16 == 0, "sorted-preshuffled MXFP4 needs N/4 % 16 == 0"
+        y_rows = routing_data.n_blocks(M, block_m) * block_m
+    else:
+        y_rows = M
 
-    y = torch.empty((1, M, out_n // 2), dtype=torch.uint8, device=x.device)
+    y = torch.empty((1, y_rows, out_n // 2), dtype=torch.uint8, device=x.device)
     y_scales = torch.empty(
         (M, out_n // MX_GROUP_SIZE), dtype=torch.uint8, device=x.device
     )
@@ -1462,6 +1638,8 @@ def moe_gemm1_a4w4_mxfp4_out(
         N=N,
         K=K,
         apply_swiglu=True,
+        routed_m=M,
+        out_payload_sorted_preshuffled=preshuffled,
     )
     if not ok:
         raise NotImplementedError(f"fused MXFP4 gemm1 not available: {why}")
@@ -1488,6 +1666,7 @@ def moe_gemm1_a4w4_mxfp4_out(
         gate_up_split=gate_up_split,
         epilogue=epilogue,
         swizzle_mx_scale=swizzle_mx_scale,
+        out_payload_sorted_preshuffled=preshuffled,
     )
     return y[0], y_scales
 
@@ -1509,6 +1688,7 @@ def moe_gemm1_a8w4_mxfp8_out(
     gate_up_split: bool | None = None,
     epilogue: EpilogueMode | int | None = None,
     scale_layout: str = "raw",
+    payload_layout: str = "raw",
     swizzle_mx_scale: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """gemm1 with the activation **and** an MXFP8 output quant fused into the epilogue:
@@ -1526,16 +1706,23 @@ def moe_gemm1_a8w4_mxfp8_out(
     reads a padding row's scales only for an output row it masks, and an MFMA row's
     scale touches that row alone, so nothing reads them into a result.
 
+    ``payload_layout="sorted_preshuffled"`` writes ``y_fp8`` in the 16x16 B preshuffled
+    order in padded ``routing_data.block_m`` block space ``(n_blocks * block_m, N/2)``
+    so gemm2 can consume it directly with ``x_payload_sorted_preshuffled=True``. Only
+    routed rows are written; padding rows are left uninitialised.
+
     ``swizzle_mx_scale`` has the meaning it has in :func:`moe_gemm_gluon`.
 
     Raises if the shape is outside the Gluon path.
     """
     assert scale_layout in ("raw", "sorted_shuffled"), scale_layout
+    assert payload_layout in ("raw", "sorted_preshuffled"), payload_layout
     M = x.shape[0] if gather_indx is None else gather_indx.shape[0]
     N = w.shape[-1]
     K = x.shape[-1]
     out_n = N // 2
     shuffled = scale_layout == "sorted_shuffled"
+    preshuffled = payload_layout == "sorted_preshuffled"
     block_m = int(routing_data.block_m)
     if shuffled and block_m % 32:
         # A last block of 16 rows would end in half a stripe and write past the
@@ -1544,7 +1731,17 @@ def moe_gemm1_a8w4_mxfp8_out(
             "sorted-shuffled scales are written in 32-row stripes: routing "
             f"block_m {block_m} must be a multiple of 32"
         )
-    y = torch.empty((1, M, out_n), dtype=torch.float8_e4m3fn, device=x.device)
+    if preshuffled:
+        if block_m % 16:
+            raise ValueError(
+                "sorted-preshuffled payloads are written in 16-row stripes: routing "
+                f"block_m {block_m} must be a multiple of 16"
+            )
+        assert out_n % 16 == 0, "sorted-preshuffled MXFP8 needs N/2 % 16 == 0"
+        y_rows = routing_data.n_blocks(M, block_m) * block_m
+    else:
+        y_rows = M
+    y = torch.empty((1, y_rows, out_n), dtype=torch.float8_e4m3fn, device=x.device)
     if shuffled:
         assert out_n % 256 == 0, "sorted-shuffled scales pack K256 groups"
         rows = routing_data.n_blocks(M, block_m) * block_m
@@ -1571,6 +1768,8 @@ def moe_gemm1_a8w4_mxfp8_out(
         N=N,
         K=K,
         apply_swiglu=True,
+        routed_m=M,
+        out_payload_sorted_preshuffled=preshuffled,
     )
     if not ok:
         raise NotImplementedError(f"fused MXFP8 gemm1 not available: {why}")
@@ -1597,5 +1796,6 @@ def moe_gemm1_a8w4_mxfp8_out(
         epilogue=epilogue,
         out_scale_sorted_shuffled=shuffled,
         swizzle_mx_scale=swizzle_mx_scale,
+        out_payload_sorted_preshuffled=preshuffled,
     )
     return y[0], y_scales

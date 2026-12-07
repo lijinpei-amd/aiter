@@ -164,6 +164,8 @@ def test_gemm1_and_gemm2_entries_have_distinct_names_registry_and_cache_keys():
     "field,value",
     [
         ("B_PRESHUFFLED", True),
+        ("OUT_PAYLOAD_SORTED_PRESHUFFLED", True),
+        ("A_PAYLOAD_SORTED_PRESHUFFLED", True),
         ("DS_READ_A_PAYLOAD_IN_MFMA", True),
         ("DS_READ_A_SCALE_IN_MFMA", True),
         ("DS_READ_B_PAYLOAD_IN_MFMA", True),
@@ -1937,6 +1939,170 @@ def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
     for tile in (tuning, half):
         assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
         assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))
+
+
+@pytest.mark.parametrize(
+    "dq_a, dq_b, out_quant, N, act",
+    [
+        (DtypeQuant.MXFP8, DtypeQuant.MXFP4, int(DtypeQuant.MXFP8), 4096, _SILU),
+        (DtypeQuant.MXFP4, DtypeQuant.MXFP4, int(DtypeQuant.MXFP4), 4096, _SILU),
+        (DtypeQuant.BF16, DtypeQuant.BF16, None, 4096, _SILU),
+    ],
+)
+@pytest.mark.parametrize("block_m", [16, 32, 64, 128])
+def test_sorted_preshuffled_output_payload_validation(dq_a, dq_b, out_quant, N, act, block_m):
+    spec = {
+        "block_m": block_m,
+        "N": N,
+        "K": 2048,
+        "dq_a": dq_a,
+        "dq_b": dq_b,
+        "small_grid": False,
+        "has_bias": True,
+        "has_gammas": False,
+        "has_gather": True,
+        "has_x_static_scale": False,
+        "act": act,
+        "out_quant": out_quant,
+    }
+    *_, default, _, _ = host._launch_spec(**spec, config_items=None)
+    items = conf._cfg_key(dict(default, OUT_PAYLOAD_SORTED_PRESHUFFLED=True))
+    *_, tuning, _ = host._launch_spec(**spec, config_items=items)
+    assert tuning.OUT_PAYLOAD_SORTED_PRESHUFFLED.value is True
+    assert conf._cval(validate(tuning, N, 2048, KernelLayout(tuning)))
+
+
+def test_preshuffled_a_payload_rejects_gather():
+    tuning = _gemm1_tuning(
+        64, 4096, DtypeQuant.MXFP8, None, A_PAYLOAD_SORTED_PRESHUFFLED=True
+    )
+    with pytest.raises(AssertionError, match="sorted rows"):
+        validate(tuning, 4096, 7168, KernelLayout(tuning))
+
+
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+@pytest.mark.parametrize("gate_up_split", [False, True])
+@pytest.mark.parametrize("preshuffled", [False, True])
+def test_gemm1_half_m_tile_inherits_out_payload_sorted_preshuffled(
+    block_m, gate_up_split, preshuffled
+):
+    spec = {
+        "block_m": block_m,
+        "N": 2048,
+        "K": 3584,
+        "dq_a": DtypeQuant.MXFP8,
+        "dq_b": DtypeQuant.MXFP4,
+        "small_grid": False,
+        "has_bias": True,
+        "has_gammas": False,
+        "has_gather": True,
+        "has_x_static_scale": False,
+        "act": _SILU,
+        "out_quant": int(DtypeQuant.MXFP8),
+        "gate_up_split": gate_up_split,
+        "half_block": True,
+    }
+    *_, default, _, _ = host._launch_spec(**spec, config_items=None)
+    items = conf._cfg_key(dict(default, OUT_PAYLOAD_SORTED_PRESHUFFLED=preshuffled))
+    *_, tuning, half = host._launch_spec(**spec, config_items=items)
+    assert tuning.HALF_M_TILE.value
+    assert half is not None
+    assert half.BLOCK_M.value == block_m // 2
+    for tile in (tuning, half):
+        assert tile.OUT_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
+        assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))
+
+
+@pytest.mark.parametrize("block_m", [32, 64, 128])
+@pytest.mark.parametrize("preshuffled", [False, True])
+def test_gemm2_half_m_tile_inherits_a_payload_sorted_preshuffled(block_m, preshuffled):
+    spec = {
+        "block_m": block_m,
+        "N": 4096,
+        "K": 2048,
+        "dq_a": DtypeQuant.MXFP8,
+        "dq_b": DtypeQuant.MXFP4,
+        "small_grid": False,
+        "has_bias": True,
+        "has_gammas": True,
+        "has_gather": False,
+        "has_x_static_scale": False,
+        "act": None,
+        "out_quant": None,
+        "half_block": True,
+    }
+    *_, default, _, _ = host._launch_spec(**spec, config_items=None)
+    items = conf._cfg_key(dict(default, A_PAYLOAD_SORTED_PRESHUFFLED=preshuffled))
+    *_, tuning, half = host._launch_spec(**spec, config_items=items)
+    assert tuning.A_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
+    assert conf._cval(validate(tuning, spec["N"], spec["K"], KernelLayout(tuning)))
+    if half is not None:
+        assert half.A_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
+        assert conf._cval(validate(half, spec["N"], spec["K"], KernelLayout(half)))
+
+
+def test_infer_routed_m_never_uses_padded_rows():
+    import torch
+
+    x_raw = torch.empty((100, 128), dtype=torch.uint8)
+    x_pad = torch.empty((512, 128), dtype=torch.uint8)
+    y_raw = torch.empty((1, 100, 256), dtype=torch.bfloat16)
+    y_pad = torch.empty((1, 512, 256), dtype=torch.uint8)
+    gather = torch.empty((100,), dtype=torch.int32)
+    scatter = torch.empty((100,), dtype=torch.int32)
+    gammas = torch.empty((100,), dtype=torch.float32)
+    xs_raw = torch.empty((100, 8), dtype=torch.uint8)
+
+    # GEMM1 with padded output: must return gather_indx.shape[0], not y_pad.shape[1]
+    assert (
+        host.infer_routed_m(
+            x=x_raw,
+            gather_indx=gather,
+            y=y_pad,
+            out_payload_sorted_preshuffled=True,
+        )
+        == 100
+    )
+    # GEMM2 with padded x: must return scatter_indx / gammas / y_raw / xs_raw, not x_pad.shape[0]
+    assert (
+        host.infer_routed_m(
+            x=x_pad,
+            scatter_indx=scatter,
+            x_payload_sorted_preshuffled=True,
+        )
+        == 100
+    )
+    assert (
+        host.infer_routed_m(
+            x=x_pad,
+            gammas=gammas,
+            x_payload_sorted_preshuffled=True,
+        )
+        == 100
+    )
+    assert (
+        host.infer_routed_m(
+            x=x_pad,
+            x_scales=xs_raw,
+            x_payload_sorted_preshuffled=True,
+        )
+        == 100
+    )
+    assert (
+        host.infer_routed_m(
+            x=x_pad,
+            y=y_raw,
+            x_payload_sorted_preshuffled=True,
+        )
+        == 100
+    )
+    with pytest.raises(ValueError, match="cannot infer routed row count M"):
+        host.infer_routed_m(
+            x=x_pad,
+            x_scales=xs_raw,
+            x_payload_sorted_preshuffled=True,
+            x_scales_sorted_shuffled=True,
+        )
 
 
 @pytest.mark.parametrize(

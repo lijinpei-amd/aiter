@@ -148,7 +148,7 @@ class KernelFuncConfig:
         return dq_pack_divisor(self.dtype_quant(idx))
 
     @gluon.constexpr_function
-    def operand_elem_ty(self, idx):
+    def operand_storage_ty(self, idx):
         """Storage element type of one operand's payload, in LDS and in HBM.
 
         MXFP4 is two E2M1 values per byte, so it is stored and loaded as ``uint8`` and
@@ -225,6 +225,8 @@ class KernelTuningConfig:
     #: from its own config (agents/CONCEPTS.md); the launch passes that config.
     HALF_M_TILE: gl.constexpr
     OUT_SCALE_SORTED_SHUFFLED: gl.constexpr
+    OUT_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
+    A_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(self, func_cfg, *args, **kwargs):
@@ -281,15 +283,16 @@ class KernelTuningConfig:
     def preshuffled(self, idx, is_scale=False):
         """Is this component already stored in HBM in the order the MFMA reads it?
 
-        A payload is blocked 16-column. Never for A: the token rows are gathered per
-        launch from the routing order, so there is no static permutation to bake in.
-        For B it is the ``B_PRESHUFFLED`` knob, which the caller honours by handing
-        over the permuted weight tensor. A scale is in MFMA fragment order, set by
-        ``A_SCALE_SORTED_SHUFFLED`` or ``B_SCALE_SHUFFLED``; never for an unscaled
-        operand.
+        A payload is blocked 16 x 16 B: ``A_PAYLOAD_SORTED_PRESHUFFLED`` for A
+        (sorted rows in padded ``BLOCK_M`` block space, no gather) and
+        ``B_PRESHUFFLED`` for B, which the caller honours by handing over the permuted
+        tensor. A scale is in MFMA fragment order, set by ``A_SCALE_SORTED_SHUFFLED``
+        or ``B_SCALE_SHUFFLED``; never for an unscaled operand.
         """
         if not is_scale:
-            return idx == 1 and self.B_PRESHUFFLED.value
+            if idx == 0:
+                return self.A_PAYLOAD_SORTED_PRESHUFFLED.value
+            return self.B_PRESHUFFLED.value
         if not self.func_cfg.has_scale(idx):
             return False
         if idx == 0:

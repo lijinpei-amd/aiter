@@ -188,8 +188,8 @@ class KernelLayout:
     _payload_hbm_step: gl.constexpr
     _payload_byte_unit_lds_ok: gl.constexpr
     payload_a_sorted_shuffled_ok: gl.constexpr
-    _payload_shape_tile: gl.constexpr
-    _payload_shape_slot: gl.constexpr
+    _payload_storage_shape_tile: gl.constexpr
+    _payload_storage_shape_slot: gl.constexpr
     _payload_hbm_offset_layout: gl.constexpr
     _payload_lds_layout: gl.constexpr
     _payload_fragment_layout: gl.constexpr
@@ -215,8 +215,6 @@ class KernelLayout:
     output_block_n: gl.constexpr
     epilogue_threads: gl.constexpr
     epilogue_inputs_via_lds: gl.constexpr
-    #: Async copies that stage the bias in LDS: 2 at 2 values per thread (a copy moves
-    #: 32 or 128 bits per thread), else 1.
     epilogue_bias_copies: gl.constexpr
     epilogue_input_lds_layout: gl.constexpr
     epilogue_gamma_buffer_load_lds_layout: gl.constexpr
@@ -239,12 +237,7 @@ class KernelLayout:
         tiles_per_warp = tc.tiles_per_warp.value
 
         scale_preshuffled = tuple(tc.preshuffled(idx, True) for idx in ops)
-        # A scale K counts scale columns, one E8M0 byte per MX group of payload K.
         scale_block_k = BK // MX_GROUP
-        # The unit a scale stores contiguously, which a scale slot holds whole. A
-        # shuffled scale's is 32 rows by 8 columns (K256), one 256 B tile in CDNA4
-        # MX-scale order (_packed_scale.UNIT_NONK x UNIT_K); an unshuffled scale is
-        # row-major, so its is one row by any K.
         scale_unit_nonk = tuple(32 if scale_preshuffled[idx] else 1 for idx in ops)
         scale_unit_k = tuple(8 if scale_preshuffled[idx] else 1 for idx in ops)
         scale_stage_k = tuple(max(k, scale_block_k) for k in scale_unit_k)
@@ -252,12 +245,8 @@ class KernelLayout:
             (tc.SCALE_SLOT_M.value or SLOT_M) if scale_preshuffled[0] else SLOT_M,
             (tc.SCALE_SLOT_N.value or SLOT_N) if scale_preshuffled[1] else SLOT_N,
         )
-        # Only a shuffled scale takes SCALE_SLOT_K; the default is one step, widened
-        # to whole units.
         scale_slot_k = tuple(
-            (tc.SCALE_SLOT_K.value if scale_preshuffled[idx] else 0)
-            or scale_stage_k[idx]
-            for idx in ops
+            tc.SCALE_SLOT_K.value or scale_stage_k[idx] for idx in ops
         )
 
         slot_nonk = (SLOT_M, SLOT_N)
@@ -365,45 +354,45 @@ class KernelLayout:
             step * 16 if pre else step
             for step, pre in zip(payload_block_k_storage, payload_preshuffled)
         )
-        payload_shape_slot = (
+        payload_storage_shape_slot = (
             [SLOT_M, payload_block_k_storage[0]],
             [payload_block_k_storage[1], SLOT_N],
         )
         num_slots = (num_m_slots, num_n_slots)
-        payload_shape_tile = tuple(
-            [tc.num_buffers(idx) * num_slots[idx]] + payload_shape_slot[idx]
+        payload_storage_shape_tile = tuple(
+            [tc.num_buffers(idx) * num_slots[idx]] + payload_storage_shape_slot[idx]
             for idx in ops
         )
 
-        storage_dtype = tuple(fc.operand_elem_ty(idx) for idx in ops)
+        storage_dtype = tuple(fc.operand_storage_ty(idx) for idx in ops)
         storage_bits = tuple(ty.primitive_bitwidth for ty in storage_dtype)
-        payload_copy_contiguity = tuple(128 // bits for bits in storage_bits)
+        payload_storage_copy_contiguity = tuple(128 // bits for bits in storage_bits)
         payload_via_lds = tuple(
             bool(tc.allow_component_via_lds(Component(idx, False)))
             and (
-                payload_shape_slot[idx][0] * payload_shape_slot[idx][1]
-                >= WARP_SIZE * payload_copy_contiguity[idx] * num_warps
+                payload_storage_shape_slot[idx][0] * payload_storage_shape_slot[idx][1]
+                >= WARP_SIZE * payload_storage_copy_contiguity[idx] * num_warps
             )
             for idx in ops
         )
         is_16x16x128 = list(instr) == [16, 16, 128]
-        k_width_for = payload_copy_contiguity
+        k_width_for = payload_storage_copy_contiguity
         lds_unit_rows = tuple(16 if pre else 32 for pre in payload_preshuffled)
         lds_unit_k_bytes = tuple(
             LDS_LANE_BYTES if pre else LDS_UNIT_K_BYTES for pre in payload_preshuffled
         )
         payload_byte_unit_lds_ok = []
         for idx in ops:
-            rows = payload_shape_slot[idx][idx]
-            k_storage = payload_shape_slot[idx][1 - idx]
+            rows = payload_storage_shape_slot[idx][idx]
+            k_storage = payload_storage_shape_slot[idx][1 - idx]
             unit_k = lds_unit_k_bytes[idx] * 8 // storage_bits[idx]
-            read_fits = k_width_for[idx] * storage_bits[idx] == LDS_LANE_BYTES * 8
+            read_fits = True
             if not payload_preshuffled[idx]:
-                read_fits = read_fits and list(instr[:2]) == [16, 16]
+                read_fits = list(instr[:2]) == [16, 16]
                 if storage_bits[idx] == 8:
                     read_fits = read_fits and tiles_per_warp[idx] >= 2
             payload_byte_unit_lds_ok.append(
-                bool(read_fits)
+                read_fits
                 and rows % lds_unit_rows[idx] == 0
                 and k_storage % unit_k == 0
             )
@@ -424,7 +413,7 @@ class KernelLayout:
         for idx in ops:
             if not payload_via_lds[idx]:
                 continue
-            shape = payload_shape_slot[idx]
+            shape = payload_storage_shape_slot[idx]
             if payload_byte_unit_lds_ok[idx]:
                 layout = byte_unit_lds_layout(
                     shape,
@@ -441,7 +430,7 @@ class KernelLayout:
                     True,
                 )
                 if layout is None:
-                    vec = payload_copy_contiguity[idx]
+                    vec = payload_storage_copy_contiguity[idx]
                     layout = gl.PaddedSharedLayout.with_identity_for(
                         [[WARP_SIZE * vec, vec]],
                         shape,
@@ -450,7 +439,7 @@ class KernelLayout:
             payload_lds_layout[idx] = layout
             dot_operand_buffer_load_lds_layout[idx] = _bases_to_distributed(
                 layout.offset_bases,
-                payload_copy_contiguity[idx],
+                payload_storage_copy_contiguity[idx],
                 num_warps,
                 WARP_SIZE,
                 shape,
@@ -466,8 +455,6 @@ class KernelLayout:
             for idx in ops
         )
 
-        # Storage is one row per scale_unit_nonk rows (a 32-row stripe when
-        # shuffled), so an unshuffled scale is stored in its logical shape.
         scale_slot_shape_storage = tuple(
             [
                 scale_slot_nonk[idx] // scale_unit_nonk[idx],
@@ -540,9 +527,6 @@ class KernelLayout:
             dot_operand_scale_buffer_load_lds_layout
         )
 
-        # Packed scales (_packed_scale.py): a shuffled scale held as whole i32 units
-        # and handed to the MFMA with byte selectors. A slot packs when its scale slot
-        # has a packed layout and every K phase of the slot has a selector list.
         scale_packed_sel = []
         for idx in ops:
             frag = payload_fragment_layout[idx]
@@ -569,7 +553,6 @@ class KernelLayout:
                     sel = (None, None)
             scale_packed_sel.append(sel)
             if sel[0] is not None:
-                # A packed scale slot is read and held in its storage order as i32.
                 scale_fragment_shape_slot[idx] = packed_scale_dot_shape(
                     slot_nonk[idx], scale_block_k, sel[0]
                 )
@@ -620,7 +603,6 @@ class KernelLayout:
             and BN % epilogue_threads == 0
             and epilogue_bias_per_thread in (1, 2, 4)
         )
-        # A copy moves 32 or 128 bits per thread, so 2 bias values per thread take 2.
         epilogue_bias_copies = 2 if epilogue_bias_per_thread == 2 else 1
         epilogue_input_lds_layout = gl.SwizzledSharedLayout(
             vec=1, per_phase=1, max_phase=1, order=[0]
@@ -649,7 +631,7 @@ class KernelLayout:
         lds_bytes = 0
         for idx in ops:
             if payload_via_lds[idx]:
-                tile = payload_shape_tile[idx]
+                tile = payload_storage_shape_tile[idx]
                 lds_bytes += tile[0] * tile[1] * tile[2] * (storage_bits[idx] // 8)
             if scale_via_lds[idx]:
                 tile = scale_shape_tile[idx]
@@ -669,8 +651,8 @@ class KernelLayout:
         self._payload_hbm_step = gl.constexpr(payload_hbm_step)
         self._payload_byte_unit_lds_ok = gl.constexpr(payload_byte_unit_lds_ok)
         self.payload_a_sorted_shuffled_ok = gl.constexpr(payload_a_sorted_shuffled_ok)
-        self._payload_shape_tile = gl.constexpr(payload_shape_tile)
-        self._payload_shape_slot = gl.constexpr(payload_shape_slot)
+        self._payload_storage_shape_tile = gl.constexpr(payload_storage_shape_tile)
+        self._payload_storage_shape_slot = gl.constexpr(payload_storage_shape_slot)
         self._payload_hbm_offset_layout = gl.constexpr(payload_hbm_offset_layout)
         self._payload_lds_layout = gl.constexpr(payload_lds_layout)
         self._payload_fragment_layout = gl.constexpr(payload_fragment_layout)
@@ -729,17 +711,15 @@ class KernelLayout:
 
     @gluon.constexpr_function
     def lds_padded_bytes(self, tuning_cfg):
-        """Physical LDS footprint in bytes, including PaddedSharedLayout padding
-        and epilogue input buffers staged concurrently with the K-loop drain."""
         fc = tuning_cfg.func_cfg
         total = 0
         for idx in (0, 1):
             if self._component_via_lds.value[idx][0]:
-                tile = self._payload_shape_tile.value[idx]
-                elem_bytes = fc.operand_elem_ty(idx).primitive_bitwidth // 8
+                tile = self._payload_storage_shape_tile.value[idx]
+                elem_bytes = fc.operand_storage_ty(idx).primitive_bitwidth // 8
                 total += tile[0] * _padded_slot_bytes(
                     self._payload_lds_layout.value[idx],
-                    self._payload_shape_slot.value[idx],
+                    self._payload_storage_shape_slot.value[idx],
                     elem_bytes,
                 )
             if fc.has_scale(idx) and self._component_via_lds.value[idx][1]:
@@ -764,19 +744,19 @@ class KernelLayout:
     def fragment_shape_slot(self, idx, is_scale):
         if is_scale:
             return list(self._scale_fragment_shape_slot.value[idx])
-        return list(self._payload_shape_slot.value[idx])
+        return list(self._payload_storage_shape_slot.value[idx])
 
     @gluon.constexpr_function
     def lds_shape_slot(self, idx, is_scale):
         if is_scale:
             return list(self._scale_slot_shape_storage.value[idx])
-        return list(self._payload_shape_slot.value[idx])
+        return list(self._payload_storage_shape_slot.value[idx])
 
     @gluon.constexpr_function
     def shape_tile(self, idx, is_scale):
         if is_scale:
             return list(self._scale_shape_tile.value[idx])
-        return list(self._payload_shape_tile.value[idx])
+        return list(self._payload_storage_shape_tile.value[idx])
 
     @gluon.constexpr_function
     def payload_hbm_step(self, idx):
@@ -843,7 +823,6 @@ class KernelLayout:
 
     @gluon.constexpr_function
     def scale_slot_shape_fragment(self, idx):
-        """Shape of a scale slot as read and held: logical u8, or storage i32."""
         return list(self._scale_slot_fragment_layout.value[idx].shape)
 
     @gluon.constexpr_function
@@ -856,7 +835,6 @@ class KernelLayout:
 
     @gluon.constexpr_function
     def scale_reg_load_contiguity(self, idx):
-        """Byte contiguity of an unpacked shuffled scale register load."""
         reg = [list(b) for b in self._scale_hbm_offset_layout.value[idx].reg_bases]
         if reg[:2] == [[16, 0], [0, 4]]:
             return 4
@@ -943,22 +921,37 @@ class KernelLayout:
         layout_k: gl.constexpr = gl.SliceLayout(operand, layout)
         PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand)
         K_STORAGE: gl.constexpr = K // func_cfg.pack_divisor(operand)
-        RUN: gl.constexpr = 128 // func_cfg.operand_elem_ty(operand).primitive_bitwidth
+        RUN: gl.constexpr = 128 // func_cfg.operand_storage_ty(operand).primitive_bitwidth
 
         offsets = ()
         for slot_idx in gl.static_range(self.num_slots(operand)):
             if require_constexpr(PRESHUFFLED):
-                n0 = self.n_start(pid, slot_idx, N)
-                kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
-                nn = (n0 + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout)))[
-                    None, :
-                ]
-                offs = (
-                    (nn // 16) * (K_STORAGE * 16)
-                    + (kk // RUN) * (16 * RUN)
-                    + (nn % 16) * RUN
-                    + kk % RUN
-                )
+                if require_constexpr(operand == 0):
+                    m0 = pid * tuning_cfg.BLOCK_M + slot_idx * NONK_SLOT
+                    m_local = gl.arange(
+                        0, NONK_SLOT, layout=gl.SliceLayout(1, layout)
+                    )
+                    kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[None, :]
+                    offs = (
+                        m0 * K_STORAGE
+                        + ((m_local // 16) * (K_STORAGE * 16) + (m_local % 16) * RUN)[
+                            :, None
+                        ]
+                        + (kk // RUN) * (16 * RUN)
+                        + kk % RUN
+                    )
+                else:
+                    n0 = self.n_start(pid, slot_idx, N)
+                    kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
+                    nn = (
+                        n0 + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout))
+                    )[None, :]
+                    offs = (
+                        (nn // 16) * (K_STORAGE * 16)
+                        + (kk // RUN) * (16 * RUN)
+                        + (nn % 16) * RUN
+                        + kk % RUN
+                    )
             elif require_constexpr(operand == 0):
                 rows = _gather_rows(
                     rt,
@@ -1001,7 +994,6 @@ class KernelLayout:
         nonk: gl.constexpr = self.scale_slot_nonk(operand)
         scale_slot_k: gl.constexpr = self.scale_slot_k(operand)
         if require_constexpr(self.scale_packed_ok(operand)):
-            # packed_scale_shape: one row per 32-row stripe, its dwords in HBM order.
             stripe = gl.arange(0, nonk // 32, layout=gl.SliceLayout(1, layout))[:, None]
             dword = gl.arange(0, scale_slot_k * 8, layout=gl.SliceLayout(0, layout))[
                 None, :
@@ -1154,7 +1146,6 @@ class KernelLayout:
                 "and whole 32-row A stripes",
             )
 
-        # Gluon still visits the loop and final return after the early return.
         NUM_SLOTS: gl.constexpr = self.num_slots(operand) if HAS_SCALE else 0
         offsets = () if require_constexpr(HAS_SCALE) else None
         for slot_idx in gl.static_range(NUM_SLOTS):

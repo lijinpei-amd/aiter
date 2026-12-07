@@ -135,7 +135,7 @@ class _Config(_ScheduleConfig):
         return self.scale_slot_nonk(operand) // self.slot_nonk(operand)
 
 
-    def operand_elem_ty(self, operand):
+    def operand_storage_ty(self, operand):
         return SimpleNamespace(primitive_bitwidth=8)
 
     def ds_read_in_mfma(self, operand, scale=False):
