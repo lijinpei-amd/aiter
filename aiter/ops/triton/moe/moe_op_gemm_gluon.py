@@ -390,23 +390,17 @@ def gluon_supported(
     # invariant itself as the in-kernel backstop.
     #
     # gate/up split is a separate matter, and a real one: it packs the two operand
-    # sides as the two halves of N, so an N slot has to be exactly one side. Refused
-    # here rather than in validate() so a tile that cannot carry it falls back instead
-    # of failing the compile -- validate() asserts the same thing as the backstop.
-    # Until the fill-ownership restriction was lifted this was unreachable, because
-    # every tile that fails it also failed the both-axes-split rule.
+    # sides as the two halves of N, so N slots must partition evenly into gate and up
+    # halves (even num_n_slots >= 2). Refused here rather than in validate() so a tile
+    # that cannot carry it falls back instead of failing the compile -- validate()
+    # asserts the same thing as the backstop.
     if gate_up_split and apply_swiglu:
         n_slots = cfg["BLOCK_N"] // cfg["SLOT_N"]
-        if n_slots != 2:
+        if n_slots < 2 or n_slots % 2 != 0:
             return False, (
-                f"gate_up_split needs exactly two N slots, one per operand side: "
+                f"gate_up_split needs an even number of N slots >= 2: "
                 f"BLOCK_N {cfg['BLOCK_N']} / SLOT_N {cfg['SLOT_N']} "
                 f"= {n_slots}"
-            )
-        if N % 2 or (N // 2) % cfg["SLOT_N"]:
-            return False, (
-                f"gate_up_split needs each half of N ({N}) to be a whole number of "
-                f"SLOT_N ({cfg['SLOT_N']}) blocks"
             )
     if _probe_lds_bytes(cfg, dq_a, dq_b) > LDS_USABLE_BYTES:
         return False, "no tile of this shape fits the LDS budget"

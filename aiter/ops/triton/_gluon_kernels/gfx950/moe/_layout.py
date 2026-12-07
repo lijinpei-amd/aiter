@@ -886,16 +886,20 @@ class KernelLayout:
     def n_start(self, pid_n, n_slot_idx: gl.constexpr, N):
         n_slot: gl.constexpr = self.accumulator_fragment_shape_pane[1]
         if require_constexpr(self._weight_gu_hbm_layout == _WEIGHT_GU_SPLIT):
-            out = pid_n * n_slot + n_slot_idx * (N // 2)
+            half_slots: gl.constexpr = self.num_n_slots // 2
+            half_bn: gl.constexpr = self._BLOCK_N // 2
+            pair: gl.constexpr = n_slot_idx % half_slots
+            side: gl.constexpr = n_slot_idx // half_slots
+            out = pid_n * half_bn + (pair * n_slot + side * (N // 2))
         else:
             out = pid_n * self._BLOCK_N + n_slot_idx * n_slot
         return out
 
     @gluon.jit
     def n_split_offs(self, pid_n, i, N):
-        n_slot: gl.constexpr = self.accumulator_fragment_shape_pane[1]
         if require_constexpr(self._weight_gu_hbm_layout == _WEIGHT_GU_SPLIT):
-            out = pid_n * n_slot + (i // n_slot) * (N // 2) + i % n_slot
+            half_bn: gl.constexpr = self._BLOCK_N // 2
+            out = pid_n * half_bn + (i // half_bn) * (N // 2) + i % half_bn
         else:
             out = pid_n * self._BLOCK_N + i
         return out
@@ -1051,11 +1055,12 @@ class KernelLayout:
         SCALE_SLOT_NONK: gl.constexpr = self.scale_slot_nonk(operand)
         SLOTS_PER_SCALE: gl.constexpr = SCALE_SLOT_NONK // NONK_SLOT
         SCALE_SLOT_IDX: gl.constexpr = slot_idx // SLOTS_PER_SCALE
+        HALF_BN: gl.constexpr = self._BLOCK_N // 2
         SPLIT_EXTENT: gl.constexpr = (
-            NONK_SLOT
+            HALF_BN
             if operand == 1
             and self._weight_gu_hbm_layout == _WEIGHT_GU_SPLIT
-            and SLOTS_PER_SCALE > 1
+            and SCALE_SLOT_NONK > HALF_BN
             else 0
         )
         if require_constexpr(operand == 0):

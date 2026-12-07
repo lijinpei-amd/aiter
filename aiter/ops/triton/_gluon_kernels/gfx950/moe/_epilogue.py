@@ -229,8 +229,8 @@ def _stage_epilogue_inputs(
 def _out_n0(pid_n, ni: gl.constexpr, layout):
     """The first emitted column of N slot ``ni``.
 
-    The CTA tile is BLOCK_N // ARN emitted columns wide: two N slots when interleaved,
-    one under SPLIT.
+    The CTA tile is BLOCK_N // ARN emitted columns wide: ``num_n_slots`` slots when
+    interleaved, ``num_n_slots // 2`` gate/up pairs under SPLIT.
     """
     return pid_n * layout.output_block_n + ni * layout.output_n_slot
 
@@ -368,7 +368,8 @@ def _epilogue_pane(
 
     ``sub`` is the final accumulator of the pane. Under ``WeightGuHbmLayout.SPLIT``,
     ``sub`` is the gate side (N slot ``ni``) and ``lin`` the linear side (slot
-    ``ni + 1``) of the same emitted columns, so the activation is elementwise.
+    ``ni + num_n_slots // 2``) of the same emitted columns, so the activation is
+    elementwise.
 
     An MXFP4 output is only staged in ``qp_lds_ptr`` and ``qs_lds_ptr``, at row
     ``STAGE_ROW`` under SPLIT. The caller stores it with :func:`_epi_flush_staged`.
@@ -394,7 +395,7 @@ def _epilogue_pane(
         if require_constexpr(not GATE_PRE):
             sub = sub + bias_tiles[ni][None, :]
         if require_constexpr(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT):
-            lin = lin + bias_tiles[ni + 1][None, :]
+            lin = lin + bias_tiles[ni + layout.num_n_slots // 2][None, :]
 
     if require_constexpr(
         func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT
@@ -625,51 +626,56 @@ def _epilogue_store(
         qs2_lds_ptr: gl.constexpr = None
 
     if require_constexpr(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT):
-        # Slot 0 is the gate side and slot 1 the linear side of the same emitted
-        # columns, so one pass over mi covers the CTA tile.
-        for mi in gl.static_range(NM):
-            _epilogue_pane(
-                acc[Pane(mi, 0).linear_index(NM)],
-                mi,
-                0,
-                bias_tiles,
-                gamma_tiles,
-                epi,
-                out,
-                block_id,
-                pid_n,
-                M_e,
-                x_static_scale,
-                func_cfg,
-                tuning_cfg,
-                layout,
-                qp_lds_ptr,
-                qs_lds_ptr,
-                lin=acc[Pane(mi, 1).linear_index(NM)],
-                STAGE_ROW=mi * SLOT_M,
-                GATE_PRE=GATE_PRE,
-                pid_m=pid_m,
-                OUT_SCALE_CK1=CK1,
-                OUT_N=OUT_N,
-            )
-        if require_constexpr(func_cfg.output_quant == _DQ_MXFP4):
-            # Each warp reads rows that other warps staged.
-            gl.barrier()
-            _epi_flush_staged(
-                qp_lds_ptr,
-                qs_lds_ptr,
-                BM,
-                0,
-                0,
-                pid_n,
-                out,
-                block_id,
-                M_e,
-                tuning_cfg,
-                layout,
-                pid_m=pid_m,
-                OUT_N=OUT_N,
-            )
+        # Slots [0, HALF_NN) are the gate side and [HALF_NN, NN) the matching linear
+        # side of the same emitted columns.
+        HALF_NN: gl.constexpr = NN // 2
+        for ni in gl.static_range(HALF_NN):
+            if require_constexpr(func_cfg.output_quant == _DQ_MXFP4 and ni > 0):
+                # Finish reading the previous pair from LDS before reusing the buffer.
+                gl.barrier()
+            for mi in gl.static_range(NM):
+                _epilogue_pane(
+                    acc[Pane(mi, ni).linear_index(NM)],
+                    mi,
+                    ni,
+                    bias_tiles,
+                    gamma_tiles,
+                    epi,
+                    out,
+                    block_id,
+                    pid_n,
+                    M_e,
+                    x_static_scale,
+                    func_cfg,
+                    tuning_cfg,
+                    layout,
+                    qp_lds_ptr,
+                    qs_lds_ptr,
+                    lin=acc[Pane(mi, ni + HALF_NN).linear_index(NM)],
+                    STAGE_ROW=mi * SLOT_M,
+                    GATE_PRE=GATE_PRE,
+                    pid_m=pid_m,
+                    OUT_SCALE_CK1=CK1,
+                    OUT_N=OUT_N,
+                )
+            if require_constexpr(func_cfg.output_quant == _DQ_MXFP4):
+                # Each warp reads rows that other warps staged.
+                gl.barrier()
+                _epi_flush_staged(
+                    qp_lds_ptr,
+                    qs_lds_ptr,
+                    BM,
+                    0,
+                    ni,
+                    pid_n,
+                    out,
+                    block_id,
+                    M_e,
+                    tuning_cfg,
+                    layout,
+                    pid_m=pid_m,
+                    OUT_N=OUT_N,
+                )
     elif require_constexpr(ROT):
         # Store the previous pane, stage this one, then one barrier. The two banks
         # alternate, so each pane needs one barrier, not two.

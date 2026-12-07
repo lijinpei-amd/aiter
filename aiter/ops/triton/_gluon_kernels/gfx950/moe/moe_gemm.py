@@ -354,9 +354,7 @@ def _moe_gemm_tile(
     # Shallower streams finish their remaining fills during the drain. The final
     # MFMA is separate and consumes only the fragments already in registers.
     # Fuse its activation where supported by the live step.
-    FUSE: gl.constexpr = (
-        func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and layout.num_n_slots == 2
-    )
+    FUSE: gl.constexpr = func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT
     regs = _drain_buffered_pipeline(pc, hbm_ptrs, buffers, regs, NUM_K)
     if require_constexpr(not FUSE):
         regs = _PipelineRegFragments(

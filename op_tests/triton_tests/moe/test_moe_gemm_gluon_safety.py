@@ -322,6 +322,66 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
     with pytest.raises(AssertionError, match="SLOT_N"):
         validate(_make_tc(bad_split_b), 1024, 2048)
 
+    # B_SCALE_SHUFFLED with SLOT_N == 16 is rejected even under INTERLEAVED.
+    with pytest.raises(AssertionError, match="SLOT_N"):
+        validate(
+            _make_tc(
+                bad_split_b,
+                _base_func(gu_layout=WeightGuHbmLayout.INTERLEAVED),
+            ),
+            1024,
+            2048,
+        )
+
+
+def test_validate_split_accepts_even_num_n_slots_and_rejects_single_slot():
+    """WeightGuHbmLayout.SPLIT accepts any even num_n_slots >= 2 and rejects 1."""
+    cfg = _base_cfg(64, 1024, 2048, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
+    split4 = dict(
+        cfg,
+        BLOCK_M=64,
+        SLOT_M=64,
+        BLOCK_N=256,
+        SLOT_N=64,
+        BLOCK_K=256,
+        VGPR_PREFETCH_K=256,
+        warps_per_cta=(2, 2),
+        tiles_per_warp=(2, 2),
+        B_SCALE_SHUFFLED=True,
+        B_PRESHUFFLED=True,
+        ALLOW_B_VIA_LDS=False,
+        A_SCALE_SORTED_SHUFFLED=False,
+    )
+    for scale_n in (64, 128, 256):
+        for oq in (None, DtypeQuant.MXFP8, DtypeQuant.MXFP4):
+            tc = _make_tc(
+                dict(split4, SCALE_SLOT_N=scale_n),
+                _base_func(
+                    DtypeQuant.MXFP4,
+                    DtypeQuant.MXFP4,
+                    output_quant=oq,
+                    has_bias=True,
+                    gu_layout=WeightGuHbmLayout.SPLIT,
+                ),
+            )
+            assert validate(tc, 1024, 2048)
+
+    # Single N slot cannot hold both gate and up sides.
+    split1 = dict(split4, BLOCK_N=128, SLOT_N=128, SCALE_SLOT_N=128)
+    with pytest.raises(AssertionError, match="WeightGuHbmLayout.SPLIT"):
+        validate(
+            _make_tc(
+                split1,
+                _base_func(
+                    DtypeQuant.MXFP4,
+                    DtypeQuant.MXFP4,
+                    gu_layout=WeightGuHbmLayout.SPLIT,
+                ),
+            ),
+            1024,
+            2048,
+        )
+
 
 def test_validate_resources_checks_padded_lds_against_hardware_cap():
     """Padded LDS + concurrent epilogue LDS exceeding 160 KiB is rejected even when unpadded <= 156 KiB."""
@@ -819,3 +879,255 @@ def test_gpu_soff_unroll_and_fused_split_bias_match_reference():
     )
     torch.cuda.synchronize()
     assert torch.equal(y_soff, y_ref)
+
+
+@pytest.mark.parametrize(
+    "scale_slot_n,b_scale_via_lds,warps,out_mode",
+    [
+        (64, True, (2, 2), "bf16"),
+        (128, True, (2, 2), "bf16"),
+        (256, True, (2, 2), "bf16"),
+        (256, False, (2, 2), "bf16"),
+        (128, True, (4, 2), "bf16"),
+        (256, True, (2, 2), "mxfp8"),
+        (256, True, (2, 2), "mxfp8_shuf"),
+        (128, True, (2, 2), "mxfp4"),
+    ],
+)
+def test_gpu_split_four_n_slots_matches_interleaved(
+    scale_slot_n, b_scale_via_lds, warps, out_mode
+):
+    """SPLIT with num_n_slots == 4 matches INTERLEAVED / 2-slot SPLIT across outputs."""
+    from aiter.ops.triton._triton_kernels.moe.activations import gate_up_split_perm
+
+    _require_gfx950()
+    torch.manual_seed(29)
+    T, E, topk, N, K = 128, 4, 2, 512, 2048
+    logits = torch.randn((T, E), dtype=torch.float16, device="cuda")
+    route, gather, _ = routing(logits, topk)
+    assert route.block_m == 128
+    x_bf16 = torch.randn((T, K), dtype=torch.bfloat16, device="cuda") / 4
+    w_bf16 = torch.randn((E, N, K), dtype=torch.bfloat16, device="cuda") / 4
+    bias = torch.randn((E, N), dtype=torch.float32, device="cuda")
+
+    if out_mode.startswith("mxfp8"):
+        dq_a = DtypeQuant.MXFP8
+        x, xs = downcast_to_mxfp(x_bf16, torch.float8_e4m3fn, axis=-1)
+    else:
+        dq_a = DtypeQuant.MXFP4
+        x, xs = downcast_to_mxfp(x_bf16, torch.uint8, axis=-1)
+    w, ws = downcast_to_mxfp(w_bf16.transpose(1, 2), torch.uint8, axis=1)
+
+    perm = gate_up_split_perm(N).to(w.device)
+
+    def _n_perm(t):
+        return t[..., perm].transpose(-1, -2).contiguous().transpose(-1, -2)
+
+    w_split = _n_perm(w)
+    ws_split = _n_perm(ws)
+    bias_split = bias[..., perm].contiguous()
+
+    ws_shuf = shuffle_scale_moe(ws, arch="gfx950")
+    ws_split_shuf = shuffle_scale_moe(ws_split, arch="gfx950")
+
+    tiles_m = 64 // (16 * warps[0])
+    cfg = _base_cfg(route.block_m, N, K, dq_a, DtypeQuant.MXFP4)
+    cfg.update(
+        BLOCK_M=128,
+        SLOT_M=64,
+        BLOCK_N=256,
+        SLOT_N=64,
+        BLOCK_K=256,
+        VGPR_PREFETCH_K=256,
+        SCALE_SLOT_N=scale_slot_n,
+        warps_per_cta=warps,
+        tiles_per_warp=(tiles_m, 2),
+        B_SCALE_SHUFFLED=True,
+        B_PRESHUFFLED=True,
+        ALLOW_B_VIA_LDS=False,
+        ALLOW_B_SCALE_VIA_LDS=b_scale_via_lds,
+        A_SCALE_SORTED_SHUFFLED=False,
+        HALF_M_TILE=False,
+    )
+
+    if out_mode == "bf16":
+        y_ref = torch.empty((1, T * topk, N // 2), dtype=torch.bfloat16, device="cuda")
+        y_split = torch.empty_like(y_ref)
+        host.moe_gemm_gluon(
+            y_ref,
+            x,
+            w,
+            xs,
+            ws_shuf,
+            bias,
+            None,
+            route,
+            gather,
+            None,
+            N,
+            K,
+            True,
+            1.0,
+            None,
+            False,
+            config=cfg,
+            gate_up_split=False,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        host.moe_gemm_gluon(
+            y_split,
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            None,
+            route,
+            gather,
+            None,
+            N,
+            K,
+            True,
+            1.0,
+            None,
+            False,
+            config=cfg,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(y_split, y_ref)
+    elif out_mode == "mxfp8_shuf":
+        cfg_ref = dict(
+            cfg,
+            SLOT_N=128,
+            SCALE_SLOT_N=128,
+            OUT_PAYLOAD_SORTED_PRESHUFFLED=True,
+            OUT_SCALE_SORTED_SHUFFLED=True,
+        )
+        cfg_split = dict(
+            cfg,
+            OUT_PAYLOAD_SORTED_PRESHUFFLED=True,
+            OUT_SCALE_SORTED_SHUFFLED=True,
+        )
+        n_blocks = route.n_blocks(T * topk, route.block_m)
+        padded_m = n_blocks * route.block_m
+        y_ref = torch.zeros(
+            (1, padded_m, N // 2), dtype=torch.float8_e4m3fn, device="cuda"
+        )
+        y_split = torch.zeros_like(y_ref)
+        s_ref = torch.zeros(
+            (n_blocks * (route.block_m // 32), N // 2),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        s_split = torch.zeros_like(s_ref)
+        host.moe_gemm_gluon(
+            y_ref,
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            None,
+            route,
+            gather,
+            None,
+            N,
+            K,
+            True,
+            1.0,
+            None,
+            False,
+            y_scales=s_ref,
+            config=cfg_ref,
+            gate_up_split=True,
+            out_scale_sorted_shuffled=True,
+            out_payload_sorted_preshuffled=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        host.moe_gemm_gluon(
+            y_split,
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            None,
+            route,
+            gather,
+            None,
+            N,
+            K,
+            True,
+            1.0,
+            None,
+            False,
+            y_scales=s_split,
+            config=cfg_split,
+            gate_up_split=True,
+            out_scale_sorted_shuffled=True,
+            out_payload_sorted_preshuffled=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(y_split.view(torch.uint8), y_ref.view(torch.uint8))
+        assert torch.equal(s_split, s_ref)
+    elif out_mode == "mxfp8":
+        cfg_ref = dict(cfg, SLOT_N=128, SCALE_SLOT_N=128)
+        y_ref, s_ref = host.moe_gemm1_a8w4_mxfp8_out(
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            route,
+            gather,
+            config=cfg_ref,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        y_split, s_split = host.moe_gemm1_a8w4_mxfp8_out(
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            route,
+            gather,
+            config=cfg,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(y_split.view(torch.uint8), y_ref.view(torch.uint8))
+        assert torch.equal(s_split, s_ref)
+    else:
+        cfg_ref = dict(cfg, SLOT_N=128, SCALE_SLOT_N=128)
+        y_ref, s_ref = host.moe_gemm1_a4w4_mxfp4_out(
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            route,
+            gather,
+            config=cfg_ref,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        y_split, s_split = host.moe_gemm1_a4w4_mxfp4_out(
+            x,
+            w_split,
+            xs,
+            ws_split_shuf,
+            bias_split,
+            route,
+            gather,
+            config=cfg,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(y_split, y_ref)
+        assert torch.equal(s_split, s_ref)

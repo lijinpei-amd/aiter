@@ -238,6 +238,11 @@ def validate_layout(tc, layout, N, K):
             "positive multiple of 32",
         )
         check(
+            tc.SLOT_N.value % 32 == 0,
+            f"B_SCALE_SHUFFLED needs SLOT_N ({tc.SLOT_N.value}) to be a "
+            "multiple of 32 (whole 32-row scale stripes)",
+        )
+        check(
             instr[2] == 128,
             f"B_SCALE_SHUFFLED needs MFMA K 128 for the B scale slot (got {instr[2]})",
         )
@@ -276,25 +281,14 @@ def validate_layout(tc, layout, N, K):
                     "(has_gather=False)",
                 )
 
-    # -- WeightGuHbmLayout.SPLIT: an N slot must be exactly one operand side --
+    # -- WeightGuHbmLayout.SPLIT: N slots partition evenly into gate and up halves --
     if fc.weight_gu_hbm_layout.value == WeightGuHbmLayout.SPLIT:
-        SLOT_N = tc.SLOT_N.value
+        nn = layout.num_n_slots.value
         check(
-            layout.num_n_slots.value == 2 and SLOT_N * 2 == BN,
-            f"WeightGuHbmLayout.SPLIT needs exactly two N slots, one per side: got "
-            f"BLOCK_N {BN} / SLOT_N {SLOT_N} = {layout.num_n_slots.value}",
+            nn >= 2 and nn % 2 == 0,
+            f"WeightGuHbmLayout.SPLIT needs an even number of N slots >= 2: got "
+            f"BLOCK_N {BN} / SLOT_N {tc.SLOT_N.value} = {nn}",
         )
-        check(
-            N % 2 == 0 and (N // 2) % SLOT_N == 0,
-            f"WeightGuHbmLayout.SPLIT needs each half of N ({N}) to be a whole "
-            f"number of SLOT_N ({SLOT_N}) tiles",
-        )
-        if tc.preshuffled(1, True):
-            check(
-                SLOT_N % 32 == 0,
-                f"WeightGuHbmLayout.SPLIT with B_SCALE_SHUFFLED needs SLOT_N "
-                f"({SLOT_N}) to be a multiple of 32 (whole 32-row scale stripes)",
-            )
         # The whole point of the layout: a warp's emitted N extent has to contain a
         # whole MX group, or the fused quant's amax crosses the warp boundary. That
         # extent is instr_n * tiles_per_warp_n -- warps tile *above* it, so the
@@ -307,10 +301,6 @@ def validate_layout(tc, layout, N, K):
                 f"warp's emitted N extent (instr_n {instr[1]} * tiles_per_warp_n "
                 f"{tiles[1]} = {warp_n}) to be a multiple of {MX_GROUP}, else the "
                 "amax reduction still crosses warps",
-            )
-            check(
-                SLOT_N % MX_GROUP == 0,
-                f"SLOT_N ({SLOT_N}) must be a multiple of {MX_GROUP}",
             )
 
     # -- the fused MX output quant groups 32 *emitted* columns, so the raw tile has

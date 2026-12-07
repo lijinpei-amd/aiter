@@ -790,18 +790,23 @@ def _last_mfma(
 ):
     """Final K-tile MFMA step, optionally fusing the gate-half activation.
 
-    ``Pane.linear_index`` is N outer, so every ``ni == 0`` gate accumulator finishes
-    before ``ni == 1`` MFMAs issue. Under ``FUSE`` the gate activation overlaps those
-    ``ni == 1`` clusters, and ``_epilogue_pane`` takes ``GATE_PRE`` to skip recomputing
-    it.
+    ``Pane.linear_index`` is N outer, so every gate accumulator (``ni < nn // 2``)
+    finishes before the matching up MFMAs (``ni >= nn // 2``) issue. Under ``FUSE`` the
+    gate activation overlaps the following MFMA clusters, and ``_epilogue_pane`` takes
+    ``GATE_PRE`` to skip recomputing it.
     """
     tc: gl.constexpr = pc.tuning_cfg
     layout: gl.constexpr = pc.layout
     func_cfg: gl.constexpr = pc.func_cfg
     nm: gl.constexpr = layout.num_m_slots
     nn: gl.constexpr = layout.num_n_slots
+    half_nn: gl.constexpr = nn // 2
     if require_constexpr(FUSE):
-        gl.static_assert(func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and nn == 2)
+        gl.static_assert(
+            func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT
+            and nn >= 2
+            and nn % 2 == 0
+        )
         act: gl.constexpr = func_cfg.activation
     acc = ()
     for ni in gl.static_range(nn):
@@ -816,13 +821,13 @@ def _last_mfma(
                 True,
                 (pc.schedule.num_k - 1) * tc.BLOCK_K // 128 % 2,
             )
-            if require_constexpr(FUSE and ni == 0):
+            if require_constexpr(FUSE and ni < half_nn):
                 # Gate side: everything up to and including the reciprocal, issued here
-                # so it overlaps the ni == 1 clusters still to come.
+                # so it overlaps the following MFMA clusters still to come.
                 if require_constexpr(func_cfg.has_x_static_scale):
                     pane_acc = pane_acc * x_static_scale
                 if require_constexpr(func_cfg.applies_bias()):
-                    pane_acc = pane_acc + bias_tiles[0][None, :]
+                    pane_acc = pane_acc + bias_tiles[ni][None, :]
                 if require_constexpr(func_cfg.applies_activation()):
                     pane_acc = _swiglu_gate(
                         pane_acc, act.alpha, act.limit, tc.ACT_FAST_RCP
