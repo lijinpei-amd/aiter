@@ -579,8 +579,8 @@ Precondition). The constexpr `K` (`CFG_K`) still reaches the live kernel in four
    (`final_register_index`, the drain's and final MFMA's `PHASE` and `K_PHASE`), and
    `validate` makes `num_k % R == 0`.
 3. HBM offsets: `K` is the stripe stride of a shuffled scale
-   (`_shuffled_scale_register_offsets`, `_shuffled_scale_stage_offsets`) and of
-   preshuffled B (`K_STORAGE` in `b_payload_hbm_offsets`). They are computed once per
+   (`scale_slot_fragment_offsets_preshuffled`, `scale_slot_lds_offsets_preshuffled`) and of
+   preshuffled B (`K_STORAGE` in `payload_hbm_offsets`). They are computed once per
    tile, so a runtime multiply is cheap; expect asm changes outside the K loop only.
 4. Raw scale row strides: `a_scale_stride_m` and `B_SCALE_STRIDE_N` are `K / 32`, kept
    constexpr so direct-to-LDS scale copies keep their sub-16-byte alignment

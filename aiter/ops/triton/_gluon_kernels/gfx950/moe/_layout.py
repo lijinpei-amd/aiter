@@ -29,7 +29,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 
 __all__ = ["KernelLayout"]
 
-_NO_SCALE: gl.constexpr = gl.constexpr(None)
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
 
 
@@ -134,84 +133,6 @@ def byte_unit_lds_layout(shape, nk_dim, storage_bits, unit_rows, preshuffled):
         cga_layout=[],
         shape=shape,
     )
-
-
-@gluon.jit
-def _blocked_b_hbm_offsets(
-    layout: gl.constexpr,
-    payload_block_k_storage: gl.constexpr,
-    n0,
-    n_slot: gl.constexpr,
-    k_storage,
-    run: gl.constexpr,
-):
-    kk = gl.arange(0, payload_block_k_storage, layout=gl.SliceLayout(1, layout))[
-        :, None
-    ]
-    nn = (n0 + gl.arange(0, n_slot, layout=gl.SliceLayout(0, layout)))[None, :]
-    return (
-        (nn // 16) * (k_storage * 16)
-        + (kk // run) * (16 * run)
-        + (nn % 16) * run
-        + kk % run
-    )
-
-
-@gluon.jit
-def _shuffled_scale_register_offsets(
-    layout: gl.constexpr,
-    nonk0,
-    nonk: gl.constexpr,
-    scale_slot_k: gl.constexpr,
-    K,
-    packed: gl.constexpr = False,
-    split_extent: gl.constexpr = 0,
-    split_stride=0,
-):
-    if require_constexpr(packed):
-        # packed_scale_shape: one row per 32-row stripe, its dwords in HBM order.
-        stripe = gl.arange(0, nonk // 32, layout=gl.SliceLayout(1, layout))[:, None]
-        dword = gl.arange(0, scale_slot_k * 8, layout=gl.SliceLayout(0, layout))[
-            None, :
-        ]
-        row = stripe * 32
-        if require_constexpr(split_extent):
-            row = row // split_extent * split_stride + row % split_extent
-        offsets = ((nonk0 + row) // 32) * K + dword * 4
-    else:
-        nn = gl.arange(0, nonk, layout=gl.SliceLayout(1, layout))[:, None]
-        if require_constexpr(split_extent):
-            nn = nn // split_extent * split_stride + nn % split_extent
-        nn += nonk0
-        kk = gl.arange(0, scale_slot_k, layout=gl.SliceLayout(0, layout))[None, :]
-        offsets = (
-            (nn // 32) * K
-            + (kk // 8) * 256
-            + (kk % 4) * 64
-            + (nn % 16) * 4
-            + ((kk % 8) // 4) * 2
-            + (nn % 32) // 16
-        )
-    return offsets
-
-
-@gluon.jit
-def _shuffled_scale_stage_offsets(
-    layout: gl.constexpr,
-    nonk0,
-    stripes: gl.constexpr,
-    K,
-    stripe_bytes: gl.constexpr,
-    split_extent: gl.constexpr = 0,
-    split_stride=0,
-):
-    stripe = gl.arange(0, stripes, layout=gl.SliceLayout(1, layout))[:, None]
-    byte = gl.arange(0, stripe_bytes, layout=gl.SliceLayout(0, layout))[None, :]
-    if require_constexpr(not split_extent):
-        return (nonk0 // 32 + stripe) * K + byte
-    row = stripe * 32
-    row = row // split_extent * split_stride + row % split_extent
-    return ((nonk0 + row) // 32) * K + byte
 
 
 @gluon.jit
@@ -1002,128 +923,230 @@ class KernelLayout:
         return out
 
     @gluon.jit
-    def a_payload_hbm_offsets(
-        self, a, rt, block_id, M_e, start_m, func_cfg, tuning_cfg
+    def payload_hbm_offsets(
+        self,
+        operand: gl.constexpr,
+        tensor,
+        pid,
+        N,
+        K,
+        func_cfg,
+        tuning_cfg,
+        rt=None,
+        block_id=None,
+        M_e=None,
+        start_m=None,
     ):
-        M_TILE: gl.constexpr = tuning_cfg.BLOCK_M
-        M_SLOT: gl.constexpr = tuning_cfg.SLOT_M
-        NUM_M_SLOTS: gl.constexpr = self.num_m_slots
-        PAYLOAD_BLOCK_K_STORAGE: gl.constexpr = self.payload_block_k_storage(0)
-        layout_a_slot: gl.constexpr = self.hbm_offset_layout(0, False)
-        a_hbm_offsets_tile = ()
-        for m_slot_idx in gl.static_range(NUM_M_SLOTS):
-            rows_a_slot = _gather_rows(
-                rt,
-                block_id,
-                M_e,
-                start_m,
-                gl.SliceLayout(1, layout_a_slot),
-                M_TILE,
-                m_slot_idx * M_SLOT,
-                M_SLOT,
-                func_cfg.has_gather,
-            )
-            a_hbm_offsets_tile = a_hbm_offsets_tile + (
-                rows_a_slot[:, None] * a.stride_m
-                + gl.arange(
-                    0,
-                    PAYLOAD_BLOCK_K_STORAGE,
-                    layout=gl.SliceLayout(0, layout_a_slot),
-                )[None, :],
-            )
+        NONK_SLOT: gl.constexpr = self.slot_nonk(operand)
+        PAYLOAD_BLOCK_K_STORAGE: gl.constexpr = self.payload_block_k_storage(operand)
+        layout: gl.constexpr = self.hbm_offset_layout(operand, False)
+        layout_k: gl.constexpr = gl.SliceLayout(operand, layout)
+        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand)
+        K_STORAGE: gl.constexpr = K // func_cfg.pack_divisor(operand)
+        RUN: gl.constexpr = 128 // func_cfg.operand_elem_ty(operand).primitive_bitwidth
 
-        return a_hbm_offsets_tile
-
-    @gluon.jit
-    def b_payload_hbm_offsets(self, b, pid_n, N, K, func_cfg, tuning_cfg):
-        N_SLOT: gl.constexpr = tuning_cfg.SLOT_N
-        NUM_N_SLOTS: gl.constexpr = self.num_n_slots
-        PAYLOAD_BLOCK_K_STORAGE: gl.constexpr = self.payload_block_k_storage(1)
-        layout_b_slot: gl.constexpr = self.hbm_offset_layout(1, False)
-        K_STORAGE: gl.constexpr = K // func_cfg.pack_divisor(1)
-        RUN: gl.constexpr = 128 // func_cfg.operand_elem_ty(1).primitive_bitwidth
-        b_hbm_offsets_tile = ()
-        for n_slot_idx in gl.static_range(NUM_N_SLOTS):
-            if require_constexpr(tuning_cfg.B_PRESHUFFLED):
-                b_hbm_offsets_tile = b_hbm_offsets_tile + (
-                    _blocked_b_hbm_offsets(
-                        layout_b_slot,
-                        PAYLOAD_BLOCK_K_STORAGE,
-                        self.n_start(pid_n, n_slot_idx, N),
-                        N_SLOT,
-                        K_STORAGE,
-                        RUN,
-                    ),
+        offsets = ()
+        for slot_idx in gl.static_range(self.num_slots(operand)):
+            if require_constexpr(PRESHUFFLED):
+                n0 = self.n_start(pid, slot_idx, N)
+                kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
+                nn = (n0 + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout)))[
+                    None, :
+                ]
+                offs = (
+                    (nn // 16) * (K_STORAGE * 16)
+                    + (kk // RUN) * (16 * RUN)
+                    + (nn % 16) * RUN
+                    + kk % RUN
+                )
+            elif require_constexpr(operand == 0):
+                rows = _gather_rows(
+                    rt,
+                    block_id,
+                    M_e,
+                    start_m,
+                    gl.SliceLayout(1, layout),
+                    tuning_cfg.BLOCK_M,
+                    slot_idx * NONK_SLOT,
+                    NONK_SLOT,
+                    func_cfg.has_gather,
+                )
+                offs = (
+                    rows[:, None] * tensor.stride_m
+                    + gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[None, :]
                 )
             else:
-                b_hbm_offsets_tile = b_hbm_offsets_tile + (
-                    gl.arange(
-                        0,
-                        PAYLOAD_BLOCK_K_STORAGE,
-                        layout=gl.SliceLayout(1, layout_b_slot),
-                    )[:, None]
-                    * b.stride_k
+                offs = (
+                    gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
+                    * tensor.stride_k
                     + (
-                        self.n_start(pid_n, n_slot_idx, N)
-                        + gl.arange(0, N_SLOT, layout=gl.SliceLayout(0, layout_b_slot))
+                        self.n_start(pid, slot_idx, N)
+                        + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout))
                     )[None, :]
-                    * b.stride_n,
+                    * tensor.stride_n
                 )
-
-        return b_hbm_offsets_tile
+            offsets = offsets + (offs,)
+        return offsets
 
     @gluon.jit
-    def _preshuffled_scale_slot_offsets(
+    def scale_slot_fragment_offsets_preshuffled(
         self,
         operand: gl.constexpr,
         nonk0,
         K,
-        split_extent: gl.constexpr = 0,
-        split_stride=0,
+        split_extent: gl.constexpr,
+        split_stride,
     ):
         layout: gl.constexpr = self.hbm_offset_layout(operand, True)
-        if require_constexpr(self.component_in_reg(Component(operand, True))):
-            offsets = _shuffled_scale_register_offsets(
-                layout,
-                nonk0,
-                self.scale_slot_nonk(operand),
-                self.scale_slot_k(operand),
-                K,
-                self.scale_packed_ok(operand),
-                split_extent,
-                split_stride,
-            )
+        nonk: gl.constexpr = self.scale_slot_nonk(operand)
+        scale_slot_k: gl.constexpr = self.scale_slot_k(operand)
+        if require_constexpr(self.scale_packed_ok(operand)):
+            # packed_scale_shape: one row per 32-row stripe, its dwords in HBM order.
+            stripe = gl.arange(0, nonk // 32, layout=gl.SliceLayout(1, layout))[:, None]
+            dword = gl.arange(0, scale_slot_k * 8, layout=gl.SliceLayout(0, layout))[
+                None, :
+            ]
+            row = stripe * 32
+            if require_constexpr(split_extent):
+                row = row // split_extent * split_stride + row % split_extent
+            offsets = ((nonk0 + row) // 32) * K + dword * 4
         else:
-            fill_shape: gl.constexpr = self.scale_slot_shape_storage(operand)
-            offsets = _shuffled_scale_stage_offsets(
-                layout,
-                nonk0,
-                fill_shape[0],
-                K,
-                fill_shape[1],
-                split_extent,
-                split_stride,
+            nn = gl.arange(0, nonk, layout=gl.SliceLayout(1, layout))[:, None]
+            if require_constexpr(split_extent):
+                nn = nn // split_extent * split_stride + nn % split_extent
+            nn += nonk0
+            kk = gl.arange(0, scale_slot_k, layout=gl.SliceLayout(0, layout))[None, :]
+            offsets = (
+                (nn // 32) * K
+                + (kk // 8) * 256
+                + (kk % 4) * 64
+                + (nn % 16) * 4
+                + ((kk % 8) // 4) * 2
+                + (nn % 32) // 16
             )
         return offsets
 
     @gluon.jit
-    def a_scale_hbm_offsets(
-        self, a, rt, block_id, M_e, start_m, pid_m, K, func_cfg, tuning_cfg
+    def scale_slot_lds_offsets_preshuffled(
+        self,
+        operand: gl.constexpr,
+        nonk0,
+        K,
+        split_extent: gl.constexpr,
+        split_stride,
     ):
-        if require_constexpr(not func_cfg.has_scale(0)):
-            return _NO_SCALE
+        layout: gl.constexpr = self.hbm_offset_layout(operand, True)
+        fill_shape: gl.constexpr = self.scale_slot_shape_storage(operand)
+        stripe = gl.arange(0, fill_shape[0], layout=gl.SliceLayout(1, layout))[:, None]
+        byte = gl.arange(0, fill_shape[1], layout=gl.SliceLayout(0, layout))[None, :]
+        if require_constexpr(not split_extent):
+            return (nonk0 // 32 + stripe) * K + byte
+        row = stripe * 32
+        row = row // split_extent * split_stride + row % split_extent
+        return ((nonk0 + row) // 32) * K + byte
 
-        M_TILE: gl.constexpr = tuning_cfg.BLOCK_M
-        M_SLOT: gl.constexpr = tuning_cfg.SLOT_M
-        NUM_M_SLOTS: gl.constexpr = self.num_m_slots
-        SCALE_BLOCK_K: gl.constexpr = self.scale_block_k
-        layout_a_scale_slot: gl.constexpr = self.hbm_offset_layout(0, True)
-        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(0, True)
-        SCALE_M: gl.constexpr = self.scale_slot_nonk(0)
-        q: gl.constexpr = SCALE_M // M_SLOT
+    @gluon.jit
+    def scale_slot_offsets_preshuffled(
+        self,
+        operand: gl.constexpr,
+        pid,
+        slot_idx: gl.constexpr,
+        N,
+        K,
+        block_m: gl.constexpr,
+    ):
+        NONK_SLOT: gl.constexpr = self.slot_nonk(operand)
+        SCALE_SLOT_NONK: gl.constexpr = self.scale_slot_nonk(operand)
+        SLOTS_PER_SCALE: gl.constexpr = SCALE_SLOT_NONK // NONK_SLOT
+        SCALE_SLOT_IDX: gl.constexpr = slot_idx // SLOTS_PER_SCALE
+        SPLIT_EXTENT: gl.constexpr = (
+            NONK_SLOT
+            if operand == 1
+            and self._weight_gu_hbm_layout == _WEIGHT_GU_SPLIT
+            and SLOTS_PER_SCALE > 1
+            else 0
+        )
+        if require_constexpr(operand == 0):
+            nonk0 = pid * block_m + SCALE_SLOT_IDX * SCALE_SLOT_NONK
+        else:
+            nonk0 = self.n_start(pid, SCALE_SLOT_IDX * SLOTS_PER_SCALE, N)
+
+        if require_constexpr(self.component_in_reg(Component(operand, True))):
+            offsets = self.scale_slot_fragment_offsets_preshuffled(
+                operand, nonk0, K, SPLIT_EXTENT, N // 2
+            )
+        else:
+            offsets = self.scale_slot_lds_offsets_preshuffled(
+                operand, nonk0, K, SPLIT_EXTENT, N // 2
+            )
+        return offsets
+
+    @gluon.jit
+    def scale_slot_offsets_raw(
+        self,
+        operand: gl.constexpr,
+        tensor,
+        pid,
+        slot_idx: gl.constexpr,
+        N,
+        block_m: gl.constexpr,
+        has_gather: gl.constexpr,
+        rt,
+        block_id,
+        M_e,
+        start_m,
+    ):
+        NONK_SLOT: gl.constexpr = self.slot_nonk(operand)
+        layout: gl.constexpr = self.hbm_offset_layout(operand, True)
+        if require_constexpr(operand == 0):
+            rows = _gather_rows(
+                rt,
+                block_id,
+                M_e,
+                start_m,
+                gl.SliceLayout(1, layout),
+                block_m,
+                slot_idx * NONK_SLOT,
+                NONK_SLOT,
+                has_gather,
+            )
+            row_offs = rows[:, None] * tensor.scale_stride_m
+        else:
+            rows = self.n_start(pid, slot_idx, N) + gl.arange(
+                0, NONK_SLOT, layout=gl.SliceLayout(1, layout)
+            )
+            row_offs = rows[:, None] * tensor.scale_stride_n
+        return (
+            row_offs
+            + gl.arange(0, self.scale_block_k, layout=gl.SliceLayout(0, layout))[
+                None, :
+            ]
+            * tensor.scale_stride_k
+        )
+
+    @gluon.jit
+    def scale_hbm_offsets(
+        self,
+        operand: gl.constexpr,
+        tensor,
+        pid,
+        N,
+        K,
+        func_cfg,
+        tuning_cfg,
+        rt=None,
+        block_id=None,
+        M_e=None,
+        start_m=None,
+    ):
+        HAS_SCALE: gl.constexpr = func_cfg.has_scale(operand)
+        if require_constexpr(not HAS_SCALE):
+            return None
+
+        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand, True)
 
         if require_constexpr(
-            PRESHUFFLED and self.component_via_lds(Component(0, True))
+            operand == 0 and PRESHUFFLED and self.component_via_lds(Component(0, True))
         ):
             gl.static_assert(
                 self.payload_a_sorted_shuffled_ok,
@@ -1131,75 +1154,27 @@ class KernelLayout:
                 "and whole 32-row A stripes",
             )
 
-        a_scale_hbm_offsets_tile = ()
-        for m_slot_idx in gl.static_range(NUM_M_SLOTS):
+        # Gluon still visits the loop and final return after the early return.
+        NUM_SLOTS: gl.constexpr = self.num_slots(operand) if HAS_SCALE else 0
+        offsets = () if require_constexpr(HAS_SCALE) else None
+        for slot_idx in gl.static_range(NUM_SLOTS):
             if require_constexpr(PRESHUFFLED):
-                offs = self._preshuffled_scale_slot_offsets(
-                    0, pid_m * M_TILE + (m_slot_idx // q) * SCALE_M, K
+                offs = self.scale_slot_offsets_preshuffled(
+                    operand, pid, slot_idx, N, K, tuning_cfg.BLOCK_M
                 )
             else:
-                rows_a_scale_slot = _gather_rows(
+                offs = self.scale_slot_offsets_raw(
+                    operand,
+                    tensor,
+                    pid,
+                    slot_idx,
+                    N,
+                    tuning_cfg.BLOCK_M,
+                    func_cfg.has_gather,
                     rt,
                     block_id,
                     M_e,
                     start_m,
-                    gl.SliceLayout(1, layout_a_scale_slot),
-                    M_TILE,
-                    m_slot_idx * M_SLOT,
-                    M_SLOT,
-                    func_cfg.has_gather,
                 )
-                offs = (
-                    rows_a_scale_slot[:, None] * a.scale_stride_m
-                    + gl.arange(
-                        0,
-                        SCALE_BLOCK_K,
-                        layout=gl.SliceLayout(0, layout_a_scale_slot),
-                    )[None, :]
-                    * a.scale_stride_k
-                )
-            a_scale_hbm_offsets_tile = a_scale_hbm_offsets_tile + (offs,)
-        return a_scale_hbm_offsets_tile
-
-    @gluon.jit
-    def b_scale_hbm_offsets(self, b, pid_n, N, K, func_cfg, tuning_cfg):
-        if require_constexpr(not func_cfg.has_scale(1)):
-            return _NO_SCALE
-
-        N_SLOT: gl.constexpr = tuning_cfg.SLOT_N
-        NUM_N_SLOTS: gl.constexpr = self.num_n_slots
-        SCALE_BLOCK_K: gl.constexpr = self.scale_block_k
-        layout_b_scale_slot: gl.constexpr = self.hbm_offset_layout(1, True)
-        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(1, True)
-        q: gl.constexpr = self.scale_slot_nonk(1) // N_SLOT
-        SPLIT_EXTENT: gl.constexpr = (
-            N_SLOT if func_cfg.weight_gu_hbm_layout == _WEIGHT_GU_SPLIT and q > 1 else 0
-        )
-
-        b_scale_hbm_offsets_tile = ()
-        for n_slot_idx in gl.static_range(NUM_N_SLOTS):
-            if require_constexpr(PRESHUFFLED):
-                offs = self._preshuffled_scale_slot_offsets(
-                    1,
-                    self.n_start(pid_n, n_slot_idx // q * q, N),
-                    K,
-                    SPLIT_EXTENT,
-                    N // 2,
-                )
-            else:
-                offs = (
-                    self.n_start(pid_n, n_slot_idx, N)
-                    + gl.arange(
-                        0,
-                        N_SLOT,
-                        layout=gl.SliceLayout(1, layout_b_scale_slot),
-                    )
-                )[:, None] * b.scale_stride_n + gl.arange(
-                    0,
-                    SCALE_BLOCK_K,
-                    layout=gl.SliceLayout(0, layout_b_scale_slot),
-                )[
-                    None, :
-                ] * b.scale_stride_k
-            b_scale_hbm_offsets_tile = b_scale_hbm_offsets_tile + (offs,)
-        return b_scale_hbm_offsets_tile
+            offsets = offsets + (offs,)
+        return offsets

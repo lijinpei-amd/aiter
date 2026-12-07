@@ -268,8 +268,8 @@ def _moe_gemm_tile(
 
     # Issued right after the routing scalars it depends on: the gather's table loads are
     # the longest-latency thing in the prologue, so everything below overlaps with them.
-    a_hbm_offs = layout.a_payload_hbm_offsets(
-        a, rt, block_id, M_e, start_m, func_cfg, tuning_cfg
+    a_hbm_offs = layout.payload_hbm_offsets(
+        0, a, pid_m, N, K, func_cfg, tuning_cfg, rt, block_id, M_e, start_m
     )
 
     # Buffer ops carry a 32-bit offset (2 GB window) and V4-Pro's stacked gemm1 weight is
@@ -285,20 +285,12 @@ def _moe_gemm_tile(
     else:
         b_scale_hbm_ptr: gl.constexpr = None
 
-    b_hbm_offs = layout.b_payload_hbm_offsets(b, pid_n, N, K, func_cfg, tuning_cfg)
+    b_hbm_offs = layout.payload_hbm_offsets(1, b, pid_n, N, K, func_cfg, tuning_cfg)
 
-    if require_constexpr(func_cfg.has_scale(0)):
-        a_scale_hbm_offs = layout.a_scale_hbm_offsets(
-            a, rt, block_id, M_e, start_m, pid_m, K, func_cfg, tuning_cfg
-        )
-    else:
-        a_scale_hbm_offs: gl.constexpr = None
-    if require_constexpr(func_cfg.has_scale(1)):
-        b_scale_hbm_offs = layout.b_scale_hbm_offsets(
-            b, pid_n, N, K, func_cfg, tuning_cfg
-        )
-    else:
-        b_scale_hbm_offs: gl.constexpr = None
+    a_scale_hbm_offs = layout.scale_hbm_offsets(
+        0, a, pid_m, N, K, func_cfg, tuning_cfg, rt, block_id, M_e, start_m
+    )
+    b_scale_hbm_offs = layout.scale_hbm_offsets(1, b, pid_n, N, K, func_cfg, tuning_cfg)
 
     lds_ptrs = LDSManager.alloc(func_cfg, tuning_cfg, layout)
 
