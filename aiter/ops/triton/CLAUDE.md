@@ -6,6 +6,7 @@ A `CLAUDE.md` at root supersedes an `AGENTS.md` file in triton since Claude Code
 
 
 @AGENTS.md
+@_gluon_kernels/gfx950/moe/AGENTS.md
 @configs/AGENTS.md
 @../../../op_tests/triton_tests/AGENTS.md
 @../../../op_tests/op_benchmarks/triton/AGENTS.md

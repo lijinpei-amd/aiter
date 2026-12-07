@@ -15,11 +15,18 @@ from aiter.ops.triton._triton_kernels.moe.activations import (
 )
 from aiter.ops.triton.utils.common_utils import strip_annotate
 
-from ._lang import MX_GROUP_CE as MX_GROUP
-from ._lang import optional as _opt
-from ._lang import require_constexpr
-from ._quant import mxfp4_quant_gluon, mxfp8_quant_gluon
-from ._types import DtypeQuant, Pane, WeightGuHbmLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import MX_GROUP_CE as MX_GROUP
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import require_constexpr
+from aiter.ops.triton._gluon_kernels.gfx950.moe._quant import (
+    mxfp4_quant_gluon,
+    mxfp8_quant_gluon,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    DtypeQuant,
+    Pane,
+    WeightGuHbmLayout,
+)
 
 _DQ_MXFP4: gl.constexpr = gl.constexpr(int(DtypeQuant.MXFP4))
 _DQ_MXFP8: gl.constexpr = gl.constexpr(int(DtypeQuant.MXFP8))
@@ -497,6 +504,7 @@ def _epilogue_store(
     layout,
     GATE_PRE: gl.constexpr = False,
     pid_m=None,
+    bias_tiles=None,
 ):
     """bias -> activation -> gammas -> output quant -> store, for each pane.
 
@@ -515,7 +523,9 @@ def _epilogue_store(
     NM: gl.constexpr = layout.num_m_slots
 
     # The bias does not change with mi and the gammas do not change with ni.
-    bias_tiles = epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout)
+    # Reuse bias_tiles when _last_mfma(FUSE=True) already loaded them.
+    if require_constexpr(bias_tiles is None):
+        bias_tiles = epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout)
     gamma_tiles = epi.gamma_tiles(block_id, M_e, func_cfg, tuning_cfg, layout)
 
     # LDS staging of the MXFP4 output. These buffers overlay the dead pipeline buffers,

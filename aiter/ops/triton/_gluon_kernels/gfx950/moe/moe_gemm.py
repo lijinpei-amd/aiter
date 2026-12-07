@@ -70,10 +70,14 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid, remap_xcd
 
-from ._epilogue import _EpilogueOutputs, _epilogue_store, _stage_epilogue_inputs
-from ._lang import require_constexpr
-from ._lds import LDSManager
-from ._pipeline import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._epilogue import (
+    _EpilogueOutputs,
+    _epilogue_store,
+    _stage_epilogue_inputs,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import require_constexpr
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
+from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _drain_buffered_pipeline,
     _last_mfma,
     _PipelineConst,
@@ -81,9 +85,15 @@ from ._pipeline import (
     _PipelineRegFragments,
     _run_buffered_pipeline,
 )
-from ._schedule import Schedule
-from ._types import TileSched, WeightGuHbmLayout
-from ._validate import validate, validate_pipeline
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    TileSched,
+    WeightGuHbmLayout,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
+    validate,
+    validate_pipeline,
+)
 
 _TS_XCD_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.XCD_GROUP_M))
 _TS_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.GROUP_M))
@@ -201,6 +211,9 @@ def _moe_gemm_body(
     else:
         # A runtime loop keeps one copy of the tile's code.
         for n_pass in range(N_PASSES):
+            if n_pass > 0:
+                # Drain all LDS reads from the prior pass before refilling LDS.
+                gl.barrier()
             _moe_gemm_tile(
                 a,
                 b,
@@ -375,14 +388,16 @@ def _moe_gemm_tile(
         gl.barrier()
 
     if require_constexpr(FUSE):
+        bias_tiles = epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout)
         acc = _last_mfma(
             pc,
             regs,
             FUSE=True,
-            bias_tiles=epi.bias_tiles(pid_n, N, func_cfg, tuning_cfg, layout),
+            bias_tiles=bias_tiles,
             x_static_scale=x_static_scale,
         )
     else:
+        bias_tiles: gl.constexpr = None
         acc = regs.acc
 
     y_hbm_ptr = res.ptr + start_m.to(gl.int64) * res.stride_m
@@ -416,4 +431,5 @@ def _moe_gemm_tile(
         layout,
         GATE_PRE=FUSE,
         pid_m=pid_m,
+        bias_tiles=bias_tiles,
     )

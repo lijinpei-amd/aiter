@@ -45,7 +45,7 @@ def _config(dtype=DtypeQuant.MXFP8, fused=True, **overrides):
         dtype,
         gl.float32,
         ActivationSpec(1.0, None, False),
-        int(DtypeQuant.BF16),
+        None,
         False,
         False,
         True,
@@ -494,7 +494,7 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
         patch.setattr(gl, "zeros", lambda *_args, **_kwargs: 0)
         patch.setattr(gl, "barrier", lambda: None)
         patch.setattr(buffered, "amd_sched_barrier", lambda: None)
-        patch.setattr(gl.amd.cdna4, "sched_barrier", lambda *_: None)
+        patch.setattr(gl.amd.cdna4, "sched_barrier", lambda *_: None, raising=False)
         patch.setattr(buffered.tl, "range", range)
         patch.setattr(buffered, "pick_stage", lambda _: lambda _name: nullcontext())
         for name in (

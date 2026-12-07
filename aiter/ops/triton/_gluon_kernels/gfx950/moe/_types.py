@@ -12,7 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import strip_annotate
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check, strip_annotate
 
 __all__ = [
     "A_PAYLOAD",
@@ -74,7 +74,7 @@ class Component:
 
     @gluon.constexpr_function
     def __init__(self, operand_index, is_scale):
-        assert operand_index in OPERANDS, f"operand {operand_index} is not A or B"
+        check(operand_index in OPERANDS, f"operand {operand_index} is not A or B")
         self.operand_index = gl.constexpr(operand_index)
         self.is_scale = gl.constexpr(bool(is_scale))
 

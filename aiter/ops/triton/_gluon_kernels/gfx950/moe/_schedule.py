@@ -9,9 +9,17 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import maybe_unwrap as _v
-from ._lang import strip_annotate
-from ._types import A, A_PAYLOAD, B_PAYLOAD, COMPONENTS, CompSlot, WaitCommitScheme
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap as _v
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import strip_annotate
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    A,
+    A_PAYLOAD,
+    B_PAYLOAD,
+    COMPONENTS,
+    CompSlot,
+    WaitCommitScheme,
+)
 
 __all__ = ["Schedule", "Step", "StepKind"]
 
@@ -48,7 +56,7 @@ class Step:
 
     @gluon.constexpr_function
     def __init__(self, kind, index):
-        assert index >= 0, f"step index {index} is negative"
+        check(index >= 0, f"step index {index} is negative")
         self.kind = gl.constexpr(int(kind))
         self.index = gl.constexpr(index)
 
@@ -225,9 +233,10 @@ def _compute_wait_plan(
                 component_index,
                 slot,
             )
-            assert (
-                copy in position
-            ), f"copy {copy} is DS-read at step {step} but was never committed before it"
+            check(
+                copy in position,
+                f"copy {copy} is DS-read at step {step} but was never committed before it",
+            )
             latest = max(latest, position[copy])
         if not windows:
             return count - latest - 1
@@ -262,7 +271,7 @@ def _compute_wait_plan(
                 for group in groups:
                     for component_index, slot in group:
                         copy = (step, component_index, slot)
-                        assert copy not in position, f"copy {copy} committed twice"
+                        check(copy not in position, f"copy {copy} committed twice")
                         position[copy] = count
                     ends.append(max((where[op] for op in group), default=-1))
                     count += 1
@@ -342,7 +351,7 @@ class Schedule:
                         reg_buffer_period, num_buffers[component_index] * r
                     )
         k_unroll = _v(tc.K_UNROLL)
-        assert k_unroll >= 1, "K_UNROLL must be at least 1"
+        check(k_unroll >= 1, "K_UNROLL must be at least 1")
         unroll = math.lcm(k_unroll, buffer_period)
 
         fill_mid = bool(_v(tc.SCALE_FILL_MID)) and nm == 2 and nn == 2
@@ -374,9 +383,11 @@ class Schedule:
             (comp_slot.component, pane_index)
             for comp_slot, pane_index in buffer_load_pane.items()
         }
-        assert len(pane_copies) == len(buffer_load_pane) and all(
-            0 <= pane_index < num_panes for _, pane_index in pane_copies
-        ), f"buffer-load panes are not a valid mapping for {nm} x {nn} slots"
+        check(
+            len(pane_copies) == len(buffer_load_pane)
+            and all(0 <= pane_index < num_panes for _, pane_index in pane_copies),
+            f"buffer-load panes are not a valid mapping for {nm} x {nn} slots",
+        )
         # Per pane index, the slot of each component it buffer-loads, or None.
         buffer_load_slots = _by_pane_index(buffer_load_pane, first_slots, num_panes)
         # A slot is DS-read in the pane that buffer-loads its operand's payload slot.
@@ -546,7 +557,7 @@ class Schedule:
             for p in range(drain_phases)
             for j in range(depth - 1)
         ]
-        assert len(steps) == sum(step_counts)
+        check(len(steps) == sum(step_counts), "step table count mismatch")
         plans = [step_plan(s[0], s[1], s[2]) for s in steps]
 
         loop = depth + peeled
@@ -610,30 +621,30 @@ class Schedule:
     @gluon.constexpr_function
     def prologue_step(self, x):
         depth = self.depth.value
-        assert -depth <= x < 0, f"no prologue step {x}"
+        check(-depth <= x < 0, f"no prologue step {x}")
         return Step(StepKind.PROLOGUE, x + depth)
 
     @gluon.constexpr_function
     def peeled_step(self, x):
-        assert 0 <= x < self.peeled.value, f"no peeled step {x}"
+        check(0 <= x < self.peeled.value, f"no peeled step {x}")
         return Step(StepKind.PEELED, x)
 
     @gluon.constexpr_function
     def loop_step(self, u):
-        assert 0 <= u < self.unroll.value, f"no loop step {u}"
+        check(0 <= u < self.unroll.value, f"no loop step {u}")
         return Step(StepKind.LOOP, u)
 
     @gluon.constexpr_function
     def remainder_step(self, u):
         count = self._step_counts.value[StepKind.REMAINDER]
-        assert 0 <= u < count, f"no remainder step {u}"
+        check(0 <= u < count, f"no remainder step {u}")
         return Step(StepKind.REMAINDER, u)
 
     @gluon.constexpr_function
     def drain_step(self, p, j):
         depth = self.depth.value
         phases = self.buffer_period.value if self.static_drain.value else 1
-        assert 0 <= p < phases and 0 <= j < depth - 1, f"no drain step {p, j}"
+        check(0 <= p < phases and 0 <= j < depth - 1, f"no drain step {p, j}")
         return Step(StepKind.DRAIN, p * (depth - 1) + j)
 
     @gluon.constexpr_function
@@ -642,7 +653,7 @@ class Schedule:
         # `StepKind` order.
         counts = self._step_counts.value
         kind, index = step.kind.value, step.index.value
-        assert index < counts[kind], f"no step {step!r}"
+        check(index < counts[kind], f"no step {step!r}")
         return sum(counts[:kind]) + index
 
     @gluon.constexpr_function

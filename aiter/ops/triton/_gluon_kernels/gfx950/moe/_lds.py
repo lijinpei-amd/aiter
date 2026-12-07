@@ -9,11 +9,25 @@ from triton.language.core import _aggregate as aggregate
 
 from aiter.ops.triton.utils.common_utils import strip_annotate
 
-from ._config import KernelFuncConfig, KernelTuningConfig
-from ._lang import optional as _opt
-from ._lang import HAS_BUFFER_LOAD_CONTIGUITY, require_constexpr
-from ._layout import KernelLayout
-from ._types import A_PAYLOAD, A_SCALE, B_PAYLOAD, B_SCALE, Component
+from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
+    KernelFuncConfig,
+    KernelTuningConfig,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
+    HAS_BUFFER_LOAD_CONTIGUITY,
+    HAS_BUFFER_LOAD_SOFFSET,
+    HAS_BUFFER_LOAD_TO_SHARED_SOFFSET,
+    require_constexpr,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    A_PAYLOAD,
+    A_SCALE,
+    B_PAYLOAD,
+    B_SCALE,
+    Component,
+)
 
 __all__ = ["LDSManager"]
 
@@ -34,39 +48,62 @@ def _buffer_load_to_lds(
     it lets one base pointer serve every step of an unrolled body.
     """
     # A zero offset is left out: plain upstream Triton takes no ``soffset`` here.
-    if require_constexpr(SOFF == 0):
+    # When plain upstream Triton runs with SOFF != 0, fold the uniform byte offset
+    # into the scalar base pointer instead.
+    if require_constexpr(SOFF != 0 and not HAS_BUFFER_LOAD_TO_SHARED_SOFFSET):
+        elem_bytes: gl.constexpr = hbm_ptr.dtype.element_ty.primitive_bitwidth // 8
+        gl.static_assert(SOFF % elem_bytes == 0)
+        hbm_ptr = hbm_ptr + SOFF // elem_bytes
+        eff_soff: gl.constexpr = 0
+    else:
+        eff_soff: gl.constexpr = SOFF
+    if require_constexpr(eff_soff == 0):
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
             lds_ptr, hbm_ptr, hbm_offs, cache_modifier=cache
         )
     else:
         gl.amd.cdna4.async_copy.buffer_load_to_shared(
-            lds_ptr, hbm_ptr, hbm_offs, cache_modifier=cache, soffset=SOFF
+            lds_ptr, hbm_ptr, hbm_offs, cache_modifier=cache, soffset=eff_soff
         )
 
 
 @gluon.jit
-def _buffer_load(ptr, offsets, cache: gl.constexpr, SOFF: gl.constexpr, CONTIG: gl.constexpr = 1):
+def _buffer_load(
+    ptr, offsets, cache: gl.constexpr, SOFF: gl.constexpr, CONTIG: gl.constexpr = 1
+):
     """``cdna4.buffer_load``, passing ``soffset`` and ``contiguity`` only when they matter.
 
     Plain upstream Triton's ``buffer_load`` takes neither keyword, and a zero offset and a
     contiguity of 1 are the defaults anyway. Without contiguity support a contiguous
-    register scale is loaded one element at a time.
+    register scale is loaded one element at a time; without ``soffset`` support a
+    non-zero uniform byte offset is folded into the scalar base pointer.
     """
+    if require_constexpr(SOFF != 0 and not HAS_BUFFER_LOAD_SOFFSET):
+        elem_bytes: gl.constexpr = ptr.dtype.element_ty.primitive_bitwidth // 8
+        gl.static_assert(SOFF % elem_bytes == 0)
+        ptr = ptr + SOFF // elem_bytes
+        eff_soff: gl.constexpr = 0
+    else:
+        eff_soff: gl.constexpr = SOFF
     if require_constexpr(CONTIG > 1 and HAS_BUFFER_LOAD_CONTIGUITY):
-        if require_constexpr(SOFF == 0):
+        if require_constexpr(eff_soff == 0):
             value = gl.amd.cdna4.buffer_load(
                 ptr=ptr, offsets=offsets, cache=cache, contiguity=CONTIG
             )
         else:
             value = gl.amd.cdna4.buffer_load(
-                ptr=ptr, offsets=offsets, cache=cache, contiguity=CONTIG, soffset=SOFF
+                ptr=ptr,
+                offsets=offsets,
+                cache=cache,
+                contiguity=CONTIG,
+                soffset=eff_soff,
             )
     else:
-        if require_constexpr(SOFF == 0):
+        if require_constexpr(eff_soff == 0):
             value = gl.amd.cdna4.buffer_load(ptr=ptr, offsets=offsets, cache=cache)
         else:
             value = gl.amd.cdna4.buffer_load(
-                ptr=ptr, offsets=offsets, cache=cache, soffset=SOFF
+                ptr=ptr, offsets=offsets, cache=cache, soffset=eff_soff
             )
     return value
 

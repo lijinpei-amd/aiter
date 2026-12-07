@@ -13,10 +13,18 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import unwrap_attr as _cv
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
-from ._config import KernelFuncConfig, KernelTuningConfig
-from ._layout import KernelLayout
-from ._types import QuantExpertTensor, QuantTokenTensor, ResultTensor, RoutingMeta
-from .moe_gemm import _moe_gemm_body
+from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
+    KernelFuncConfig,
+    KernelTuningConfig,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    QuantExpertTensor,
+    QuantTokenTensor,
+    ResultTensor,
+    RoutingMeta,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe.moe_gemm import _moe_gemm_body
 
 __all__ = [
     "_moe_gluon_gemm1",

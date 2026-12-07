@@ -16,10 +16,7 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-__all__ = ["mxfp4_quant_gluon"]
-
-
-from aiter.ops.triton._gluon_kernels.common.utils import mx_e8m0_scale
+__all__ = ["mxfp4_quant_gluon", "mxfp8_quant_gluon"]
 
 
 @gluon.jit
@@ -45,7 +42,11 @@ def _mx_quant_pk(
     part = tl.max(a5, axis=-1, keep_dims=True)
     part = tl.max(part, axis=3, keep_dims=True)
     amax = tl.max(part.to(tl.int32, bitcast=True), axis=2, keep_dims=True)
-    e_biased = ((amax + 0x200000) >> 23) & 0xFF
+    # Saturate upper exponent bits in uint32 so extreme FP32 / NaN bit patterns
+    # cannot wrap through bit 31 to e_biased == 0.
+    e_biased = tl.minimum(
+        ((amax.to(tl.uint32, bitcast=True) + 0x200000) >> 23).to(tl.int32), 255
+    )
     e_biased = tl.maximum(e_biased, EXP_OFFSET)
     bs_e8m0 = (e_biased - EXP_OFFSET).to(tl.uint8)
     # Forward scale 2**(bs - 127) = bitcast(bs << 23). Broadcast in x5's lineage so
@@ -111,8 +112,9 @@ def mxfp4_quant_gluon(
     else:
         x = x.reshape(BLOCK_SIZE_M, NUM_QUANT_BLOCKS, MXFP4_QUANT_BLOCK_SIZE)
         amax = tl.max(tl.abs(x), axis=-1, keep_dims=True)
-        amax = amax.to(tl.int32, bitcast=True)
-        e_biased = ((amax + 0x200000) >> 23) & 0xFF
+        e_biased = tl.minimum(
+            ((amax.to(tl.uint32, bitcast=True) + 0x200000) >> 23).to(tl.int32), 255
+        )
         e_biased = tl.maximum(e_biased, 2)
         bs_e8m0 = (e_biased - 2).to(tl.uint8)
         quant_scale = ((256 - e_biased) << 23).to(tl.float32, bitcast=True)
@@ -196,8 +198,12 @@ def mxfp8_quant_gluon(
     else:
         x3 = x.reshape(BLOCK_SIZE_M, NB, MX_BLOCK)
         amax = tl.max(tl.abs(x3), axis=-1, keep_dims=True)
-        bs_e8m0 = mx_e8m0_scale(amax, 8)
-        # 2**-(bs - 127) as an fp32 bit pattern: exponent field 254 - bs.
-        quant_scale = ((254 - bs_e8m0.to(tl.int32)) << 23).to(tl.float32, bitcast=True)
+        e_biased = tl.minimum(
+            ((amax.to(tl.uint32, bitcast=True) + 0x200000) >> 23).to(tl.int32), 255
+        )
+        e_biased = tl.maximum(e_biased, 8)
+        bs_e8m0 = (e_biased - 8).to(tl.uint8)
+        # 2**-(bs - 127) = 2**-(e_biased - 135) = bitcast((262 - e_biased) << 23).
+        quant_scale = ((262 - e_biased) << 23).to(tl.float32, bitcast=True)
         q = (x3 * quant_scale).to(tl.float8e4nv)
         return q.reshape(BLOCK_SIZE_M, BLOCK_SIZE_N), bs_e8m0.reshape(BLOCK_SIZE_M, NB)

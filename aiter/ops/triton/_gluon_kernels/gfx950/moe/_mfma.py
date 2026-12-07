@@ -11,8 +11,8 @@ a stage's K fragment through it when enabled. Used by the pipelined loop in
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ._lang import require_constexpr
-from ._types import DotKind
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import require_constexpr
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DotKind
 
 _DK_MFMA: gl.constexpr = gl.constexpr(int(DotKind.MFMA))
 _DK_MFMA_SCALED: gl.constexpr = gl.constexpr(int(DotKind.MFMA_SCALED))

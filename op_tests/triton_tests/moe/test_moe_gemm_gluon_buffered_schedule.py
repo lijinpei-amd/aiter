@@ -545,7 +545,7 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
         patch.setattr(pipeline.gl, "assume", check_assumption)
         patch.setattr(pipeline.gl, "zeros", lambda *args, **kwargs: 0)
         patch.setattr(pipeline.gl, "barrier", lambda: None)
-        patch.setattr(pipeline.gl.amd.cdna4, "sched_barrier", sched_barrier)
+        patch.setattr(pipeline.gl.amd.cdna4, "sched_barrier", sched_barrier, raising=False)
         patch.setattr(pipeline, "amd_sched_barrier", lambda: sched_barrier(0))
         pointers, buffers, regs = pipeline._run_buffered_pipeline.fn(
             pc, _pointers(0, 0, 0, 0), num_k

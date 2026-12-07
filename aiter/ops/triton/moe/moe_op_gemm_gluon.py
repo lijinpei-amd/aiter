@@ -85,7 +85,7 @@ _LOGGER = AiterTritonLogger()
 
 
 def _can_overflow_int32(t: torch.Tensor | None, drop_leading: int = 0) -> bool:
-    """Largest byte-element offset addressable in the tensor, after optionally dropping
+    """Largest byte offset addressable in the tensor, after optionally dropping
     the leading (expert) axis -- the kernel folds that stride into the 64-bit scalar
     base, so only the remainder has to fit the buffer descriptor's 32-bit window."""
     if t is None:
@@ -93,8 +93,10 @@ def _can_overflow_int32(t: torch.Tensor | None, drop_leading: int = 0) -> bool:
     max_int32 = (1 << 31) - 1
     offset = 0
     for i in range(drop_leading, t.ndim):
+        if t.shape[i] == 0:
+            return False
         offset += (t.shape[i] - 1) * t.stride(i)
-    return offset > max_int32
+    return offset * t.element_size() > max_int32
 
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz, torch.float8_e5m2)

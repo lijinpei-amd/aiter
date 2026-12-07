@@ -6,21 +6,26 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_MFMA_SCALED_PACKED,
     MX_GROUP,
     WARP_SIZE,
+    check,
     require_constexpr,
     strip_annotate,
 )
-from ._packed_scale import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
     packed_scale_dot_layout,
     packed_scale_dot_shape,
     packed_scale_layout,
     packed_scale_lds_view_layout,
     packed_scale_sel,
 )
-from ._types import Component, DtypeQuant, WeightGuHbmLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    Component,
+    DtypeQuant,
+    WeightGuHbmLayout,
+)
 
 __all__ = ["KernelLayout"]
 
@@ -75,6 +80,28 @@ def _ramp(lo, hi):
 
 
 @gluon.constexpr_function
+def _is_pow2(x):
+    return (
+        isinstance(x, int)
+        and not isinstance(x, bool)
+        and x > 0
+        and (x & (x - 1)) == 0
+    )
+
+
+@gluon.constexpr_function
+def _padded_slot_bytes(lds_layout, shape, elem_bytes):
+    elems = shape[0] * shape[1]
+    if isinstance(lds_layout, gl.PaddedSharedLayout):
+        padded = elems + sum(
+            (elems // interval) * pad
+            for interval, pad in lds_layout.interval_padding_pairs
+        )
+        return padded * elem_bytes
+    return elems * elem_bytes
+
+
+@gluon.constexpr_function
 def byte_unit_lds_layout(shape, nk_dim, storage_bits, unit_rows, preshuffled):
     shape = [int(x) for x in shape]
     rank = len(shape)
@@ -90,7 +117,9 @@ def byte_unit_lds_layout(shape, nk_dim, storage_bits, unit_rows, preshuffled):
         V = els(LDS_LANE_BYTES)
         bases = K(_ramp(1, V)) + NK(_ramp(1, unit_rows)) + K(_ramp(V, k_storage))
     else:
-        assert unit_rows == 32, "the 1, 4, 16, 2, 8 permutation is a 32-row order"
+        check(
+            unit_rows == 32, "the 1, 4, 16, 2, 8 permutation is a 32-row order"
+        )
         U = els(LDS_UNIT_K_BYTES)
         bases = K(_ramp(1, U)) + NK([1, 4, 16, 2, 8]) + K(_ramp(U, k_storage))
     bases = bases + NK(_ramp(unit_rows, rows))
@@ -311,38 +340,84 @@ class KernelLayout:
         )
 
         slot_nonk = (SLOT_M, SLOT_N)
-        assert (
-            BK % instr[2] == 0
-        ), f"BLOCK_K {BK} must be a multiple of MFMA K {instr[2]}"
-        assert BK % MX_GROUP == 0, f"BLOCK_K {BK} must be a multiple of {MX_GROUP}"
-        assert BM % SLOT_M == 0, f"SLOT_M {SLOT_M} must divide BLOCK_M {BM}"
-        assert BN % SLOT_N == 0, f"SLOT_N {SLOT_N} must divide BLOCK_N {BN}"
+        check(len(instr) == 3, f"mfma_instr_shape must have length 3, got {instr}")
+        check(len(warps) == 2, f"warps_per_cta must have length 2, got {warps}")
+        check(
+            len(tiles_per_warp) == 2,
+            f"tiles_per_warp must have length 2, got {tiles_per_warp}",
+        )
+        check(BM > 0 and BN > 0 and BK > 0, f"BLOCK_M/N/K must be positive, got {(BM, BN, BK)}")
+        check(SLOT_M > 0 and SLOT_N > 0, f"SLOT_M/N must be positive, got {(SLOT_M, SLOT_N)}")
+        check(
+            instr[0] > 0 and instr[1] > 0 and instr[2] > 0,
+            f"mfma_instr_shape entries must be positive, got {instr}",
+        )
+        check(
+            warps[0] > 0 and warps[1] > 0,
+            f"warps_per_cta entries must be positive, got {warps}",
+        )
+        check(
+            tiles_per_warp[0] > 0 and tiles_per_warp[1] > 0,
+            f"tiles_per_warp entries must be positive, got {tiles_per_warp}",
+        )
+        check(
+            BK % instr[2] == 0,
+            f"BLOCK_K {BK} must be a multiple of MFMA K {instr[2]}",
+        )
+        check(BK % MX_GROUP == 0, f"BLOCK_K {BK} must be a multiple of {MX_GROUP}")
+        check(BM % SLOT_M == 0, f"SLOT_M {SLOT_M} must divide BLOCK_M {BM}")
+        check(BN % SLOT_N == 0, f"SLOT_N {SLOT_N} must divide BLOCK_N {BN}")
+        for name, val in (
+            ("BLOCK_M", BM),
+            ("BLOCK_N", BN),
+            ("BLOCK_K", BK),
+            ("SLOT_M", SLOT_M),
+            ("SLOT_N", SLOT_N),
+            ("mfma_instr_shape[0]", instr[0]),
+            ("mfma_instr_shape[1]", instr[1]),
+            ("mfma_instr_shape[2]", instr[2]),
+            ("warps_per_cta[0]", warps[0]),
+            ("warps_per_cta[1]", warps[1]),
+            ("tiles_per_warp[0]", tiles_per_warp[0]),
+            ("tiles_per_warp[1]", tiles_per_warp[1]),
+        ):
+            check(_is_pow2(val), f"{name} ({val}) must be a power of two")
         for idx in ops:
             axis = "MN"[idx]
             slot, gran = slot_nonk[idx], instr[idx] * warps[idx] * tiles_per_warp[idx]
-            assert slot % gran == 0, (
+            check(
+                slot % gran == 0,
                 f"SLOT_{axis} {slot} must be a multiple of "
-                f"instr[{idx}]*warps[{idx}]*tiles[{idx}] = {gran}"
+                f"instr[{idx}]*warps[{idx}]*tiles[{idx}] = {gran}",
             )
             if not scale_preshuffled[idx]:
                 continue
             tile, nonk, sk = (BM, BN)[idx], scale_slot_nonk[idx], scale_slot_k[idx]
-            assert (
-                tile >= nonk >= slot
-            ), f"BLOCK_{axis} >= SCALE_SLOT_{axis} >= SLOT_{axis} is required"
-            assert tile % nonk == 0 and nonk % slot == 0, (
-                f"SCALE_SLOT_{axis} must divide BLOCK_{axis} and be a multiple of "
-                f"SLOT_{axis}"
+            check(
+                tile >= nonk >= slot,
+                f"BLOCK_{axis} >= SCALE_SLOT_{axis} >= SLOT_{axis} is required",
             )
-            assert (
-                nonk % scale_unit_nonk[idx] == 0
-            ), f"SCALE_SLOT_{axis} must contain whole 32-row stripes"
-            assert (
-                sk >= scale_stage_k[idx]
-            ), "SCALE_SLOT_K must be at least 8 (K256) and at least BLOCK_K / 32"
-            assert (
-                sk & (sk - 1) == 0 and sk % scale_block_k == 0
-            ), "SCALE_SLOT_K must be a power of two and a multiple of BLOCK_K / 32"
+            check(
+                tile % nonk == 0 and nonk % slot == 0,
+                f"SCALE_SLOT_{axis} must divide BLOCK_{axis} and be a multiple of "
+                f"SLOT_{axis}",
+            )
+            check(
+                _is_pow2(nonk),
+                f"SCALE_SLOT_{axis} ({nonk}) must be a power of two",
+            )
+            check(
+                nonk % scale_unit_nonk[idx] == 0,
+                f"SCALE_SLOT_{axis} must contain whole 32-row stripes",
+            )
+            check(
+                sk >= scale_stage_k[idx],
+                "SCALE_SLOT_K must be at least 8 (K256) and at least BLOCK_K / 32",
+            )
+            check(
+                _is_pow2(sk) and sk % scale_block_k == 0,
+                "SCALE_SLOT_K must be a power of two and a multiple of BLOCK_K / 32",
+            )
         scale_slot_span = tuple(
             (scale_slot_nonk[idx] // slot_nonk[idx], scale_slot_k[idx] // scale_block_k)
             for idx in ops
@@ -722,14 +797,39 @@ class KernelLayout:
     @gluon.constexpr_function
     def grid_N(self, N):
         BN = self._BLOCK_N.value
-        assert N % BN == 0, f"N ({N}) must be a multiple of BLOCK_N ({BN})"
+        check(N % BN == 0, f"N ({N}) must be a multiple of BLOCK_N ({BN})")
         return N // BN
 
     @gluon.constexpr_function
     def num_k_tiles(self, K):
         BK = self._BLOCK_K.value
-        assert K % BK == 0, f"K ({K}) must be a multiple of BLOCK_K ({BK})"
+        check(K % BK == 0, f"K ({K}) must be a multiple of BLOCK_K ({BK})")
         return K // BK
+
+    @gluon.constexpr_function
+    def lds_padded_bytes(self, tuning_cfg):
+        """Physical LDS footprint in bytes, including PaddedSharedLayout padding
+        and epilogue input buffers staged concurrently with the K-loop drain."""
+        fc = tuning_cfg.func_cfg
+        total = 0
+        for idx in (0, 1):
+            if self._component_via_lds.value[idx][0]:
+                tile = self._payload_shape_tile.value[idx]
+                elem_bytes = fc.operand_elem_ty(idx).primitive_bitwidth // 8
+                total += tile[0] * _padded_slot_bytes(
+                    self._payload_lds_layout.value[idx],
+                    self._payload_shape_slot.value[idx],
+                    elem_bytes,
+                )
+            if fc.has_scale(idx) and self._component_via_lds.value[idx][1]:
+                tile = self._scale_shape_tile.value[idx]
+                total += tile[0] * tile[1] * tile[2]
+        if self.epilogue_inputs_via_lds.value:
+            if fc.applies_gammas():
+                total += self.epilogue_threads.value * 4
+            if fc.applies_bias():
+                total += self._BLOCK_N.value * 4
+        return total
 
     @gluon.constexpr_function
     def num_slots(self, idx):

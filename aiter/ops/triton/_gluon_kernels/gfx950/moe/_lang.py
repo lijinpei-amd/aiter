@@ -13,6 +13,8 @@ from aiter.ops.triton.utils.common_utils import strip_annotate
 
 __all__ = [
     "HAS_BUFFER_LOAD_CONTIGUITY",
+    "HAS_BUFFER_LOAD_SOFFSET",
+    "HAS_BUFFER_LOAD_TO_SHARED_SOFFSET",
     "HAS_IGLP_OPT",
     "HAS_MFMA_SCALED_PACKED",
     "HAS_SCHED_GROUP_BARRIER",
@@ -20,6 +22,7 @@ __all__ = [
     "MX_GROUP",
     "MX_GROUP_CE",
     "WARP_SIZE",
+    "check",
     "constexpr_fields",
     "maybe_unwrap",
     "nop_warp_pipeline_stage",
@@ -78,18 +81,31 @@ def optional(buf):
 
 
 @gluon.constexpr_function
+def check(cond, msg=""):
+    """Raise ``AssertionError(msg)`` when ``cond`` is false, even under ``python -O``.
+
+    Python's ``assert`` statement is compiled out when the interpreter runs with
+    ``-O``, which would silently disable every compile-time and host-side contract
+    check in this package.
+    """
+    if not cond:
+        raise AssertionError(msg)
+
+
+@gluon.constexpr_function
 def require_constexpr(cond):
     """Return ``cond``, failing the compile if it is not compile-time.
 
     Tests for a ``gl.tensor`` rather than a ``gl.constexpr``: the frontend unwraps
     constexpr arguments before a ``constexpr_function`` sees them, so a compile-time
     value arrives as a plain ``bool``/``int``. ``gl.static_assert`` is unusable here --
-    it needs the ``@gluon.jit`` semantic context -- but a plain ``assert`` in this body
-    already runs at compile time.
+    it needs the ``@gluon.jit`` semantic context -- and :func:`check` stays active
+    even under ``python -O``.
     """
-    assert not isinstance(
-        cond, gl.tensor
-    ), f"expected a compile-time value, got a runtime {type(cond).__name__}"
+    check(
+        not isinstance(cond, gl.tensor),
+        f"expected a compile-time value, got a runtime {type(cond).__name__}",
+    )
     return cond
 
 
@@ -148,6 +164,10 @@ def _takes(fn, name):
 HAS_MFMA_SCALED_PACKED = gl.constexpr(hasattr(gl.amd.cdna4, "mfma_scaled_packed"))
 HAS_BUFFER_LOAD_CONTIGUITY = gl.constexpr(
     _takes(gl.amd.cdna4.buffer_load, "contiguity")
+)
+HAS_BUFFER_LOAD_SOFFSET = gl.constexpr(_takes(gl.amd.cdna4.buffer_load, "soffset"))
+HAS_BUFFER_LOAD_TO_SHARED_SOFFSET = gl.constexpr(
+    _takes(gl.amd.cdna4.async_copy.buffer_load_to_shared, "soffset")
 )
 HAS_SCHED_GROUP_BARRIER = gl.constexpr(hasattr(gl.amd.cdna4, "sched_group_barrier"))
 HAS_IGLP_OPT = gl.constexpr(hasattr(gl.amd.cdna4, "iglp_opt"))

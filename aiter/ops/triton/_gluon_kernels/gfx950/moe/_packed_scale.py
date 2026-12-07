@@ -29,7 +29,7 @@ the Triton tree stays untouched.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from ._lang import MX_GROUP
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import MX_GROUP, check
 
 __all__ = [
     "packed_scale_dot_layout",
@@ -86,9 +86,10 @@ def _unit_basis(basis):
 @gluon.constexpr_function
 def packed_scale_shape(nonk, k):
     """The i32 shape of a ``nonk x k`` shuffled scale."""
-    assert nonk % UNIT_NONK == 0 and k % UNIT_K == 0, (
+    check(
+        nonk > 0 and k > 0 and nonk % UNIT_NONK == 0 and k % UNIT_K == 0,
         f"a packed scale holds whole {UNIT_NONK} x {UNIT_K} units, "
-        f"got {nonk} x {k}"
+        f"got {nonk} x {k}",
     )
     return [nonk // UNIT_NONK, UNIT_NONK * k // 4]
 
@@ -141,6 +142,10 @@ def packed_scale_layout(dot_operand_layout, nonk, k):
 def packed_scale_lds_view_layout(nonk, k):
     """The LDS view of a packed scale: :func:`packed_scale_shape`, row-major i32."""
     stripes, dwords = packed_scale_shape(nonk, k)
+    check(
+        (stripes & (stripes - 1)) == 0 and (dwords & (dwords - 1)) == 0,
+        f"packed scale LDS view requires power-of-two shape, got {[stripes, dwords]}",
+    )
     bases = [[0, 1 << bit] for bit in range(dwords.bit_length() - 1)]
     bases += [[1 << bit, 0] for bit in range(stripes.bit_length() - 1)]
     return gl.SharedLinearLayout(offset_bases=bases)
@@ -158,9 +163,15 @@ def packed_scale_sel(dot_operand_layout, nonk, k, k_offset=0):
     serves must be consecutive and repeat the same bytes; otherwise, e.g. a K512 dot,
     whose consecutive instructions alternate K units, there is no selector list.
     """
-    assert nonk % UNIT_NONK == 0, f"a packed dot spans whole 32-row stripes, got {nonk}"
+    check(
+        nonk > 0 and nonk % UNIT_NONK == 0,
+        f"a packed dot spans whole 32-row stripes, got {nonk}",
+    )
     unit_k = max(k, UNIT_K)
-    assert unit_k % k == 0 and k_offset % k == 0 and k_offset < unit_k
+    check(
+        k > 0 and unit_k % k == 0 and k_offset % k == 0 and 0 <= k_offset < unit_k,
+        f"invalid packed scale K slice: k={k}, k_offset={k_offset}, unit_k={unit_k}",
+    )
     packed = packed_scale_layout(dot_operand_layout, nonk, unit_k)
     if packed is None:
         return None
@@ -196,7 +207,7 @@ def packed_scale_dot_layout(dot_operand_layout, nonk, k, sel):
     packed = packed_scale_layout(dot_operand_layout, nonk, unit_k)
     shape = packed_scale_dot_shape(nonk, k, sel)
     stripes, old_cols = packed_scale_shape(nonk, unit_k)
-    assert stripes * old_cols == shape[0] * shape[1], (nonk, k, sel)
+    check(stripes * old_cols == shape[0] * shape[1], f"{(nonk, k, sel)}")
 
     def reshape(bases):
         out = []

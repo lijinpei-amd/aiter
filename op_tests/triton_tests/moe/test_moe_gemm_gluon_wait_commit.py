@@ -558,7 +558,9 @@ def test_pipeline_stage_commit_boundaries(
     monkeypatch.setattr(pipeline, "pick_stage", pick_stage)
     monkeypatch.setattr(pipeline.gl, "static_range", range)
     monkeypatch.setattr(pipeline, "amd_sched_barrier", lambda: None)
-    monkeypatch.setattr(pipeline.gl.amd.cdna4, "sched_barrier", lambda mask: None)
+    monkeypatch.setattr(
+        pipeline.gl.amd.cdna4, "sched_barrier", lambda mask: None, raising=False
+    )
     monkeypatch.setattr(pipeline, "_load_comp", lambda pc, ptrs, ring, *args: ring)
     monkeypatch.setattr(pipeline, "_buffer_load_pane", buffer_load)
     monkeypatch.setattr(pipeline, "_ds_read_pane", lambda *args: ((), (), (), ()))

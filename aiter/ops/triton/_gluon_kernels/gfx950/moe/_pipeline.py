@@ -10,20 +10,25 @@ from triton.language.core import _aggregate as aggregate
 from aiter.ops.triton._triton_kernels.moe.activations import _swiglu_gate
 from aiter.ops.triton.utils.common_utils import strip_annotate
 
-from ._config import KernelFuncConfig, KernelTuningConfig
-from ._lang import optional as _opt
-from ._lang import pick_warp_pipeline_stage as pick_stage
-from ._lang import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
+    KernelFuncConfig,
+    KernelTuningConfig,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_IGLP_OPT,
     HAS_SCHED_GROUP_BARRIER,
     amd_sched_barrier,
     require_constexpr,
 )
-from ._layout import KernelLayout
-from ._lds import LDSManager
-from ._mfma import _maybe_block_dot
-from ._schedule import Schedule
-from ._types import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
+    pick_warp_pipeline_stage as pick_stage,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
+from aiter.ops.triton._gluon_kernels.gfx950.moe._mfma import _maybe_block_dot
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
     B_PAYLOAD,

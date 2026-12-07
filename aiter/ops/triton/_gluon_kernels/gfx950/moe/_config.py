@@ -14,8 +14,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from ._lang import strip_annotate
-from ._types import (
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check, strip_annotate
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     DotKind,
     DtypeQuant,
     EpilogueMode,
@@ -127,8 +127,9 @@ class KernelFuncConfig:
         """
         a_bf16 = self.dtype_quant(0) == int(DtypeQuant.BF16)
         b_bf16 = self.dtype_quant(1) == int(DtypeQuant.BF16)
-        assert a_bf16 == b_bf16, (
-            "mixed BF16 and low-precision operands are not supported"
+        check(
+            a_bf16 == b_bf16,
+            "mixed BF16 and low-precision operands are not supported",
         )
         if a_bf16:
             return int(DotKind.MFMA)
@@ -244,7 +245,7 @@ class KernelTuningConfig:
     @gluon.constexpr_function
     def num_buffers(self, operand, scale=False):
         """Ring depth for one payload or scale; zero inherits NUM_LDS_BUFFER."""
-        assert operand in (0, 1), "operand must be 0 (A) or 1 (B)"
+        check(operand in (0, 1), "operand must be 0 (A) or 1 (B)")
         if scale:
             depth = self.A_SCALE_NUM_BUFFER if operand == 0 else self.B_SCALE_NUM_BUFFER
         else:
@@ -302,7 +303,7 @@ class KernelTuningConfig:
         ``operand`` is 0 for A (tokens), 1 for B (experts); ``scale`` selects its
         scale rather than its payload. A component absent from a dtype emits no read.
         """
-        assert operand in (0, 1), "operand must be 0 (A) or 1 (B)"
+        check(operand in (0, 1), "operand must be 0 (A) or 1 (B)")
         if operand == 0:
             flag = (
                 self.DS_READ_A_SCALE_IN_MFMA
