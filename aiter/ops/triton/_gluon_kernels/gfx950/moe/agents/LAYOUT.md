@@ -1,0 +1,267 @@
+# Layout
+
+Gluon internal layouts across registers and LDS: `_layout.py` (`KernelLayout`),
+`_packed_scale.py` (packed `i32` scales), `_lds.py` (staging buffers, copies and DS
+reads) and `_epilogue.py` (input staging, output quant staging and stores).
+
+HBM shuffle byte orders, MFMA instruction layouts and `WeightGuHbmLayout` live in
+`SHUFFLE.md`. Tile, slot, pane, component, scale slot, `Q`, `R`, `pack_divisor`,
+fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
+
+## Placement and LDS budgets
+
+`KernelLayout.__init__` resolves each component's final storage placement
+(`component_via_lds` / `component_in_reg`, strict complements) from the tuning policy
+`allow_component_via_lds` and whether the slot admits a direct-to-LDS copy:
+
+- **Payload via LDS**: `allow_component_via_lds(Component(idx, False))` and
+  `slot_elems >= WARP_SIZE * payload_storage_copy_contiguity * num_warps` (at least one
+  16 B copy per thread across all warps; e.g. `BM=16, BK=256` MXFP4 has a 2048 B A slot
+  < 4096 B for 4 warps and resolves to registers).
+- **Scale via LDS**: `allow_component_via_lds(Component(idx, True))` and either
+  `scale_preshuffled[idx]` or (`slot_bytes >= WARP_SIZE * 4` and `scale_block_k % 4 == 0`).
+
+Two LDS footprints are checked in `_validate.py::validate_resources`:
+
+- `layout.lds_bytes <= LDS_USABLE_BYTES` (`159744 B` = `163840` cap minus
+  `4096 B` `LDS_EPILOGUE_RESERVE_BYTES`): unpadded operand buffers.
+- `layout.lds_padded_bytes(tc) <= LDS_CAP_BYTES` (`163840 B`): operand buffers including
+  `PaddedSharedLayout` padding plus epilogue input buffers staged concurrently with the
+  K-loop drain (gamma + bias). MXFP4 quant staging buffers overlay the dead pipeline
+  buffers after the drain and are not added on top.
+
+## Accumulator and payload fragment layouts
+
+- **Accumulator (`dot_result_fragment_layout`)**:
+  `gl.amd.AMDMFMALayout(version=4, instr_shape=instr, transposed=True, warps_per_cta=warps, tiles_per_warp=tiles_per_warp)`,
+  pane shape `[SLOT_M, SLOT_N]`. `acc_vgprs_per_lane = BM * BN // (num_warps * 64)`
+  must be `<= 256` (`validate_resources`).
+- **Payload MFMA operand (`payload_fragment_layout`)**:
+  `gl.DotOperandLayout(operand_index=idx, parent=dot_result_fragment_layout, k_width=128 // storage_bits)`.
+  `k_width` equals `payload_storage_copy_contiguity` (`16` for fp4/fp8, `8` for bf16).
+- **Slot and tile shapes**:
+  - `payload_storage_shape_slot`: `[SLOT_M, BLOCK_K // pack]` (A), `[BLOCK_K // pack, SLOT_N]` (B).
+  - `payload_storage_shape_tile`: `[num_buffers * num_slots, *slot_shape]`. `LDSManager.alloc`
+    flattens `(buffer_idx, slot)` into one leading axis (`buf * num_slots + slot`) so each
+    slot keeps the padded layout picked for its own 2-D shape.
+
+## Payload LDS and HBM-offset layouts
+
+### LDS layout selection
+
+For each payload placed in LDS (`KernelLayout.__init__`):
+
+1. **`preshuffled_payload_lds_layout`** when `payload_preshuffled_lds_ok[idx]` holds.
+2. **`raw_payload_lds_layout`** when `payload_raw_lds_ok[idx]` holds.
+3. **`gl.amd.cdna4.compute_efficient_padded_shared_layout(frag, shape, storage_dtype, True)`**
+   when neither applies.
+4. **`gl.PaddedSharedLayout.with_identity_for([[WARP_SIZE * vec, vec]], shape, order)`**
+   (`order = [1, 0]` for A, `[0, 1]` for B) if Triton returns `None`.
+
+### Preshuffled vs raw payload LDS layouts
+
+Both are defined in bytes and converted to storage elements via
+`els(nbytes) = nbytes * 8 // storage_bits` (`V = els(16) = 128 // storage_bits`,
+`U = els(128)`):
+
+- **`preshuffled_payload_lds_layout(shape, nk_dim, storage_bits)`**:
+  - **Unit**: `16 rows x 16 B`, unpadded (sentinel `[[1 << (rows*k_storage).bit_length(), 16]]`).
+  - **`offset_bases` (LSB -> MSB)**: `K([1..V/2])`, `NK([1,2,4,8])`, `K([V..k_storage/2])`,
+    `NK([16..rows/2])` — identical to the 16x16 B HBM preshuffle (`SHUFFLE.md`).
+  - **Banks**: each 256 B K tile spans 64 banks (`0 mod 64`), with row `r % 16` at banks
+    `4 * (r % 16) .. +3`. Every 16-lane `ds_read_b128` phase reads 16 distinct `r % 16`
+    values, covering all 64 banks once with zero padding for **16-wide and 32-wide** MFMAs.
+  - **`payload_preshuffled_lds_ok`**: `payload_preshuffled[idx]`, `rows % 16 == 0`, and
+    `k_storage % V == 0` (no 16-wide or `tiles_per_warp` restriction).
+- **`raw_payload_lds_layout(shape, nk_dim, storage_bits)`**:
+  - **Unit**: `32 rows x 128 B`, padded `[[els(1024), els(32)]]` (32 B pad / 1024 B).
+  - **`offset_bases` (LSB -> MSB)**: `K([1..U/2])`, `NK([1,4,16,2,8])`,
+    `K([U..k_storage/2])`, `NK([32..rows/2])`.
+  - **Banks**: `K([1..U/2])` plus `NK([1, 4, 16])` pack `8 rows x 128 B = 1024 B` into
+    one wave's `buffer_load ... lds`, filling one padding interval before the 32 B
+    (8-bank) shift. Across the four intervals of a 32-row unit (`NK([2, 8])`), rows 0..3
+    and 12..15 at `k=0` occupy banks `{0, 32, 8, 40, 16, 48, 24, 56}` (4 banks each),
+    while rows 4..11 read in the same 16-lane phase at `k=16 B` shift by `+4` banks into
+    the remaining 32 banks — conflict-free for **16-wide** MFMAs (2-way conflict for
+    32-wide, where rows 20..23 read at `k=0` alongside rows 0..3).
+  - **`payload_raw_lds_ok`**: `not payload_preshuffled[idx]`, `instr[:2] == [16, 16]`,
+    `rows % 32 == 0`, `k_storage % U == 0`, and for 8-bit storage also
+    `tiles_per_warp[idx] >= 2` (proxy keeping out a measured 0.6-0.9% regression on
+    `a8w4` `BLOCK_K=512`, `tiles_per_warp=(1, 1)` from extra `ds_read` base-address
+    AGPR spills and B copy request order).
+
+### HBM-offset layouts (`_bases_to_distributed`)
+
+- **Via LDS**: `_bases_to_distributed(layout.offset_bases, contiguity, num_warps, 64, shape)`
+  slices `offset_bases` directly in bit order:
+  - `reg[0 : lg2(contiguity)]`: one 16 B vector per lane.
+  - `lane[0 : 6]`: 64 lanes = 1024 B per `buffer_load_dwordx4 ... lds` (for
+    `preshuffled_payload_lds_layout` with `k_bytes >= 64`: `16 rows x 64 B` = 4
+    consecutive 256 B tiles; for `raw_payload_lds_layout`: `8 rows x 128 B` = one padding
+    interval).
+  - `warp[0 : lg2(num_warps)]`: warps of the CTA (zero-padded if fewer bases remain).
+  - `reg[lg2(contiguity):]`: remaining upper bits (multiple loads per wave).
+- **Direct to registers (`component_in_reg`)**: `payload_hbm_offset_layout` is
+  `payload_fragment_layout` directly.
+
+---
+
+## Scale layouts
+
+### Scale slots and shapes
+
+For operand `idx`, `scale_block_k = BLOCK_K // 32`, `scale_unit_nonk = 32` (shuffled) or
+`1` (raw), `scale_unit_k = 8` (shuffled) or `1` (raw), and
+`scale_slot_span[idx] = (Q, R) = (scale_slot_nonk // slot_nonk, scale_slot_k // scale_block_k)`:
+
+| Representation | Shape | Dtype | Used by |
+|---|---|---|---|
+| **Logical** | `[scale_slot_nonk, scale_slot_k]` | `uint8` | Unpacked `scale_slot_fragment_layout`, `scale_slot_lds_view_layout` |
+| **Storage** (`scale_slot_shape_storage`) | `[scale_slot_nonk // U, U * scale_slot_k]` | `uint8` | LDS allocation (`scale_shape_tile`), direct-to-LDS copy |
+| **Packed** (`packed_scale_shape`) | `[scale_slot_nonk // 32, 8 * scale_slot_k]` | `int32` | `packed_scale_layout`, `packed_scale_lds_view_layout` (when `scale_packed_ok`) |
+| **Dot fragment** (`fragment_shape_slot`) | `[slot_nonk, scale_block_k]` (u8) or `[slot_nonk, scale_block_k // len(sel)]` (i32) | `scale_fragment_dtype` | `_mfma.py::_dot` |
+
+### LDS allocation, copy, and DS-read views
+
+1. **Allocation**: always `uint8`, `scale_shape_tile = [num_buffers * (BLOCK_M/N // scale_slot_nonk), *scale_slot_shape_storage]`,
+   flat row-major `SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])`.
+   In LDS, consecutive 32-row shuffled stripes sit `32 * scale_slot_k` bytes apart (vs `K`
+   bytes in HBM).
+2. **Direct-to-LDS copy (`dot_operand_scale_buffer_load_lds_layout`)**:
+   `BlockedLayout(size_per_thread=[1, 4], threads_per_warp=[WARP_SIZE // lanes_k, lanes_k], warps_per_cta=[num_warps, 1], order=[1, 0])`,
+   with `lanes_k = 64` when shuffled (one wave copies `64 * 4 B = 256 B` = one whole K256
+   unit per `buffer_load_dword ... lds`) and `lanes_k = scale_block_k // 4` when raw.
+3. **DS read (`_lds.py::ds_read_scale`)**:
+   - **Raw (unshuffled)**: loads `lds_ptr.index(...)` directly in `fragment_layout(op, True)`
+     (`get_mfma_scale_layout(payload_frag, [slot_nonk, scale_block_k], 32)`).
+   - **Shuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], scale_slot_lds_view_layout).load(scale_slot_fragment_layout)`.
+     `scale_slot_lds_view_layout` is `gl.SharedLinearLayout` with `offset_bases`:
+     ```python
+     [[16, 0], [0, 4],
+      [1, 0], [2, 0], [4, 0], [8, 0],
+      [0, 1], [0, 2],
+      *[[0, v] for v in ramp(8, scale_slot_k)],
+      *[[v, 0] for v in ramp(32, scale_slot_nonk)]]
+     ```
+     matching the CDNA4 bit table in `SHUFFLE.md` bit-for-bit.
+   - **Shuffled, packed `i32`**: `scale_ptr.reinterpret(int32, [scale_slot_nonk // 32, 8 * scale_slot_k], packed_scale_lds_view_layout).load(packed_scale_layout)`.
+     `packed_scale_lds_view_layout` is a plain row-major `i32` `SharedLinearLayout` over
+     `packed_scale_shape` (power-of-two `[stripes, dwords]`), reading dwords with zero
+     unpacking.
+
+### Direct-to-register scale loads
+
+When `component_in_reg(Component(idx, True))`, `_lds.py::buffer_load_scale` loads
+directly using `scale_hbm_offset_layout`:
+
+- **Raw**: `scale_fragment_layout_slot` (`uint8`).
+- **Shuffled, packed `i32`**: `packed_scale_layout` (`hbm_ptr.to(int32*)` at `offs // 4`,
+  64 contiguous dwords = 256 B per wave load).
+- **Shuffled, unpacked `u8`**: `_layout.py` copies `scale_slot_fragment_layout` and hoists
+  `[16, 0]` and `[0, 4]` (whichever are present in `reg_bases`) to `reg_bases[:2]` so
+  intra-dword bytes coalesce into vector loads, then `gl.convert_layout`s back:
+  - `reg_bases[:2] == [[16, 0], [0, 4]]` -> `scale_reg_load_contiguity == 4` (`buffer_load_dword`).
+  - `reg_bases[:1] == [[16, 0]]` -> `scale_reg_load_contiguity == 2`.
+  - `[16, 0]` absent from `reg_bases` (e.g. `tiles_per_warp == 1` puts `[16, 0]` in
+    `warp_bases`, splitting a dword's row halves across warps) -> bytes `0` and `2` are
+    2 B apart -> `scale_reg_load_contiguity == 1` (single-byte loads).
+
+### Packed `i32` scales and byte selectors (`_packed_scale.py`)
+
+When `scale_packed_ok(operand)` holds, shuffled scales remain `i32` dwords from HBM/LDS
+straight into `gl.amd.cdna4.mfma_scaled_packed` (no byte unpack/repack). Four conditions
+must all hold:
+
+1. `HAS_MFMA_SCALED_PACKED` is present in Triton.
+2. `scale_preshuffled[operand]` and `slot_nonk % 32 == 0`.
+3. **`packed_scale_layout(dot_operand_layout, scale_slot_nonk, scale_slot_k)` succeeds**
+   over reference `u8 = get_mfma_scale_layout(dot_operand_layout, [nonk, k], 32)`:
+   - Every `lane_basis` has `row < 32`, `col < 8`, `_byte == 0` -> `[0, _dword(row, col)]`
+     (bits 0..5 of the 64-dword unit).
+   - `reg_bases` contain both intra-dword bases `[16, 0]` (`byte=1`) and `[0, 4]` (`byte=2`),
+     which fold into the `i32` dword.
+   - Every remaining `reg_basis` and non-zero `warp_basis` steps whole `32 x 8` units
+     (`row % 32 == 0 and col % 8 == 0` -> `[row // 32, (col // 8) * 64]`).
+   - Returns `None` when e.g. `tiles_per_warp == 1` puts `[16, 0]` in `warp_bases`.
+4. **`packed_scale_sel(dot_operand_layout, slot_nonk, scale_block_k, k_offset)` succeeds
+   for both K phases** (`k_phase in (0, 1)`, `k_offset = k_phase * scale_block_k % max(8, scale_block_k)`):
+   - `mfma_scaled_packed` lowering issues instruction `i` with byte `sel[i % len(sel)]`
+     of packed register `i // len(sel)`, so instructions sharing one packed register must
+     be **consecutive** and repeat the same selector cycle.
+
+Concrete behavior for `16x16x128` (`SLOT_M=64, warps=(2,2), tiles_per_warp=(2,2)`):
+
+| `BLOCK_K` | `scale_block_k` | `u8` step `reg_bases` | Instruction `i -> (packed_reg, byte)` | `sel` (`K_PHASE=0 / 1`) | Packed? |
+|---|---|---|---|---|---|
+| 128 | 4 | `[[16, 0]]` | `0:(0,0), 1:(0,1)` (phase 0); `0:(0,2), 1:(0,3)` (phase 1) | `[0, 1]` / `[2, 3]` | Yes (`dot_shape = [nonk, 2]`) |
+| 256 | 8 | `[[0, 4], [16, 0]]` | `0:(0,0), 1:(0,2), 2:(0,1), 3:(0,3)` | `[0, 2, 1, 3]` / same | Yes (`dot_shape = [nonk, 2]`) |
+| 512 | 16 | `[[0, 4], [0, 8], [16, 0]]` | `0:(0,0), 1:(0,2), 2:(1,0), 3:(1,2), 4:(0,1), 5:(0,3), 6:(1,1), 7:(1,3)` | `None` | **No (stays `u8`)** |
+
+At `BLOCK_K = 512`, `u8.reg_bases` steps K-unit `[0, 8]` *before* row-half `[16, 0]`, so
+the four instructions reading packed register 0 are `{0, 1, 4, 5}` (`regs = [0, 0, 1, 1,
+0, 0, 1, 1]`), violating `regs[i] == i // len(sel)`.
+
+**Slicing and reshaping in registers (`_lds.py::_scale_fragments`)**:
+
+- A `(Q, R)` packed scale slot of shape `[scale_slot_nonk // 32, 8 * scale_slot_k]` is
+  sliced per `(n, k)` into `[slot_nonk // 32, 8 * stage_k]` at offset
+  `[n * slot_nonk // 32, (k * scale_block_k // 8) * 64]` (`stage_k = max(8, scale_block_k)`).
+  - For `BLOCK_K = 128` (`scale_block_k = 4`), `k = 0` and `k = 1` both slice at column
+    offset `0` (the same 64-dword unit); `_mfma.py::_dot` selects bytes `[0, 1]` vs
+    `[2, 3]` via `K_PHASE % 2`.
+  - Every slice boundary is a whole register/warp step, so no dword unpacks or moves
+    across lanes.
+- Each slice reshapes row-major to `packed_scale_dot_shape(slot_nonk, scale_block_k, sel)
+  = [slot_nonk, scale_block_k // len(sel)]` with `packed_scale_dot_layout` (pure basis
+  relabeling: zero register motion).
+
+---
+
+## Epilogue layouts
+
+- **Epilogue input staging (`_epilogue.py::_stage_epilogue_inputs`)**:
+  - Enabled (`epilogue_inputs_via_lds`) when `threads >= BM`, `BN % threads == 0`, and
+    `BN // threads in (1, 2, 4)` (`threads = num_warps * 64`).
+  - Both 1-D LDS buffers (`[threads]` for gammas, `[BN]` for bias, `fp32`) use
+    `epilogue_input_lds_layout = SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0])`.
+  - `buffer_load_to_shared` moves 32 or 128 bits per thread: gammas use
+    `BlockedLayout([1], [64], [num_warps], [0])`; bias uses `epilogue_bias_copies = 2`
+    when `BN // threads == 2` (two 32-bit copies) else `1`, with
+    `BlockedLayout([epilogue_bias_per_thread // copies], [64], [num_warps], [0])`.
+  - Consumers read via `gl.SliceLayout(0, dot_result_fragment_layout)` (bias) and
+    `gl.SliceLayout(1, res.type.layout)` (gammas, matching post-activation layout).
+- **Fused MX output quantization (`_quant.py`, `_epilogue.py`)**:
+  - `quant_amax_lane_elems`: elements of one 32-column MX group held per lane (`min(32,
+    (instr[0]*instr[1]) // 64)` under `SPLIT`, else `min(32, max(1, (extent_m * output_n) // threads))`),
+    driving `_mx_quant_pk`'s single-reshape split-amax + hardware `v_cvt_scalef32_pk_{fp4,fp8}_f32`
+    lineage.
+  - **MXFP4 staging**: stages packed `uint8` payload `[rows, output_n_slot // 2]` and
+    scales `[rows, output_n_slot // 32]` in `quant_staging_layout = SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])`
+    so stores coalesce across lanes. Under `SPLIT`, one buffer holds `quant_staging_rows = BM`
+    rows (all `mi` slots, flushed per gate/up pair after a barrier, with a barrier before
+    reusing the buffer when `num_n_slots > 2`); under `INTERLEAVED`,
+    `quant_staging_rotates = True` allocates two `SLOT_M`-row banks that alternate per
+    pane (one barrier per pane).
+  - **MXFP8**: one byte per value needs no LDS staging; converts directly to
+    `result_store_layout` in registers.
+- **Result stores (`result_store_layout(extent_m, extent_n, storage_bits)`)**:
+  `BlockedLayout(size_per_thread=[1, vec], threads_per_warp=[lanes_m, lanes_n], warps_per_cta=[warps_m, warps_n], order=[1, 0])`
+  maximizing contiguous 16 B column stores (`vec = min(128 // storage_bits, extent_n, ept)`),
+  spreading lanes along N first then M, and warps along M first then N.
+
+---
+
+## Invariants
+
+Keep these when modifying `_layout.py`, `_packed_scale.py`, `_lds.py`, `_epilogue.py`
+or `_validate.py`:
+
+- **Single public surface**: only `KernelLayout` is imported from `_layout.py`, and only
+  `_layout.py` imports `_packed_scale.py` (`ARCHITECTURE.md`).
+- **Host/device parity**: every precondition in `KernelLayout.__init__` and `_validate.py`
+  runs on both host (`_validate_launch_config`) and device (`gl.static_assert`).
+- **Match HBM byte orders (`SHUFFLE.md`)**: keep `preshuffled_payload_lds_layout` bases
+  byte-identical to `payload_hbm_offsets`, `scale_slot_lds_view_layout` byte-identical to
+  CDNA4 MX-scale order, and `k_width == 128 // storage_bits`.
+- **Keep `packed_scale_dot_layout` zero-copy**: `packed_scale_dot_layout` must remain a
+  row-major relabeling of `packed_scale_layout` with no cross-lane or cross-register moves.
