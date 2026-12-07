@@ -319,10 +319,7 @@ class LDSManager:
                     )
                 else:
                     contig: gl.constexpr = layout.scale_reg_load_contiguity(operand)
-                    scale = gl.convert_layout(
-                        _buffer_load(hbm_ptr, hbm_offs, cache, SOFF, contig),
-                        layout.scale_slot_fragment_layout(operand),
-                    )
+                    scale = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF, contig)
                 fragments = _scale_fragments(scale, layout, operand)
             else:
                 scale = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF)

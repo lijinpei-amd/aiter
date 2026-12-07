@@ -656,3 +656,38 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         B_SCALE_SHUFFLED=False,
     )
     assert KernelLayout(tc_two).scale_reg_load_contiguity(1) == 2
+
+    # Consumer-side conversion: [128, 8] keeps hoisted [[16, 0], [0, 4]] in the
+    # register ring and converts at MFMA; [128, 4] drops [0, 4] on slice and
+    # needs no conversion; tiles_per_warp=1 / raw / via-LDS need none.
+    assert layout_both.scale_reg_needs_convert(1)
+    reg_both = layout_both.scale_reg_fragment_layout(1)
+    assert [list(b) for b in reg_both.reg_bases[:2]] == [[16, 0], [0, 4]]
+    assert reg_both != layout_both.fragment_layout(1, True)
+
+    assert not layout.scale_reg_needs_convert(1)
+    assert layout.scale_reg_fragment_layout(1) == layout.fragment_layout(1, True)
+
+    tc_k128 = _config(
+        DtypeQuant.MXFP8,
+        BLOCK_M=128,
+        BLOCK_N=256,
+        BLOCK_K=128,
+        VGPR_PREFETCH_K=128,
+        SLOT_M=64,
+        SLOT_N=128,
+        NUM_LDS_BUFFER=3,
+        K_UNROLL=6,
+        warps_per_cta=(1, 4),
+        tiles_per_warp=(4, 2),
+        ALLOW_B_VIA_LDS=False,
+        B_PRESHUFFLED=True,
+        ALLOW_B_SCALE_VIA_LDS=False,
+        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_SHUFFLED=True,
+    )
+    layout_k128 = KernelLayout(tc_k128)
+    assert not layout_k128.scale_reg_needs_convert(1)
+    assert layout_k128.scale_reg_fragment_layout(1) == layout_k128.fragment_layout(
+        1, True
+    )

@@ -857,6 +857,50 @@ class KernelLayout:
         return 1
 
     @gluon.constexpr_function
+    def scale_reg_fragment_layout(self, idx):
+        """Layout of one register-ring scale fragment before consumer conversion.
+
+        Matches ``fragment_layout(idx, True)`` except for unpacked preshuffled
+        register scales whose hoisted ``reg_bases`` survive the slot slice; those
+        stay in load order through the register ring and convert at the consumer
+        so ``buffer_load`` is not drained in the producer step.
+        """
+        frag = self._scale_fragment_layout_slot.value[idx]
+        hbm = self._scale_hbm_offset_layout.value[idx]
+        if (
+            self._component_via_lds.value[idx][1]
+            or self._scale_packed_ok.value[idx]
+            or not isinstance(hbm, gl.DistributedLinearLayout)
+        ):
+            return frag
+        s0, s1 = frag.shape
+        reg = [list(b) for b in hbm.reg_bases if b[0] < s0 and b[1] < s1]
+        if reg == [list(b) for b in frag.reg_bases]:
+            return frag
+        return gl.DistributedLinearLayout(
+            reg_bases=reg,
+            lane_bases=[list(b) for b in frag.lane_bases],
+            warp_bases=[list(b) for b in frag.warp_bases],
+            block_bases=[],
+            shape=list(frag.shape),
+        )
+
+    @gluon.constexpr_function
+    def scale_reg_needs_convert(self, idx):
+        """True when a register-ring scale needs layout conversion at MFMA."""
+        frag = self._scale_fragment_layout_slot.value[idx]
+        hbm = self._scale_hbm_offset_layout.value[idx]
+        if (
+            self._component_via_lds.value[idx][1]
+            or self._scale_packed_ok.value[idx]
+            or not isinstance(hbm, gl.DistributedLinearLayout)
+        ):
+            return False
+        s0, s1 = frag.shape
+        reg = [list(b) for b in hbm.reg_bases if b[0] < s0 and b[1] < s1]
+        return reg != [list(b) for b in frag.reg_bases]
+
+    @gluon.constexpr_function
     def result_store_layout(self, extent_m, extent_n, storage_bits):
         num_warps = self.num_warps.value
         ept = max(1, (extent_m * extent_n) // (num_warps * WARP_SIZE))

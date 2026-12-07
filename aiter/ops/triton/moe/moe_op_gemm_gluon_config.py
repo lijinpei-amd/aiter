@@ -18,6 +18,10 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
+    HAS_BUFFER_LOAD_CONTIGUITY,
+    HAS_MFMA_SCALED_PACKED,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_SCALE,
@@ -970,6 +974,16 @@ def _family_launch_config(
     if "ALLOW_B_VIA_LDS" in env_keys:
         # B from registers needs the preshuffled copy, and B from LDS needs none.
         new["B_PRESHUFFLED"] = not new["ALLOW_B_VIA_LDS"]
+    if (
+        "ALLOW_B_SCALE_VIA_LDS" not in env_keys
+        and not new["ALLOW_B_SCALE_VIA_LDS"]
+        and new["B_SCALE_SHUFFLED"]
+        and not (HAS_MFMA_SCALED_PACKED.value or HAS_BUFFER_LOAD_CONTIGUITY.value)
+    ):
+        # Tuned register B scales assume coalesced 32-bit loads (packed i32
+        # scales or buffer_load contiguity); without either, shuffled scales
+        # fall back to 4x buffer_load_ubyte and via-LDS is faster.
+        new["ALLOW_B_SCALE_VIA_LDS"] = True
     # The entries were measured with N and K multiples of 256 only, and an entry that
     # keeps the base BLOCK_K at BLOCK_K 256 only. Those N and K also satisfy
     # _preshuffled_b and the CDNA4_SCALE weight-scale tile.

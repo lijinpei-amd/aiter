@@ -20,6 +20,8 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     moe_gemm_launch_metadata,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
+    HAS_BUFFER_LOAD_CONTIGUITY,
+    HAS_MFMA_SCALED_PACKED,
     constexpr_fields,
     maybe_unwrap,
 )
@@ -665,15 +667,19 @@ _GEMM2_REGISTER_B_TILE = dict(
 
 #: Per-dtype additions of the block_m 128 entries: soffset addressing and B scales in
 #: registers (a4w4), B scales in registers (a8w4), A-scale reads in the MFMA region
-#: (a8w8).
+#: (a8w8). Tuned register B scales require coalesced 32-bit loads (packed i32 scales or
+#: buffer_load contiguity); without either they stay in LDS.
+_BM128_B_SCALE_VIA_LDS = not (
+    HAS_MFMA_SCALED_PACKED.value or HAS_BUFFER_LOAD_CONTIGUITY.value
+)
 _GEMM2_BM128_EXTRA = {
     (DtypeQuant.MXFP4, DtypeQuant.MXFP4): {
         "SOFF_UNROLL": True,
-        "ALLOW_B_SCALE_VIA_LDS": False,
+        "ALLOW_B_SCALE_VIA_LDS": _BM128_B_SCALE_VIA_LDS,
     },
     (DtypeQuant.MXFP8, DtypeQuant.MXFP4): {
         "SOFF_UNROLL": False,
-        "ALLOW_B_SCALE_VIA_LDS": False,
+        "ALLOW_B_SCALE_VIA_LDS": _BM128_B_SCALE_VIA_LDS,
     },
     (DtypeQuant.MXFP8, DtypeQuant.MXFP8): {
         "SOFF_UNROLL": False,
@@ -681,6 +687,37 @@ _GEMM2_BM128_EXTRA = {
         "DS_READ_A_SCALE_IN_MFMA": True,
     },
 }
+
+
+@pytest.mark.parametrize(
+    "dq_a,dq_b",
+    [
+        (DtypeQuant.MXFP4, DtypeQuant.MXFP4),
+        (DtypeQuant.MXFP8, DtypeQuant.MXFP4),
+    ],
+)
+@pytest.mark.parametrize(
+    "packed,contig,env_val,expected",
+    [
+        (False, False, None, True),
+        (True, False, None, False),
+        (False, True, None, False),
+        (False, False, "0", False),
+    ],
+)
+def test_gemm2_bm128_register_b_scale_gate(
+    monkeypatch, dq_a, dq_b, packed, contig, env_val, expected
+):
+    monkeypatch.setattr(conf, "HAS_MFMA_SCALED_PACKED", gl.constexpr(packed))
+    monkeypatch.setattr(conf, "HAS_BUFFER_LOAD_CONTIGUITY", gl.constexpr(contig))
+    if env_val is not None:
+        monkeypatch.setenv("AITER_TRITON_MOE_GLUON_ALLOW_B_SCALE_VIA_LDS", env_val)
+    conf._family_launch_config.cache_clear()
+    try:
+        config = conf._default_launch_config(128, 6144, 2048, dq_a, dq_b, False, False)
+        assert config["ALLOW_B_SCALE_VIA_LDS"] is expected
+    finally:
+        conf._family_launch_config.cache_clear()
 
 
 @pytest.mark.parametrize(

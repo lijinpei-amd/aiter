@@ -35,6 +35,15 @@ def _dot(
     a_sel: gl.constexpr = layout.scale_packed_sel(0, K_PHASE)
     b_sel: gl.constexpr = layout.scale_packed_sel(1, K_PHASE)
     any_packed: gl.constexpr = layout.any_scale_packed
+    if require_constexpr(kind == _DK_MFMA_SCALED):
+        if require_constexpr(
+            func_cfg.has_scale(0) and layout.scale_reg_needs_convert(0)
+        ):
+            a_scale = gl.convert_layout(a_scale, layout.fragment_layout(0, True))
+        if require_constexpr(
+            func_cfg.has_scale(1) and layout.scale_reg_needs_convert(1)
+        ):
+            b_scale = gl.convert_layout(b_scale, layout.fragment_layout(1, True))
     if require_constexpr(kind == _DK_MFMA_SCALED and any_packed):
         if require_constexpr(not func_cfg.has_scale(0)):
             a_scale = gl.full(

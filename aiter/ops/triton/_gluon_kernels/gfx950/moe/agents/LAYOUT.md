@@ -159,12 +159,19 @@ directly using `scale_hbm_offset_layout`:
   64 contiguous dwords = 256 B per wave load).
 - **Shuffled, unpacked `u8`**: `_layout.py` copies `scale_slot_fragment_layout` and hoists
   `[16, 0]` and `[0, 4]` (whichever are present in `reg_bases`) to `reg_bases[:2]` so
-  intra-dword bytes coalesce into vector loads, then `gl.convert_layout`s back:
+  intra-dword bytes coalesce into vector loads. Fragments keep the hoisted order
+  (`scale_reg_fragment_layout`) through `_scale_fragments` and the register ring
+  (`_pipeline.py::_init_ring`), and `gl.convert_layout` runs at the MFMA consumer
+  (`_mfma.py::_dot`, guarded by `scale_reg_needs_convert`) so the producer does not drain
+  `vmcnt` right after `buffer_load`:
   - `reg_bases[:2] == [[16, 0], [0, 4]]` -> `scale_reg_load_contiguity == 4` (`buffer_load_dword`).
   - `reg_bases[:1] == [[16, 0]]` -> `scale_reg_load_contiguity == 2`.
   - `[16, 0]` absent from `reg_bases` (e.g. `tiles_per_warp == 1` puts `[16, 0]` in
     `warp_bases`, splitting a dword's row halves across warps) -> bytes `0` and `2` are
     2 B apart -> `scale_reg_load_contiguity == 1` (single-byte loads).
+  - When `BLOCK_K == 128` (`scale_block_k == 4`), slicing `[nonk, 8]` to `[nonk, 4]` drops
+    `[0, 4]`, so `scale_reg_fragment_layout == fragment_layout` and
+    `scale_reg_needs_convert` is `False` (no consumer conversion emitted).
 
 ### Packed `i32` scales and byte selectors (`_packed_scale.py`)
 

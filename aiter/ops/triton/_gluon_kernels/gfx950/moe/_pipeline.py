@@ -242,6 +242,11 @@ def _init_ring(pc, component):
             if is_scale
             else pc.func_cfg.operand_storage_ty(op)
         )
+        ring_layout: gl.constexpr = (
+            layout.scale_reg_fragment_layout(op)
+            if is_scale
+            else layout.fragment_layout(op, False)
+        )
         for _ in gl.static_range(
             sched.num_buffers(component)
             * layout.num_slots(op)
@@ -251,7 +256,7 @@ def _init_ring(pc, component):
                 gl.zeros(
                     layout.fragment_shape_slot(op, is_scale),
                     ty,
-                    layout.fragment_layout(op, is_scale),
+                    ring_layout,
                 ),
             )
     return ring
