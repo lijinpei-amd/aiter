@@ -56,6 +56,7 @@ class _Config(_ScheduleConfig):
         middle=False,
         unroll=3,
         unroll_epilogue=True,
+        static_k_tail=False,
         soff=False,
         scale_steps=None,
         slots_per_scale_slot=(1, 1),
@@ -77,6 +78,7 @@ class _Config(_ScheduleConfig):
         self.read_mask = read_mask
         self.K_UNROLL = unroll
         self.UNROLL_EPILOGUE = unroll_epilogue
+        self.STATIC_K_TAIL = static_k_tail
         self.SOFF_UNROLL = soff
         self.SCHED_MODE = 0
         self.SLOT_M = self.SLOT_N = 1
@@ -687,6 +689,32 @@ def test_emitted_unified_pipeline_all_reachable_remainders(
         _execute(tc, num_k, monkeypatch)
     # Re-enter the same static register-ring mapping from another runtime loop body.
     _execute(tc, first + 2 * unroll, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "scheme", list(WaitCommitScheme), ids=lambda scheme: scheme.name
+)
+@pytest.mark.parametrize(
+    "depths,register_mask,options",
+    [
+        ((2, 1, 2, 1), 0, {"scales": False, "unroll": 2}),
+        ((3, 3, 3, 3), 0, {}),
+        ((3, 3, 3, 3), 1, {}),
+        ((3, 3, 3, 3), 15, {"read_mask": 15}),
+        ((5, 2, 2, 3), 15, {"middle": True, "soff": True}),
+        ((3, 3, 3, 3), 6, {"packed": True, "soff": True}),
+    ],
+)
+def test_static_k_tail_runs_each_reachable_remainder(
+    scheme, depths, register_mask, options, monkeypatch
+):
+    """Without remainder guards, each static K still runs every K tile in order."""
+    tc = _Config(scheme, depths, register_mask, static_k_tail=True, **options)
+    _, _, unroll = tc.sizing()
+    quantum = math.lcm(*tc.scale_steps)
+    first = math.ceil(tc.minimum_num_k() / quantum) * quantum
+    for num_k in range(first, first + math.lcm(quantum, unroll), quantum):
+        _execute(tc, num_k, monkeypatch)
 
 
 @pytest.mark.parametrize(

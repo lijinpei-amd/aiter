@@ -470,6 +470,10 @@ class TuningSpec(NamedTuple):
     #: Read operand A's payload from a 16x16 B preshuffled tensor in padded
     #: ``pid_m * BLOCK_M`` block space (sorted rows, no gather).
     A_PAYLOAD_SORTED_PRESHUFFLED: bool = False
+    #: Emit only the remainder steps that the static K runs, with no runtime guard.
+    #: The host passes ``NUM_K == K // BLOCK_K``, so the count is static. The binary
+    #: then runs only that ``NUM_K``: a smaller runtime ``NUM_K`` gives wrong results.
+    STATIC_K_TAIL: bool = False
 
 
 class ActivationSpec(NamedTuple):

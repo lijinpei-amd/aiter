@@ -728,6 +728,13 @@ class Schedule:
         return tile if pane_index is None else pane_waits[pane_index]
 
     @gluon.constexpr_function
+    def remainder_count(self):
+        # Remainder steps that run for the static K, after the whole unrolled bodies.
+        return (self.num_k.value - self.depth.value - self.peeled.value) % (
+            self.unroll.value
+        )
+
+    @gluon.constexpr_function
     def epilogue_wait(self):
         return 0 if self.epilogue_groups.value > 0 else None
 

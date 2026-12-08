@@ -128,3 +128,36 @@ def test_same_compiled_entry_honors_runtime_num_k(gated, depth, dtype, monkeypat
         previous[num_k] = case.output.view(torch.int32).clone()
         assert compiled.function == function
         assert conf._cval(launch_args[cfg_k_arg]) == case.k
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["gemm2", "gemm1"])
+@pytest.mark.parametrize("depth", [2, 3])
+@pytest.mark.parametrize("k", [2048, 2112, 2176])
+def test_static_k_tail_matches_guarded_remainder(gated, depth, k, monkeypatch):
+    """At the host's NUM_K, STATIC_K_TAIL gives the bits of the guarded remainder."""
+    if get_arch() != "gfx950":
+        pytest.skip("Gluon MoE kernels are gfx950 only.")
+    for name in os.environ:
+        if name.startswith("AITER_TRITON_MOE_GLUON_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_B_PRESHUFFLED", "1")
+    # BLOCK_K 64 gives 32, 33 and 34 K tiles, so the static remainder counts differ.
+    case = _build_register_case("bf16", m=257, n=512, k=k, experts=4, topk=2)
+    if not gated:
+        case.output = torch.empty_like(case.raw).unsqueeze(0)
+    config = dict(
+        _register_config("bf16"),
+        NUM_LDS_BUFFER=0,
+        A_NUM_BUFFER=depth,
+        B_NUM_BUFFER=depth,
+        A_SCALE_NUM_BUFFER=depth,
+        B_SCALE_NUM_BUFFER=depth,
+    )
+    outputs = []
+    for static_k_tail in (False, True):
+        case.output.fill_(float("nan"))
+        _launch_register_case(
+            case, dict(config, STATIC_K_TAIL=static_k_tail), swiglu=gated, split=gated
+        )
+        outputs.append(case.output.view(torch.int32).clone())
+    assert torch.equal(outputs[0], outputs[1])

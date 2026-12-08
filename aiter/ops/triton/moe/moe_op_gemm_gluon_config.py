@@ -722,6 +722,7 @@ def get_gluon_config_uncached(
                 "AITER_TRITON_MOE_GLUON_SCHED_MODE", int(SchedMode.NONE)
             ),
             "SOFF_UNROLL": bool(_env_int("AITER_TRITON_MOE_GLUON_SOFF_UNROLL", 0)),
+            "STATIC_K_TAIL": bool(_env_int("AITER_TRITON_MOE_GLUON_STATIC_K_TAIL", 0)),
             "SCALE_FILL_MID": bool(
                 _env_int("AITER_TRITON_MOE_GLUON_SCALE_FILL_MID", 0)
             ),
@@ -813,6 +814,7 @@ _FAMILY_ENV = {
             "K_UNROLL",
             "SCHED_MODE",
             "SOFF_UNROLL",
+            "STATIC_K_TAIL",
             "TILE_SCHED",
             "VGPR_PREFETCH_K",
             "WAIT_COMMIT_SCHEME",

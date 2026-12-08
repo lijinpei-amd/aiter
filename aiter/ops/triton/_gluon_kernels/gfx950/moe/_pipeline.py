@@ -700,7 +700,20 @@ def _run_buffered_pipeline(pc, ptrs, NUM_K):
                 peeled + base + u,
                 sched.loop_step(u),
             )
-    if require_constexpr(sched.static_remainder):
+    if require_constexpr(sched.static_remainder and pc.tuning_cfg.STATIC_K_TAIL):
+        # The host passes NUM_K == sched.num_k, so the remainder count is static. With
+        # no runtime guard there is no CFG join, and a register ring's rotation stays
+        # a renaming: no PHI copies that wait on the ring's in-flight loads.
+        for u in gl.static_range(sched.remainder_count()):
+            ptrs, buffers, regs = _step(
+                pc,
+                ptrs,
+                buffers,
+                regs,
+                peeled + unroll_end + u,
+                sched.remainder_step(u),
+            )
+    elif require_constexpr(sched.static_remainder):
         for u in gl.static_range(unroll - 1):
             if unroll_end + u < remaining:
                 ptrs, buffers, regs = _step(
