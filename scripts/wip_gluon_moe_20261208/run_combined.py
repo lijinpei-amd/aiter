@@ -245,13 +245,19 @@ def main():
 
         amd_tc.HIPBackend.make_llir = patched_make_llir
 
+    from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
+        _moe_gluon_gemm1,
+        _moe_gluon_gemm2,
+    )
     from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
         ActivationSpec,
         EpilogueMode,
     )
     from aiter.ops.triton.moe.moe_op_gemm_gluon import (
+        _a_sort_requested,
         _launch_spec,
         _preshuffled_b,
+        _sorted_shuffle_a_scales,
         moe_gemm_gluon,
     )
     from aiter.ops.triton.moe.moe_op_gemm_gluon_config import (
@@ -325,109 +331,108 @@ def main():
     )
     gu_split = is_g1 and (cfg["BLOCK_N"] // cfg["SLOT_N"]) >= 2
 
+    # Pre-prepare sorted-shuffled A scales and preshuffled B weights ONCE outside
+    # timing so S0..S4 (non-persistent) and S5/S5b (OptA1 persistent) execute the
+    # exact same kernel config and zero auxiliary kernels run inside the timed window.
+    a_scales, a_shuffled = xs, False
+    a_scale_stride_m, a_scale_stride_k = xs.stride(0), xs.stride(1)
+    if _a_sort_requested(cfg, is_g1, g_indx):
+        shuffled_a = _sorted_shuffle_a_scales(xs, rdata, g_indx, K, cfg)
+        if shuffled_a is not None:
+            a_scales, a_shuffled = shuffled_a, True
+            a_scale_stride_m, a_scale_stride_k = 0, 32
+
+    cfg_eff = dict(
+        cfg,
+        A_SCALE_SORTED_SHUFFLED=a_shuffled,
+        B_SCALE_SHUFFLED=True,
+        HALF_M_TILE=False,
+    )
+    w_payload = w
+    if not cfg_eff.get("ALLOW_B_VIA_LDS", True):
+        shuf_b = _preshuffled_b(w, cfg_eff, N, K, dq_b)
+        assert shuf_b is not None
+        w_payload = shuf_b
+        cfg_eff["B_PRESHUFFLED"] = True
+
+    act = ActivationSpec(1.0, None, False) if is_g1 else None
+    grid_n, constexpr_args, num_warps, waves_per_eu, eff_cfg, _tc, _half_tc = (
+        _launch_spec(
+            bm,
+            N,
+            K,
+            dq_a,
+            dq_b,
+            small_grid,
+            False,
+            gammas is not None,
+            g_indx is not None,
+            False,
+            act,
+            None,
+            _cfg_key(cfg_eff),
+            gu_split,
+            int(EpilogueMode.DEFAULT),
+            False,
+            multi_block,
+            False,
+            False,
+            swizzle == "CDNA4_SCALE",
+            many_blocks=many_blocks,
+        )
+    )
+    assert _half_tc is None and len(constexpr_args) == 4, (
+        f"Unexpected constexpr_args len={len(constexpr_args)}, _half_tc={_half_tc}"
+    )
+    b_scales = ws.transpose(-1, -2)
+    expt_data = rdata.expt_data
+    num_k = K // int(eff_cfg["BLOCK_K"])
+    common_args = (
+        x,
+        a_scales,
+        x.stride(0),
+        a_scale_stride_m,
+        w_payload,
+        b_scales,
+        w_payload.stride(0),
+        w.stride(2),
+        b_scales.stride(0),
+        y,
+        None,
+        y.stride(1),
+        0,
+        0,
+        expt_data.block_pid_map,
+        expt_data.hist,
+        expt_data.token_offs_raw,
+        expt_data.token_offs_pad[-1],
+        g_indx,
+        gammas,
+        None,
+        0,
+        None,
+        grid_m,
+        grid_n,
+        num_k,
+        a_scale_stride_k,
+        w.stride(1),
+        b_scales.stride(b_scales.ndim - 1),
+        32,
+        y.stride(2),
+        rdata.n_expts_act,
+    )
+
     if not st["persist"]:
+        kernel = _moe_gluon_gemm1 if is_g1 else _moe_gluon_gemm2
+        kargs = (*common_args, *constexpr_args)
+        grid_x = grid_m * grid_n
 
         def run():
-            moe_gemm_gluon(
-                y,
-                x,
-                w,
-                xs,
-                ws,
-                None,
-                gammas,
-                rdata,
-                g_indx,
-                None,
-                N,
-                K,
-                is_g1,
-                1.0,
-                None,
-                False,
-                gate_up_split=gu_split,
-                swizzle_mx_scale=swizzle,
-            )
+            kernel[(grid_x,)](*kargs, num_warps=num_warps, waves_per_eu=waves_per_eu)
 
     else:
-        cfg_p = dict(
-            cfg, A_SCALE_SORTED_SHUFFLED=False, B_SCALE_SHUFFLED=True, HALF_M_TILE=False
-        )
-        w_payload = w
-        if not cfg_p.get("ALLOW_B_VIA_LDS", True):
-            shuf_b = _preshuffled_b(w, cfg_p, N, K, dq_b)
-            assert shuf_b is not None
-            w_payload = shuf_b
-            cfg_p["B_PRESHUFFLED"] = True
-
-        act = ActivationSpec(1.0, None, False) if is_g1 else None
-        grid_n, constexpr_args, num_warps, waves_per_eu, eff_cfg, _tc, _half_tc = (
-            _launch_spec(
-                bm,
-                N,
-                K,
-                dq_a,
-                dq_b,
-                small_grid,
-                False,
-                gammas is not None,
-                g_indx is not None,
-                False,
-                act,
-                None,
-                _cfg_key(cfg_p),
-                gu_split,
-                int(EpilogueMode.DEFAULT),
-                False,
-                multi_block,
-                False,
-                False,
-                swizzle == "CDNA4_SCALE",
-                many_blocks=many_blocks,
-            )
-        )
-        assert _half_tc is None
-        b_scales = ws.transpose(-1, -2)
-        expt_data = rdata.expt_data
-        num_k = K // int(eff_cfg["BLOCK_K"])
         pers_kernel = _moe_gluon_gemm1_opta1 if is_g1 else _moe_gluon_gemm2_opta1
-        opta1_constexpr = constexpr_args[:-1]
-        kargs = (
-            x,
-            xs,
-            x.stride(0),
-            xs.stride(0),
-            w_payload,
-            b_scales,
-            w_payload.stride(0),
-            w.stride(2),
-            b_scales.stride(0),
-            y,
-            None,
-            y.stride(1),
-            0,
-            0,
-            expt_data.block_pid_map,
-            expt_data.hist,
-            expt_data.token_offs_raw,
-            expt_data.token_offs_pad[-1],
-            g_indx,
-            gammas,
-            None,
-            0,
-            None,
-            grid_m,
-            grid_n,
-            num_k,
-            xs.stride(1),
-            w.stride(1),
-            b_scales.stride(b_scales.ndim - 1),
-            32,
-            y.stride(2),
-            rdata.n_expts_act,
-            *opta1_constexpr,
-            256,
-        )
+        kargs = (*common_args, *constexpr_args, 256)
 
         def run():
             pers_kernel[(256,)](*kargs, num_warps=num_warps, waves_per_eu=waves_per_eu)
@@ -443,6 +448,33 @@ def main():
     torch.cuda.synchronize()
 
     if args.y_path:
+        # Sanity-check direct S0 launch matches public moe_gemm_gluon bit-for-bit.
+        y_pub = torch.zeros_like(y)
+        moe_gemm_gluon(
+            y_pub,
+            x,
+            w,
+            xs,
+            ws,
+            None,
+            gammas,
+            rdata,
+            g_indx,
+            None,
+            N,
+            K,
+            is_g1,
+            1.0,
+            None,
+            False,
+            gate_up_split=gu_split,
+            swizzle_mx_scale=swizzle,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(y, y_pub), (
+            f"Direct S0 launch differs from moe_gemm_gluon: "
+            f"max_err={(y.float() - y_pub.float()).abs().max().item()}"
+        )
         torch.save(y.cpu(), args.y_path)
 
     exact = True
@@ -454,7 +486,7 @@ def main():
         exact = bool(torch.equal(y.cpu(), ref))
         assert exact, f"BIT-EXACT MISMATCH for {args.case}/{args.step}: max_err={max_err}"
 
-    for _ in range(5):
+    for _ in range(15):
         run()
     torch.cuda.synchronize()
 
@@ -471,18 +503,20 @@ def main():
     warm_med = warm[len(warm) // 2]
     warm_p25 = warm[len(warm) // 4]
 
-    flush_buf = torch.empty((128 * 1024 * 1024,), dtype=torch.int32, device=device)
-    cold = []
-    for _ in range(7):
-        flush_buf.zero_()
-        s = torch.cuda.Event(enable_timing=True)
-        e = torch.cuda.Event(enable_timing=True)
-        s.record()
+    flush_buf = torch.empty((192 * 1024 * 1024,), dtype=torch.int32, device=device)  # 768 MiB
+    cold_reps = 15
+    for _ in range(5):
+        flush_buf.fill_(0)
         run()
-        e.record()
-        torch.cuda.synchronize()
-        cold.append(s.elapsed_time(e) * 1e3)
-    cold.sort()
+    c_s = [torch.cuda.Event(enable_timing=True) for _ in range(cold_reps)]
+    c_e = [torch.cuda.Event(enable_timing=True) for _ in range(cold_reps)]
+    for i in range(cold_reps):
+        flush_buf.fill_(0)
+        c_s[i].record()
+        run()
+        c_e[i].record()
+    torch.cuda.synchronize()
+    cold = sorted(s.elapsed_time(e) * 1e3 for s, e in zip(c_s, c_e))
     cold_med = cold[len(cold) // 2]
 
     rec = {
