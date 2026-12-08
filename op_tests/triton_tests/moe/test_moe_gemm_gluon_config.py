@@ -2446,3 +2446,28 @@ def test_host_launch_args_align_with_entry_signature(config, apply_swiglu, monke
     assert conf._cval(named["CFG_K"]) == k
     assert conf._cval(named["CFG_FUNC"]).token_dtype_quant == int(DtypeQuant.MXFP4)
     assert conf._cval(named["CFG_TUNING"]).BLOCK_M == 128
+
+
+@pytest.mark.parametrize("coexec", [False, True])
+@pytest.mark.parametrize("l1_hazard", [False, True])
+def test_llvm_opt_ins_reach_only_the_compile_options_they_set(coexec, l1_hazard):
+    options = host._llvm_compile_options(coexec, l1_hazard, "", "")
+    assert options.get("llvm_fn_attrs", "") == (
+        "amdgpu-sched-strategy=coexec" if coexec else ""
+    )
+    assert options.get("llvm_cl_opts", "") == ("amdgpu-l1-hazard" if l1_hazard else "")
+    # No knob, no keyword: a Triton without the option must still take the launch.
+    assert set(options) <= {"llvm_fn_attrs", "llvm_cl_opts"}
+    if not coexec and not l1_hazard:
+        assert options == {}
+
+
+def test_llvm_opt_ins_come_before_the_explicit_options():
+    options = host._llvm_compile_options(
+        True, True, "amdgpu-sched-strategy=max-ilp", "amdgpu-l1-bytes=8"
+    )
+    # Triton applies the entries in order, so the explicit one wins on a clash.
+    assert options == {
+        "llvm_fn_attrs": "amdgpu-sched-strategy=coexec,amdgpu-sched-strategy=max-ilp",
+        "llvm_cl_opts": "amdgpu-l1-hazard,amdgpu-l1-bytes=8",
+    }

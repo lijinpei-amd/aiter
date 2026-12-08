@@ -1473,12 +1473,44 @@ _LLVM_FN_ATTRS = os.environ.get("AITER_TRITON_MOE_GLUON_LLVM_FN_ATTRS", "")
 #:     AITER_TRITON_MOE_GLUON_LLVM_CL_OPTS=amdgpu-ds-read-agpr,amdgpu-mfma-tied-cd
 _LLVM_CL_OPTS = os.environ.get("AITER_TRITON_MOE_GLUON_LLVM_CL_OPTS", "")
 
-# Only the options that are set: a Triton without one of them rejects the keyword.
-_LLVM_COMPILE_OPTIONS = {
-    key: value
-    for key, value in (("llvm_fn_attrs", _LLVM_FN_ATTRS), ("llvm_cl_opts", _LLVM_CL_OPTS))
-    if value
-}
+#: Opt in to LLVM's MFMA co-execution machine scheduler for the Gluon MoE kernels
+#: only, through the ``amdgpu-sched-strategy=coexec`` function attribute. Unlike
+#: ``TRITON_HIP_USE_COEXEC_SCHEDULER``, it changes no other kernel in the process and
+#: has no warp-count limit. Off by default.
+_COEXEC = bool(_env_int("AITER_TRITON_MOE_GLUON_COEXEC", 0))
+
+#: Opt in to the L1 data cache capacity hazard recognizer (``amdgpu-l1-hazard``) of a
+#: code generator built from an LLVM that has it. Triton ignores an LLVM option that
+#: the code generator does not know, so stock LLVM compiles the same code. Off by
+#: default.
+_L1_HAZARD = bool(_env_int("AITER_TRITON_MOE_GLUON_L1_HAZARD", 0))
+
+
+def _llvm_compile_options(
+    coexec: bool, l1_hazard: bool, fn_attrs: str, cl_opts: str
+) -> dict:
+    """The Triton compile options that carry the LLVM opt-ins.
+
+    The knobs come first, so an explicit ``fn_attrs`` or ``cl_opts`` entry with the
+    same name overrides them. Only the options that are set are returned: a Triton
+    without one of them rejects the keyword.
+    """
+    fn_attrs = ",".join(
+        o for o in ("amdgpu-sched-strategy=coexec" if coexec else "", fn_attrs) if o
+    )
+    cl_opts = ",".join(
+        o for o in ("amdgpu-l1-hazard" if l1_hazard else "", cl_opts) if o
+    )
+    return {
+        key: value
+        for key, value in (("llvm_fn_attrs", fn_attrs), ("llvm_cl_opts", cl_opts))
+        if value
+    }
+
+
+_LLVM_COMPILE_OPTIONS = _llvm_compile_options(
+    _COEXEC, _L1_HAZARD, _LLVM_FN_ATTRS, _LLVM_CL_OPTS
+)
 
 
 def try_gluon_grouped_gemm(
