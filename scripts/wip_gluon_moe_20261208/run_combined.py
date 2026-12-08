@@ -28,6 +28,15 @@ CASES = {
     "G1_a4w4": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=4096),
     "G2_a4w4": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=8, N=7168, K=2048),
     "G2_a8w4": dict(stage=2, dt="a8w4", bm=128, E=8, bpe=8, N=7168, K=2048),
+    # Large K at BM=128 (K-serpentine regime: wA + wB > 4 MiB per XCD).
+    "G2_a4w4_k4096": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=8, N=7168, K=4096),
+    # Uneven wave tails: 1568 (bpe7) and 1120 (bpe5) CTAs on 256 CUs.
+    "G2_a4w4_bpe7": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=7, N=7168, K=2048),
+    "G2_a4w4_bpe5": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=5, N=7168, K=2048),
+    # GEMM1 static-K-tail spread: remainder count 0 (K7168) and 1 (K2048), and BM=128.
+    "G1_a4w4_k7168": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=7168),
+    "G1_a4w4_k2048": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=2048),
+    "G1_a4w4_bm128": dict(stage=1, dt="a4w4", bm=128, E=8, bpe=8, N=4096, K=4096),
 }
 
 DEFAULT_REBUILT_LLVM = os.environ.get(
@@ -233,6 +242,13 @@ def main():
     ap.add_argument("--ref-y-path", default="")
     ap.add_argument("--json-out", default="")
     ap.add_argument("--reps", type=int, default=40)
+    ap.add_argument(
+        "--prof-b2b",
+        type=int,
+        default=0,
+        help="pmc/att: after the 3 synced launches, run N more back to back "
+        "(no host sync), as in the warm bench",
+    )
     ap.add_argument(
         "--wiring",
         choices=("env", "patch"),
@@ -555,12 +571,37 @@ def main():
                 **_LLVM_COMPILE_OPTIONS,
             )
         print("ASM", json.dumps(analyze_cached_asm(args.cache_dir)))
+        from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+        from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+
+        sch = Schedule(_tc, KernelLayout(_tc), K)
+        print(
+            "SCHED",
+            json.dumps(
+                {
+                    k: getattr(sch, k).value
+                    for k in (
+                        "num_k",
+                        "depth",
+                        "unroll",
+                        "peeled",
+                        "buffer_period",
+                        "reg_buffer_period",
+                        "static_remainder",
+                        "static_drain",
+                    )
+                }
+            ),
+        )
         return
 
     if args.mode in ("pmc", "att"):
         for _ in range(3):
             run()
             torch.cuda.synchronize()
+        for _ in range(args.prof_b2b):
+            run()
+        torch.cuda.synchronize()
         return
 
     y.zero_()
