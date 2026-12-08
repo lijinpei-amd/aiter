@@ -25,18 +25,19 @@ for p in (str(REPO), str(HERE)):
 
 CASES = {
     # All three have M = 8192 (T=1024, topk=8), E=8, many_blocks=True.
-    "G1_a4w4": dict(stage=1, dt="a4w4", bm=64,  E=8, bpe=16, N=4096, K=4096),
-    "G2_a4w4": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=8,  N=7168, K=2048),
-    "G2_a8w4": dict(stage=2, dt="a8w4", bm=128, E=8, bpe=8,  N=7168, K=2048),
+    "G1_a4w4": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=4096),
+    "G2_a4w4": dict(stage=2, dt="a4w4", bm=128, E=8, bpe=8, N=7168, K=2048),
+    "G2_a8w4": dict(stage=2, dt="a8w4", bm=128, E=8, bpe=8, N=7168, K=2048),
 }
 
 DEFAULT_REBUILT_LLVM = os.environ.get(
     "REBUILT_LLVM",
     os.path.expanduser(
-        "~/.local/share/plumbcompiler/l1-hazard-coexec/amd-codegen-build/libtriton_amd_codegen.so"
+        "~/.local/share/plumbcompiler/l1-hazard-coexec-main/amd-codegen-build/libtriton_amd_codegen.so"
     ),
 )
-L1_FLAGS = "amdgpu-l1-hazard,amdgpu-l1-bytes=16,amdgpu-l1-speed=5/4"
+# LLVM e0718cb1affa calibrates the gfx950 L1 defaults, so the bare flag is enough.
+L1_FLAGS = os.environ.get("L1_FLAGS", "amdgpu-l1-hazard")
 
 # Incremental ablation ladder:
 #   S0:  Stock LLVM, pre-patch config (G1: .cg + XCD_GROUP_M GM=4; G2: bm128_multi + XCD_GROUP_M GM=8)
@@ -47,13 +48,69 @@ L1_FLAGS = "amdgpu-l1-hazard,amdgpu-l1-bytes=16,amdgpu-l1-speed=5/4"
 #   S5:  S4 + OptA1 persistent (with XCD_EXPERT_NMAJOR + noalias IR hook)
 #   S5b: S3 + OptA1 persistent (DS_READ_IN_MFMA=0, with XCD_EXPERT_NMAJOR + noalias IR hook)
 STEPS = {
-    "S0_stock_base":  dict(llvm="stock",   coexec=False, l1=False, cg_fix=False, xcd_nmajor=False, ds15=False, persist=False),
-    "S1_cg_fix":      dict(llvm="stock",   coexec=False, l1=False, cg_fix=True,  xcd_nmajor=False, ds15=False, persist=False),
-    "S2_cg_xcd":      dict(llvm="stock",   coexec=False, l1=False, cg_fix=True,  xcd_nmajor=True,  ds15=False, persist=False),
-    "S3_llvm_coexec": dict(llvm="rebuilt", coexec=True,  l1=True,  cg_fix=True,  xcd_nmajor=True,  ds15=False, persist=False),
-    "S4_add_ds15":    dict(llvm="rebuilt", coexec=True,  l1=True,  cg_fix=True,  xcd_nmajor=True,  ds15=True,  persist=False),
-    "S5_full_opta1":  dict(llvm="rebuilt", coexec=True,  l1=True,  cg_fix=True,  xcd_nmajor=True,  ds15=True,  persist=True),
-    "S5b_opta1_ds0":  dict(llvm="rebuilt", coexec=True,  l1=True,  cg_fix=True,  xcd_nmajor=True,  ds15=False, persist=True),
+    "S0_stock_base": dict(
+        llvm="stock",
+        coexec=False,
+        l1=False,
+        cg_fix=False,
+        xcd_nmajor=False,
+        ds15=False,
+        persist=False,
+    ),
+    "S1_cg_fix": dict(
+        llvm="stock",
+        coexec=False,
+        l1=False,
+        cg_fix=True,
+        xcd_nmajor=False,
+        ds15=False,
+        persist=False,
+    ),
+    "S2_cg_xcd": dict(
+        llvm="stock",
+        coexec=False,
+        l1=False,
+        cg_fix=True,
+        xcd_nmajor=True,
+        ds15=False,
+        persist=False,
+    ),
+    "S3_llvm_coexec": dict(
+        llvm="rebuilt",
+        coexec=True,
+        l1=True,
+        cg_fix=True,
+        xcd_nmajor=True,
+        ds15=False,
+        persist=False,
+    ),
+    "S4_add_ds15": dict(
+        llvm="rebuilt",
+        coexec=True,
+        l1=True,
+        cg_fix=True,
+        xcd_nmajor=True,
+        ds15=True,
+        persist=False,
+    ),
+    "S5_full_opta1": dict(
+        llvm="rebuilt",
+        coexec=True,
+        l1=True,
+        cg_fix=True,
+        xcd_nmajor=True,
+        ds15=True,
+        persist=True,
+    ),
+    "S5b_opta1_ds0": dict(
+        llvm="rebuilt",
+        coexec=True,
+        l1=True,
+        cg_fix=True,
+        xcd_nmajor=True,
+        ds15=False,
+        persist=True,
+    ),
 }
 
 
@@ -82,9 +139,7 @@ def analyze_cached_asm(cache_dir: str):
         if ln.strip().startswith("buffer_load_") and (" sc0" in ln or " nt" in ln)
     )
     bs_nt = sum(
-        1
-        for ln in lines
-        if ln.strip().startswith("buffer_store_") and " nt" in ln
+        1 for ln in lines if ln.strip().startswith("buffer_store_") and " nt" in ln
     )
 
     from bench_helpers import find_kloop_ranges
@@ -169,13 +224,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", choices=tuple(CASES.keys()), required=True)
     ap.add_argument("--step", choices=tuple(STEPS.keys()), required=True)
-    ap.add_argument("--mode", choices=("bench", "pmc", "att"), default="bench")
+    ap.add_argument(
+        "--mode", choices=("bench", "pmc", "att", "compile"), default="bench"
+    )
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--rebuilt-llvm", default=DEFAULT_REBUILT_LLVM)
     ap.add_argument("--y-path", default="")
     ap.add_argument("--ref-y-path", default="")
     ap.add_argument("--json-out", default="")
     ap.add_argument("--reps", type=int, default=40)
+    ap.add_argument(
+        "--wiring",
+        choices=("env", "patch"),
+        default="env",
+        help="env: AITER_TRITON_MOE_GLUON_{COEXEC,L1_HAZARD} through llvm_fn_attrs/"
+        "llvm_cl_opts; patch: legacy global knob + get_llvm_flags monkeypatch",
+    )
+    ap.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="extra KEY=VALUE env set after the step's own env (kernel knobs)",
+    )
     args = ap.parse_args()
 
     sp = CASES[args.case]
@@ -184,11 +254,15 @@ def main():
 
     # 1. Configure compiler environment BEFORE importing triton / aiter
     if st["llvm"] == "rebuilt":
-        assert os.path.exists(args.rebuilt_llvm), f"Missing rebuilt LLVM codegen lib: {args.rebuilt_llvm}"
+        assert os.path.exists(
+            args.rebuilt_llvm
+        ), f"Missing rebuilt LLVM codegen lib: {args.rebuilt_llvm}"
         os.environ["TRITON_AMD_CODEGEN_PATH"] = args.rebuilt_llvm
     else:
         os.environ.pop("TRITON_AMD_CODEGEN_PATH", None)
-    os.environ["TRITON_HIP_USE_COEXEC_SCHEDULER"] = "1" if st["coexec"] else "0"
+    os.environ["TRITON_HIP_USE_COEXEC_SCHEDULER"] = (
+        "1" if st["coexec"] and args.wiring == "patch" else "0"
+    )
     os.environ["TRITON_CACHE_DIR"] = args.cache_dir
     os.makedirs(args.cache_dir, exist_ok=True)
 
@@ -208,6 +282,21 @@ def main():
         os.environ["AITER_TRITON_MOE_GLUON_TILE_SCHED"] = "2"
         os.environ["AITER_TRITON_MOE_GLUON_GROUP_M"] = "4" if is_g1 else "8"
 
+    if args.wiring == "env":
+        if st["coexec"]:
+            os.environ["AITER_TRITON_MOE_GLUON_COEXEC"] = "1"
+        if st["l1"]:
+            os.environ["AITER_TRITON_MOE_GLUON_L1_HAZARD"] = "1"
+            extra = ",".join(
+                f for f in L1_FLAGS.split(",") if f and f != "amdgpu-l1-hazard"
+            )
+            if extra:
+                os.environ["AITER_TRITON_MOE_GLUON_LLVM_CL_OPTS"] = extra
+
+    for kv in args.env:
+        k, v = kv.split("=", 1)
+        os.environ[k] = v
+
     import torch
     import triton
     import triton.backends.amd.compiler as amd_tc
@@ -215,7 +304,7 @@ def main():
     triton.knobs.cache.dir = args.cache_dir
 
     # 2. Install LLVM L1-hazard flags (WITHOUT leading '-') if requested
-    if st["l1"]:
+    if st["l1"] and args.wiring == "patch":
         extra_flags = [f.strip().lstrip("-") for f in L1_FLAGS.split(",") if f.strip()]
         orig_get_llvm_flags = amd_tc.get_llvm_flags
 
@@ -241,7 +330,9 @@ def main():
                     m.group(0),
                 )
 
-            return re.sub(r"define amdgpu_kernel void @[^\{]+", add_noalias, llir, count=1)
+            return re.sub(
+                r"define amdgpu_kernel void @[^\{]+", add_noalias, llir, count=1
+            )
 
         amd_tc.HIPBackend.make_llir = patched_make_llir
 
@@ -259,6 +350,7 @@ def main():
         _preshuffled_b,
         _sorted_shuffle_a_scales,
         moe_gemm_gluon,
+        _LLVM_COMPILE_OPTIONS,
     )
     from aiter.ops.triton.moe.moe_op_gemm_gluon_config import (
         _cfg_key,
@@ -291,9 +383,7 @@ def main():
         122, 130, (T if is_g1 else M, K // 32), dtype=torch.uint8, device=device
     )
     w = (
-        torch.randint(
-            0, 120, (E, N, w_k_storage), dtype=torch.uint8, device=device
-        )
+        torch.randint(0, 120, (E, N, w_k_storage), dtype=torch.uint8, device=device)
         .view(w_ty)
         .transpose(-1, -2)
     )
@@ -381,9 +471,9 @@ def main():
             many_blocks=many_blocks,
         )
     )
-    assert _half_tc is None and len(constexpr_args) == 4, (
-        f"Unexpected constexpr_args len={len(constexpr_args)}, _half_tc={_half_tc}"
-    )
+    assert (
+        _half_tc is None and len(constexpr_args) == 4
+    ), f"Unexpected constexpr_args len={len(constexpr_args)}, _half_tc={_half_tc}"
     b_scales = ws.transpose(-1, -2)
     expt_data = rdata.expt_data
     num_k = K // int(eff_cfg["BLOCK_K"])
@@ -428,14 +518,44 @@ def main():
         grid_x = grid_m * grid_n
 
         def run():
-            kernel[(grid_x,)](*kargs, num_warps=num_warps, waves_per_eu=waves_per_eu)
+            kernel[(grid_x,)](
+                *kargs,
+                num_warps=num_warps,
+                waves_per_eu=waves_per_eu,
+                **_LLVM_COMPILE_OPTIONS,
+            )
 
     else:
         pers_kernel = _moe_gluon_gemm1_opta1 if is_g1 else _moe_gluon_gemm2_opta1
         kargs = (*common_args, *constexpr_args, 256)
 
         def run():
-            pers_kernel[(256,)](*kargs, num_warps=num_warps, waves_per_eu=waves_per_eu)
+            pers_kernel[(256,)](
+                *kargs,
+                num_warps=num_warps,
+                waves_per_eu=waves_per_eu,
+                **_LLVM_COMPILE_OPTIONS,
+            )
+
+    if args.mode == "compile":
+        if not st["persist"]:
+            kernel.warmup(
+                *kargs,
+                grid=(grid_x,),
+                num_warps=num_warps,
+                waves_per_eu=waves_per_eu,
+                **_LLVM_COMPILE_OPTIONS,
+            )
+        else:
+            pers_kernel.warmup(
+                *kargs,
+                grid=(256,),
+                num_warps=num_warps,
+                waves_per_eu=waves_per_eu,
+                **_LLVM_COMPILE_OPTIONS,
+            )
+        print("ASM", json.dumps(analyze_cached_asm(args.cache_dir)))
+        return
 
     if args.mode in ("pmc", "att"):
         for _ in range(3):
@@ -484,7 +604,9 @@ def main():
         diff = (y.cpu().float() - ref.float()).abs()
         max_err = float(diff.max().item())
         exact = bool(torch.equal(y.cpu(), ref))
-        assert exact, f"BIT-EXACT MISMATCH for {args.case}/{args.step}: max_err={max_err}"
+        assert (
+            exact
+        ), f"BIT-EXACT MISMATCH for {args.case}/{args.step}: max_err={max_err}"
 
     for _ in range(15):
         run()
@@ -503,7 +625,9 @@ def main():
     warm_med = warm[len(warm) // 2]
     warm_p25 = warm[len(warm) // 4]
 
-    flush_buf = torch.empty((192 * 1024 * 1024,), dtype=torch.int32, device=device)  # 768 MiB
+    flush_buf = torch.empty(
+        (192 * 1024 * 1024,), dtype=torch.int32, device=device
+    )  # 768 MiB
     cold_reps = 15
     for _ in range(5):
         flush_buf.fill_(0)
