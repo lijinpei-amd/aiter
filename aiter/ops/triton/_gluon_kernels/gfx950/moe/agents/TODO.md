@@ -658,3 +658,74 @@ up to 2.34% slower in the others. The 2026-09-21 measurements of this tile with 
 patched llc report 480 registers and no spill, and the patched llc was not available.
 Repeat the A/B with it (`AITER_TRITON_MOE_GLUON_B_NUM_BUFFER=0` gives the old ring).
 If the ring of two is slower there, choose by toolchain or find a ring that fits both.
+
+## G2 block_m 128 result-store convoy under CoExec: measured, no change
+
+Priority: low. Found 2026-12-08 on `G2_a4w4` (block_m 128, E8, 8 M blocks per expert,
+N 7168, K 2048, `scripts/wip_gluon_moe_20261208/run_combined.py`).
+
+- With the CoExec scheduler, the serialized-dispatch PMC run is slow: 147.2 us
+  (289.0k cycles) against 96.6 us (198.6k) for stock LLVM. The warm and cold
+  benches do not show it: CoExec 118.6 / 120.3 us, stock 119.5 / 127.6 us.
+- Cause: CoExec puts all 16 `buffer_store ... sc0 nt` after the last MFMA. When all
+  256 CTAs start together, their stores arrive at the same time. The convoy goes
+  away when the clock throttles, so it depends on the run.
+- The result cache policy removes it: with `""` or `.cg` the PMC time is 112.7 us.
+  But the cold bench gets slower (120.3 -> 134-137 us), and `G2_a8w4` gets slower in
+  all three numbers. `.wt` gives 138.6 us PMC. So `.cs` stays.
+- Not the fix: stores interleaved with the drain MFMAs (forced in the kernel, the
+  same order the proposed LLVM change gives) left the synced-start kernel time at
+  139-140 us (CoExec alone: 135-146 us). The epilogue barriers cost about 700 of the
+  19k post-K-loop cycles.
+- A warp-local store layout (no LDS exchange between warps) was slower everywhere,
+  cold: `G2_a4w4` 121.2 -> 133.0 us, `G2_a8w4` 166.6 -> 174.7 us (stock LLVM),
+  `G1_a4w4` 165.1 -> 169.7 us. Removed.
+
+Revisit only if the convoy shows in a model trace. Then try a small start skew per CTA
+group, not a cache policy change.
+
+## K-serpentine for G2 block_m 128 at K >= 4096: measured, not done
+
+Priority: low. Proposal: reverse the K loop on alternate tile waves so that a wave
+starts on the K slices the previous wave read last (expected +1.3-1.8 pp L2 hit rate,
+-2 to -4 us).
+
+Measured 2026-12-08 on `G2_a4w4_k4096` (N 7168, K 4096): `SOFF_UNROLL` off costs
+nothing, so it does not block the change (warm 198.2 -> 199.2 us, cold 206.4 -> 205.5
+us, PMC 204.4 -> 200.9 us, L2 hit rate 85.0% both). Not done because:
+
+- A reversed K order changes the fp32 accumulation order. The output is then
+  bit-identical to the forward kernel only when every partial sum is exact in fp32.
+- The expected gain is 1-2%, and G2 K >= 4096 at block_m 128 is rare in the models.
+- Scale buffers with `R > 1` and the final MFMA's K-tile parity (`op_sel`) depend on
+  the K index. Only `BLOCK_K` 256 with `R == 1` can reverse without more changes.
+
+## Split-K or Stream-K for uneven G2 wave tails: measured, not done
+
+Priority: low. Measured 2026-12-08, `G2_a4w4` block_m 128, N 7168, K 2048, CoExec:
+
+| Blocks per expert | CTAs | Waves | Cold us | PMC us | PMC k-cycles |
+|---|---|---|---|---|---|
+| 8 | 1792 | 7.0 | 122.9 | 144.1 | 285.9 |
+| 7 | 1568 | 6.125 | 104.1 | 121.1 | 244.0 |
+| 5 | 1120 | 4.375 | 86.1 | 89.0 | 180.4 |
+
+The PMC cycles per wave are 40.8k, 39.8k and 41.2k: the partial waves cost their share.
+In the cold bench, 7 blocks per expert is below its share of 8 (104.1 < 107.5 us), and
+5 is at most 9.3 us above its share. A split pays for an fp32 partial tile (128 KiB
+per split tile), a second pass or a cross-CTA fixup, and loses bit-identity. Do it only
+for a model shape with a measured tail loss above 10%.
+
+## a8w4 block_m 128: scale packing at the K-loop exit
+
+Priority: low. ATT 2026-12-08, `G2_a8w4` (BLOCK_K 128, `K_UNROLL` 6, 16 K tiles),
+CoExec: the K-loop region is 17.5k cycles per wave against 13.8k of MFMA. The excess
+inside the 32-cycle MFMA windows is small: `buffer_load ... lds` then `s_mov m0` costs
+about 207 cycles per wave, VALU in a window about 237. The largest part, about 950
+cycles per wave, is a block of about 65 VALU and SALU instructions (A-scale
+`ds_read_u8` packing: `v_perm`, `v_lshl_or`, `v_bitop3`) at the loop exit and the
+remainder guards, with no MFMA to hide it. A CoExec window rule cannot move it. A
+per-window cap on DS and VALU was tried before and regressed (`lgkmcnt` waits split).
+Try instead: pack the scales of the first post-loop step inside the last loop step, or
+read A scales as packed words. `STATIC_K_TAIL` alone did not help here (cold 156.6 ->
+158.3 us, warm 164.4 -> 162.0 us).
