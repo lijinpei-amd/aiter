@@ -847,6 +847,20 @@ _GEMM1_ENV = {
     "result_cache_modifier": ("RESULT_CACHE_MODIFIER", "RESULT_MOD"),
 }
 
+#: The cache-policy and tile-schedule keys of a GEMM1 family ``bm<block_m>_many`` entry
+#: (:func:`_gemm1_many_entry`), with the AITER_TRITON_MOE_GLUON_ variables that set
+#: them in the ladder. Environment settings win over the entry.
+_GEMM1_MANY_ENV = {
+    key: _FAMILY_ENV[key]
+    for key in (
+        "expert_cache_modifier",
+        "expert_scale_cache_modifier",
+        "result_cache_modifier",
+        "TILE_SCHED",
+        "GROUP_M",
+    )
+}
+
 
 @cache
 def _gemm1_family_entry(block_m, dq_a, dq_b, half_block) -> tuple:
@@ -888,6 +902,31 @@ def _gemm1_tuned(block_m, dq_a, dq_b, half_block=False) -> dict:
     }
 
 
+@cache
+def _gemm1_many_entry(block_m, dq_a, dq_b) -> tuple:
+    """The :data:`_GEMM1_MANY_ENV` keys of the operands' GEMM1 family entry
+    ``bm<block_m>_many`` as sorted items (empty when there is none)."""
+    family = _GEMM1_FAMILIES.get((dq_a, dq_b))
+    if family is None:
+        return ()
+    table = get_moe_dispatch(family, get_arch(), "gluon")
+    entry = table.get(f"bm{block_m}_many", {})
+    unknown = set(entry) - set(_GEMM1_MANY_ENV)
+    assert not unknown, f"{family} bm{block_m}_many: keys {sorted(unknown)} not allowed"
+    return _cfg_key(entry)
+
+
+def _gemm1_many_tuned(block_m, dq_a, dq_b) -> dict:
+    """The cache-policy and tile-schedule keys of ``bm<block_m>_many``
+    (:func:`_gemm1_many_entry`) without the keys that the environment sets."""
+    prefix = "AITER_TRITON_MOE_GLUON_"
+    return {
+        key: value
+        for key, value in _gemm1_many_entry(block_m, dq_a, dq_b)
+        if not any(prefix + name in os.environ for name in _GEMM1_MANY_ENV[key])
+    }
+
+
 def _family_env_keys() -> tuple:
     """The :data:`_FAMILY_ENV` keys that the environment sets now, sorted."""
     prefix = "AITER_TRITON_MOE_GLUON_"
@@ -918,8 +957,11 @@ def _family_tuned(family, names: tuple) -> dict:
 
 
 def _gemm2_tile_names(block_m, grid) -> tuple:
-    """A GEMM2 family's entries for a launch of grid class ``grid`` ("small", "multi",
-    "half" or "any"): ``bm<block_m>_any``, overlaid by ``bm<block_m>_<grid>``."""
+    """A GEMM2 family's entries for a launch of grid class ``grid`` ("small", "many",
+    "multi", "half" or "any"): ``bm<block_m>_any``, overlaid by ``bm<block_m>_multi``
+    and ``bm<block_m>_many`` for ``"many"``, else ``bm<block_m>_<grid>``."""
+    if grid == "many":
+        return (f"bm{block_m}_any", f"bm{block_m}_multi", f"bm{block_m}_many")
     return (f"bm{block_m}_any", f"bm{block_m}_{grid}")
 
 
@@ -1090,14 +1132,18 @@ def _default_launch_config(
     direct_b=False,
     half_block=False,
     b_cdna4=False,
+    many_blocks=False,
 ):
     """Share automatic stage-specific geometry with the capability check.
 
     ``multi_block``: the experts average at least two M blocks (see the host's
-    ``_multi_block``). ``half_block``: they average at most half an M block (the
-    host's ``_half_block``); GEMM1 then also takes its family's ``bm<block_m>_half``
-    entry. With ``small_grid`` they pick GEMM2's grid class, "small", "multi", "half"
-    or "any", in this order.
+    ``_multi_block``). ``many_blocks``: they average more than four M blocks (the
+    host's ``_many_blocks``); GEMM1 then overlays ``bm<block_m>_many`` cache policies
+    and GEMM2 selects the ``"many"`` grid class (overlaying ``_multi`` then ``_many``).
+    ``half_block``: they average at most half an M block (the host's ``_half_block``);
+    GEMM1 then also takes its family's ``bm<block_m>_half`` entry. With ``small_grid``
+    they pick GEMM2's grid class, "small", "many", "multi", "half" or "any", in this
+    order.
 
     ``direct_b``: the launch must read the weights directly (see the host's
     ``_reads_b_directly``: graph capture, inference or padded weights). It then takes
@@ -1122,6 +1168,8 @@ def _default_launch_config(
         # Every override below needs apply_swiglu, so none applies to GEMM2.
         if small_grid:
             grid = "small"
+        elif many_blocks:
+            grid = "many"
         elif multi_block:
             grid = "multi"
         else:
@@ -1471,6 +1519,13 @@ def _default_launch_config(
                 "EXPERT_SCALE_CACHE_MODIFIER", ".cg", "EXPERT_SCALE_MOD"
             ),
         )
+    if apply_swiglu and many_blocks and not small_grid:
+        # High M-reuse (> 4 M blocks/expert, exceeding GROUP_M = 4): overlay the
+        # family's cache policies (caching B and B scales, streaming the result) on top
+        # of any tile and after the low-reuse MXFP8 scale `.cg` default above.
+        many = _gemm1_many_tuned(block_m, dq_a, dq_b)
+        if many:
+            c = dict(c, **many)
     return c
 
 

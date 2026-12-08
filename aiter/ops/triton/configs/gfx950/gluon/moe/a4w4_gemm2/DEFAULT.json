@@ -50,6 +50,13 @@
     "bm64_half_tile": {
         "WAVES_PER_EU": 1
     },
+    "bm64_many": {
+        "result_cache_modifier": ".cs",
+        "expert_cache_modifier": "",
+        "expert_scale_cache_modifier": "",
+        "TILE_SCHED": 3,
+        "GROUP_M": 16
+    },
     "bm128_any": {
         "BLOCK_N": 256,
         "BLOCK_K": 256,
@@ -94,5 +101,8 @@
         "result_cache_modifier": ".cs",
         "expert_cache_modifier": "",
         "expert_scale_cache_modifier": ""
+    },
+    "bm128_many": {
+        "TILE_SCHED": 3
     }
 }

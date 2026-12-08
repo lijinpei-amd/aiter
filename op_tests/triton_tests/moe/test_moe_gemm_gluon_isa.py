@@ -205,6 +205,21 @@ def test_gemm2_multi_block_cache_hints(device="cuda"):
     assert register_loads and not any(" nt" in line for line in register_loads)
 
 
+def test_gemm1_many_blocks_cache_hints(device="cuda"):
+    """GEMM1 whose experts average more than four M blocks: B and B-scale loads stay
+    cacheable (no ``sc0``/``nt``) and the result is stored non-temporally (``nt``)."""
+    # 1024 tokens x top-8 over 8 experts: 1024 rows, eight block_m 128 blocks each (> 4).
+    pgm, rdata = _compile(1024, 4096, 4096, 8, 8, True, "mxfp4", "mxfp4", device)
+    assert rdata.block_m == 128
+    amdgcn = pgm.asm["amdgcn"]
+    stores = re.findall(r"^\s*buffer_store_dword\S*[^\n]*", amdgcn, re.MULTILINE)
+    assert stores and all(" nt" in s for s in stores), "\n".join(stores[:4])
+    loads = re.findall(r"^\s*buffer_load_\S+[^\n]*", amdgcn, re.MULTILINE)
+    assert loads and not any(
+        " sc0" in line or " nt" in line for line in loads
+    ), "\n".join(line for line in loads if " sc0" in line or " nt" in line)[:400]
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     yield from clean_gluon_tuning_environment(monkeypatch)

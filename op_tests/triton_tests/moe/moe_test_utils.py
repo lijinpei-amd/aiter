@@ -98,6 +98,7 @@ def clear_gluon_config_caches():
         conf._family_launch_config,
         conf._gemm2_half_m_config,
         conf._gemm1_family_entry,
+        conf._gemm1_many_entry,
         conf._gemm1_half_m_config,
     ):
         cached.cache_clear()

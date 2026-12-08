@@ -9,7 +9,7 @@ import re
 import pytest
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant, TileSched
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -219,14 +219,16 @@ def test_gemm1_families_hold_tuning_values_only(family):
     assert table
     block_m = "|".join(map(str, conf._SUPPORTED_BLOCK_M))
     names = re.compile(
-        rf"bm({block_m})_(any|small|half|half_tile|n[0-9]+_k[0-9]+_(?:any|small))"
+        rf"bm({block_m})_(any|small|half|half_tile|many|n[0-9]+_k[0-9]+_(?:any|small))"
     )
     for name, entry in table.items():
         match = names.fullmatch(name)
         assert match and f"bm{match[1]}_any" in table, name
-        # _half sets launch keys only; the other launch keys come from _any.
+        # _half sets launch keys only; _many sets cache-policy keys only.
         if match[2] == "half":
             assert set(entry) <= set(conf._GEMM1_ENV), name
+        elif match[2] == "many":
+            assert set(entry) <= set(conf._GEMM1_MANY_ENV), name
         elif match[2] not in ("any", "half_tile"):
             assert not set(entry) & set(conf._GEMM1_ENV), name
     known = set(
@@ -385,3 +387,52 @@ def test_gemm1_environment_override_wins_over_the_family_entry(monkeypatch):
     monkeypatch.setenv("AITER_TRITON_MOE_GLUON_WAVES_PER_EU", "1")
     conf._get_gluon_config_cached.cache_clear()  # only the ladder cache
     assert conf._default_launch_config(*_GEMM1_ARGS) == dict(tuned, WAVES_PER_EU=1)
+
+
+@pytest.mark.parametrize("dq_a,dq_b", list(conf._GEMM1_FAMILIES))
+@pytest.mark.parametrize("block_m", [64, 128])
+@pytest.mark.parametrize("N,K", [(4096, 4096), (4096, 7168)])
+def test_gemm1_many_blocks_caches_weights_and_streams_result(dq_a, dq_b, block_m, N, K):
+    # At > 4 M blocks per expert (many_blocks), GEMM1 drops `.cg` on B and B scales,
+    # streams the result (`.cs`), and selects XCD_EXPERT_NMAJOR with an L2-sized
+    # GROUP_M cap, including on the September shape and direct_b.
+    modifiers = (
+        "expert_cache_modifier",
+        "expert_scale_cache_modifier",
+        "result_cache_modifier",
+    )
+    args = (block_m, N, K, dq_a, dq_b, False, True)
+    plain = conf._default_launch_config(*args, b_cdna4=True)
+    multi = conf._default_launch_config(*args, multi_block=True, b_cdna4=True)
+    many = conf._default_launch_config(
+        *args, multi_block=True, b_cdna4=True, many_blocks=True
+    )
+    assert multi == plain
+    assert plain["expert_cache_modifier"] == ".cg"
+    assert [many[k] for k in modifiers] == ["", "", ".cs"]
+    assert many["TILE_SCHED"] == int(TileSched.XCD_EXPERT_NMAJOR)
+    expected_gm = (16 if block_m == 64 else 8) if dq_a == DtypeQuant.MXFP4 else (8 if block_m == 64 else 4)
+    assert many["GROUP_M"] == expected_gm
+    assert {k for k in many if many[k] != plain[k]} <= set(conf._GEMM1_MANY_ENV)
+    # Direct-B launches (CUDA graph capture / inference tensors) take the policy too.
+    many_direct = conf._default_launch_config(
+        *args, multi_block=True, direct_b=True, b_cdna4=True, many_blocks=True
+    )
+    assert [many_direct[k] for k in modifiers] == ["", "", ".cs"]
+    assert many_direct["TILE_SCHED"] == int(TileSched.XCD_EXPERT_NMAJOR)
+
+
+def test_gemm1_many_blocks_yields_to_environment(monkeypatch):
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_EXPERT_CACHE_MODIFIER", ".cg")
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_RESULT_CACHE_MODIFIER", "")
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_TILE_SCHED", "2")
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_GROUP_M", "4")
+    clear_gluon_config_caches()
+    cfg = conf._default_launch_config(
+        64, 4096, 4096, *_A4W4, False, True, b_cdna4=True, many_blocks=True
+    )
+    assert cfg["expert_cache_modifier"] == ".cg"
+    assert cfg["expert_scale_cache_modifier"] == ""
+    assert cfg["result_cache_modifier"] == ""
+    assert cfg["TILE_SCHED"] == int(TileSched.XCD_GROUP_M)
+    assert cfg["GROUP_M"] == 4

@@ -170,12 +170,14 @@ def _get_config(M: int, N: int, K: int):
 MOE tables use `bm<block_m>` keys and are read with `get_moe_dispatch()`. The
 gfx950 Gluon MoE GEMM2 families (`configs/gfx950/gluon/moe/{a4w4,a8w4,a8w8}_gemm2/`)
 have a `bm<block_m>_any` entry for each `block_m`. An optional
-`bm<block_m>_small`, `bm<block_m>_multi` or `bm<block_m>_half` entry lists only
-the keys that it changes, and the launch merges it over `bm<block_m>_any`. A
-small launch grid takes `_small`. Other launches take `_multi` when the experts
-average two or more M blocks, and `_half` when they average at most half an M
-block. All other launches take `_any` alone. An optional
-`bm<block_m>_half_tile` entry tunes the half-height tile of a `_half` launch.
+`bm<block_m>_small`, `bm<block_m>_many`, `bm<block_m>_multi` or
+`bm<block_m>_half` entry lists only the keys that it changes, and the launch
+merges it over `bm<block_m>_any`. A small launch grid takes `_small`. Other
+launches take `_multi` overlaid by `_many` when the experts average more than
+four M blocks, `_multi` when they average at least two M blocks, and `_half`
+when they average at most half an M block. All other launches take `_any` alone.
+An optional `bm<block_m>_half_tile` entry tunes the half-height tile of a `_half`
+launch.
 The `MOE-REDUCE` family tunes the top-k combine of `reduce_grouped`.
 The GEMM1 families
 (`configs/gfx950/gluon/moe/{a4w4,a8w4,a8w8}_gemm1/`) have tile entries
@@ -183,8 +185,9 @@ The GEMM1 families
 `bm<block_m>_n<N>_k<K>_any` / `_small` for one N and K). Each lists its keys on top
 of the ladder, or of the tile a Python override sets. An entry can also ask for
 the half-height tile (`HALF_M_TILE`) and set its result policy (`bm<block_m>_half`,
-taken when the experts average at most half an M block). A
-`bm<block_m>_half_tile` entry sets the half-height tile's own keys.
+taken when the experts average at most half an M block). An optional `bm<block_m>_many` entry sets cache-policy and tile-schedule keys on any
+non-small tile when the experts average more than four M blocks. A `bm<block_m>_half_tile` entry sets
+the half-height tile's own keys.
 
 For GEMM1 with N 4096 and K 7168, only the matching shape entry replaces the
 Python tile. If that entry is missing, the Python tile applies. A launch that

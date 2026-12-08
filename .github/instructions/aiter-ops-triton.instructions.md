@@ -159,22 +159,24 @@ In MOE dispatch tables, flag:
 - Triton keys (`BLOCK_SIZE_N`, `num_stages`) in a Gluon file, or Gluon keys
   (`block_n`, `num_buffers`, `persistent_iters`) in a Triton file.
 - In a gfx950 Gluon GEMM2 family (`a4w4_gemm2`, `a8w4_gemm2`, `a8w8_gemm2`):
-  a key other than `bm<block_m>_any`, `bm<block_m>_small`,
+  a key other than `bm<block_m>_any`, `bm<block_m>_small`, `bm<block_m>_many`,
   `bm<block_m>_multi`, `bm<block_m>_half` and `bm<block_m>_half_tile`; a
-  `_small`, `_multi` or `_half` entry without the `_any` entry of its
-  `block_m`; a `_small`, `_multi` or `_half` entry that repeats a key of `_any`
-  with the same value; a `_half_tile` entry without the `_half` entry of its
-  `block_m`, or that repeats a key of `bm<block_m / 2>_any` with the same value;
-  a merged entry with `"ALLOW_B_VIA_LDS": false` and without
+  `_small`, `_many`, `_multi` or `_half` entry without the `_any` entry of its
+  `block_m`; a `_small`, `_many`, `_multi` or `_half` entry that repeats a key
+  of `_any` with the same value; a `_half_tile` entry without the `_half` entry
+  of its `block_m`, or that repeats a key of `bm<block_m / 2>_any` with the same
+  value; a merged entry with `"ALLOW_B_VIA_LDS": false` and without
   `"B_PRESHUFFLED": true`.
 - In a gfx950 Gluon GEMM1 family (`a4w4_gemm1`, `a8w4_gemm1`, `a8w8_gemm1`): a
   key other than `bm<block_m>_any`, `bm<block_m>_small`,
-  `bm<block_m>_n<N>_k<K>_any`, `bm<block_m>_n<N>_k<K>_small`, `bm<block_m>_half`
-  and `bm<block_m>_half_tile`; such an entry without the `_any` entry of its
-  `block_m`; an entry with `"ALLOW_B_VIA_LDS": false` and without
-  `"B_PRESHUFFLED": true`; a `_half` key other than `HALF_M_TILE` and
+  `bm<block_m>_n<N>_k<K>_any`, `bm<block_m>_n<N>_k<K>_small`, `bm<block_m>_half`,
+  `bm<block_m>_many` and `bm<block_m>_half_tile`; such an entry without the
+  `_any` entry of its `block_m`; an entry with `"ALLOW_B_VIA_LDS": false` and
+  without `"B_PRESHUFFLED": true`; a `_half` key other than `HALF_M_TILE` and
   `result_cache_modifier` (the launch keys: they ask for the half-height tile and
-  set its result policy); a launch key in a `_small` or `_n<N>_k<K>_` entry.
+  set its result policy); a `_many` key other than `expert_cache_modifier`,
+  `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED` and
+  `GROUP_M`; a launch key in a `_small` or `_n<N>_k<K>_` entry.
   Do not flag a GEMM1 `_small` or shape entry that repeats keys of `_any`: unlike
   GEMM2, it is not merged over `_any`. Do not flag a GEMM1 block_m 64 or 128 entry
   with only a few tile keys: it changes the tile of a Python override.
@@ -182,16 +184,18 @@ In MOE dispatch tables, flag:
 For gfx950 Gluon GEMM1 with N 4096 and K 7168, only the matching shape entry
 replaces the Python tile. If that entry is missing, the Python tile applies.
 A launch that reads the weights directly takes no family tile entry. The
-launch keys still come from `bm<block_m>_any` and `bm<block_m>_half`.
+launch keys still come from `bm<block_m>_any` and `bm<block_m>_half`. On a
+non-small grid whose experts average more than four M blocks, `bm<block_m>_many`
+overlays cache-policy and tile-schedule keys on top of any tile.
 
-Do not flag a GEMM2 `_small`, `_multi` or `_half` entry that has only a few
-keys. The launch merges at most one of them over `bm<block_m>_any`, in this
-order: `_small` for a small launch grid, else `_multi` when the experts
-average two or more M blocks, else `_half` when they average at most half an
-M block. `"HALF_M_TILE": true` gives a launch its half-height tile only in a
-`_half` launch; that tile uses the `bm<block_m / 2>` entries and
-`bm<block_m>_half_tile` on top. Its `BLOCK_N` can be a whole multiple of the
-launch's.
+Do not flag a GEMM2 `_small`, `_many`, `_multi` or `_half` entry that has only a
+few keys. The launch merges over `bm<block_m>_any` in this order: `_small` for a
+small launch grid, else `_multi` then `_many` when the experts average more than
+four M blocks, else `_multi` when they average at least two M blocks, else
+`_half` when they average at most half an M block. `"HALF_M_TILE": true` gives a
+launch its half-height tile only in a `_half` launch; that tile uses the
+`bm<block_m / 2>` entries and `bm<block_m>_half_tile` on top. Its `BLOCK_N` can
+be a whole multiple of the launch's.
 
 ## Configs: Python code
 

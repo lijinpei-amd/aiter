@@ -97,6 +97,10 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
 
 _TS_XCD_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.XCD_GROUP_M))
 _TS_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.GROUP_M))
+_TS_XCD_EXPERT_NMAJOR: gl.constexpr = gl.constexpr(int(TileSched.XCD_EXPERT_NMAJOR))
+_TS_XCD_EXPERT_NMAJOR_SNAKE: gl.constexpr = gl.constexpr(
+    int(TileSched.XCD_EXPERT_NMAJOR_SNAKE)
+)
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
 
 
@@ -130,29 +134,69 @@ def _moe_gemm_body(
     """
     gl.static_assert(tuning_cfg.HALF_M_TILE == (half_cfg is not None))
     pid = gl.program_id(0)
-    if require_constexpr(tuning_cfg.TILE_SCHED == _TS_XCD_GROUP_M):
-        # Drop the padded tiles first so the swizzle is a bijection over real work; a
-        # grid-persistent mode would forfeit this early return, which is why it is out
-        # of scope here.
+    if require_constexpr(
+        tuning_cfg.TILE_SCHED == _TS_XCD_EXPERT_NMAJOR
+        or tuning_cfg.TILE_SCHED == _TS_XCD_EXPERT_NMAJOR_SNAKE
+    ):
+        # Drop padded tail first so remap_xcd is a bijection over real tiles.
         unpadded_m = gl.load(rt.expt_offs_sum)
-        if pid >= unpadded_m * grid_n:
+        total_tiles = unpadded_m * grid_n
+        if pid >= total_tiles:
             return
-        pid = remap_xcd(pid, unpadded_m * grid_n, tuning_cfg.NUM_XCDS)
-        pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, tuning_cfg.GROUP_M)
-    elif require_constexpr(tuning_cfg.TILE_SCHED == _TS_GROUP_M):
-        pid_m, pid_n = pid_grid(pid, grid_m, grid_n, tuning_cfg.GROUP_M)
+        rp = remap_xcd(pid, total_tiles, tuning_cfg.NUM_XCDS)
+        # Every expert occupies a contiguous span in expt_block_pid_map with
+        # block_id = 0..bpe_e-1, so m_probe = rp // grid_n identifies the expert
+        # without extra HBM loads.
+        m_probe = rp // grid_n
+        expt_data = gl.load(rt.expt_block_pid_map + m_probe)
+        if expt_data == -1:
+            return
+        expt_id = expt_data & 0x0000FFFF
+        block_probe = (expt_data.to(gl.uint32) >> 16).to(gl.int32)
+        expt_m_start = m_probe - block_probe
+        M_e = gl.load(rt.expt_hist + expt_id)
+        start_m = gl.load(rt.expt_offs_raw + expt_id)
+        bpe_e = (M_e + tuning_cfg.BLOCK_M - 1) // tuning_cfg.BLOCK_M
+        e_local = rp - expt_m_start * grid_n
+        if require_constexpr(tuning_cfg.GROUP_M == 0):
+            pid_n = e_local // bpe_e
+            block_id = e_local - pid_n * bpe_e
+        else:
+            gm = gl.minimum(bpe_e, tuning_cfg.GROUP_M)
+            num_in_grp = gm * grid_n
+            grp_id = e_local // num_in_grp
+            first_m = grp_id * gm
+            gs_m = gl.minimum(bpe_e - first_m, gm)
+            rem = e_local - first_m * grid_n
+            pid_n = rem // gs_m
+            block_id = first_m + (rem - pid_n * gs_m)
+            if require_constexpr(tuning_cfg.TILE_SCHED == _TS_XCD_EXPERT_NMAJOR_SNAKE):
+                pid_n = gl.where((grp_id & 1) != 0, grid_n - 1 - pid_n, pid_n)
+        pid_m = expt_m_start + block_id
     else:
-        pid_m = pid // grid_n
-        pid_n = pid % grid_n
+        if require_constexpr(tuning_cfg.TILE_SCHED == _TS_XCD_GROUP_M):
+            # Drop the padded tiles first so the swizzle is a bijection over real work; a
+            # grid-persistent mode would forfeit this early return, which is why it is out
+            # of scope here.
+            unpadded_m = gl.load(rt.expt_offs_sum)
+            if pid >= unpadded_m * grid_n:
+                return
+            pid = remap_xcd(pid, unpadded_m * grid_n, tuning_cfg.NUM_XCDS)
+            pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, tuning_cfg.GROUP_M)
+        elif require_constexpr(tuning_cfg.TILE_SCHED == _TS_GROUP_M):
+            pid_m, pid_n = pid_grid(pid, grid_m, grid_n, tuning_cfg.GROUP_M)
+        else:
+            pid_m = pid // grid_n
+            pid_n = pid % grid_n
 
-    expt_data = gl.load(rt.expt_block_pid_map + pid_m)
-    if expt_data == -1:
-        # No work. Nothing has been committed yet, so no async group is left dangling.
-        return
-    expt_id = expt_data & 0x0000FFFF
-    block_id = (expt_data.to(gl.uint32) >> 16).to(gl.int32)
-    M_e = gl.load(rt.expt_hist + expt_id)
-    start_m = gl.load(rt.expt_offs_raw + expt_id)
+        expt_data = gl.load(rt.expt_block_pid_map + pid_m)
+        if expt_data == -1:
+            # No work. Nothing has been committed yet, so no async group is left dangling.
+            return
+        expt_id = expt_data & 0x0000FFFF
+        block_id = (expt_data.to(gl.uint32) >> 16).to(gl.int32)
+        M_e = gl.load(rt.expt_hist + expt_id)
+        start_m = gl.load(rt.expt_offs_raw + expt_id)
     if require_constexpr(half_cfg is not None):
         # The tiles share the tile order. The half-height tile's N block covers
         # whole tuning_cfg N blocks (GEMM1: the same BLOCK_N).

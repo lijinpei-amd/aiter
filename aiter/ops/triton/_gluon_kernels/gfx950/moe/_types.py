@@ -322,6 +322,11 @@ class TileSched(IntEnum):
     LINEAR = 0  # plain row-major (pid_m, pid_n), no swizzle
     GROUP_M = 1  # pid_grid GROUP_M blocking, for L2 reuse of the token tile
     XCD_GROUP_M = 2  # remap_xcd first, then GROUP_M blocking
+    # remap_xcd first, then per-expert N-major / M-inner blocking capped by GROUP_M
+    # (0 = uncapped). Keeps each expert's tiles together without cross-expert slabs.
+    XCD_EXPERT_NMAJOR = 3
+    # Same as XCD_EXPERT_NMAJOR with serpentine pid_n across M-groups within an expert.
+    XCD_EXPERT_NMAJOR_SNAKE = 4
 
 
 class WeightGuHbmLayout(IntEnum):

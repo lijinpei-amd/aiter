@@ -36,6 +36,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
     DtypeQuant,
     FuncSpec,
+    TileSched,
     TuningSpec,
     WaitCommitScheme,
     WarpPipeline,
@@ -144,6 +145,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     DtypeQuant,
     FuncSpec,
+    TileSched,
     TuningSpec,
     WeightGuHbmLayout,
 )
@@ -276,6 +278,17 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
     ):
         with pytest.raises(AssertionError, match=pattern):
             validate(_make_tc(dict(cfg, **{key: val})), 1024, 2048)
+
+    # XCD_EXPERT_NMAJOR and XCD_EXPERT_NMAJOR_SNAKE accept GROUP_M >= 0 and reject < 0.
+    for sched in (TileSched.XCD_EXPERT_NMAJOR, TileSched.XCD_EXPERT_NMAJOR_SNAKE):
+        assert conf._cval(
+            validate(_make_tc(dict(cfg, TILE_SCHED=int(sched), GROUP_M=0)), 1024, 2048)
+        )
+        assert conf._cval(
+            validate(_make_tc(dict(cfg, TILE_SCHED=int(sched), GROUP_M=8)), 1024, 2048)
+        )
+        with pytest.raises(AssertionError, match="GROUP_M"):
+            validate(_make_tc(dict(cfg, TILE_SCHED=int(sched), GROUP_M=-1)), 1024, 2048)
 
     # A_SCALE_SORTED_SHUFFLED with SLOT_M == 16 rejected cleanly.
     bad_a_slot = dict(
@@ -1131,3 +1144,71 @@ def test_gpu_split_four_n_slots_matches_interleaved(
         torch.cuda.synchronize()
         assert torch.equal(y_split, y_ref)
         assert torch.equal(s_split, s_ref)
+
+
+@pytest.mark.parametrize(
+    "tile_sched,group_m",
+    [
+        (TileSched.XCD_EXPERT_NMAJOR, 0),
+        (TileSched.XCD_EXPERT_NMAJOR, 4),
+        (TileSched.XCD_EXPERT_NMAJOR, 16),
+        (TileSched.XCD_EXPERT_NMAJOR_SNAKE, 4),
+    ],
+)
+def test_gpu_xcd_expert_nmajor_matches_xcd_group_m_on_skewed_experts(
+    tile_sched, group_m
+):
+    """Per-expert N-major tile schedules match XCD_GROUP_M bit-for-bit on skewed experts."""
+    _require_gfx950()
+    torch.manual_seed(17)
+    # Mix empty (0), partial (17, 65), exact (128), and multi-group (333, 600) experts.
+    rows = (0, 17, 65, 128, 333, 600, 0, 195)
+    E, N, K = len(rows), 1024, 2048
+    M = sum(rows)
+    expert = torch.repeat_interleave(
+        torch.arange(E, device="cuda"),
+        torch.tensor(rows, device="cuda"),
+    )
+    logits = torch.zeros((M, E), dtype=torch.float16, device="cuda")
+    logits[torch.arange(M, device="cuda"), expert] = 1.0
+    route, gather, _ = routing(logits, 1)
+    assert route.block_m == 128
+
+    x_bf16 = torch.randn((M, K), dtype=torch.bfloat16, device="cuda") / 4
+    w_bf16 = torch.randn((E, N, K), dtype=torch.bfloat16, device="cuda") / 4
+    x, xs = downcast_to_mxfp(x_bf16, torch.uint8, axis=-1)
+    w, ws = downcast_to_mxfp(w_bf16.transpose(1, 2), torch.uint8, axis=1)
+    ws_shuf = shuffle_scale_moe(ws, arch="gfx950")
+
+    base_cfg = conf._default_launch_config(
+        128, N, K, DtypeQuant.MXFP4, DtypeQuant.MXFP4, False, True
+    )
+    cfg_ref = dict(base_cfg, TILE_SCHED=int(TileSched.XCD_GROUP_M), GROUP_M=4)
+    cfg_new = dict(base_cfg, TILE_SCHED=int(tile_sched), GROUP_M=group_m)
+
+    y_ref = torch.empty((1, M, N // 2), dtype=torch.bfloat16, device="cuda")
+    y_new = torch.empty((1, M, N // 2), dtype=torch.bfloat16, device="cuda")
+    for out, cfg in ((y_ref, cfg_ref), (y_new, cfg_new)):
+        host.moe_gemm_gluon(
+            out,
+            x,
+            w,
+            xs,
+            ws_shuf,
+            None,
+            None,
+            route,
+            gather,
+            None,
+            N,
+            K,
+            True,
+            1.0,
+            None,
+            False,
+            config=cfg,
+            gate_up_split=True,
+            swizzle_mx_scale="CDNA4_SCALE",
+        )
+    torch.cuda.synchronize()
+    assert torch.equal(y_new, y_ref)

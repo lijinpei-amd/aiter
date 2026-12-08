@@ -92,10 +92,24 @@ def validate(tc, N, K, layout=None):
             int(TileSched.LINEAR),
             int(TileSched.GROUP_M),
             int(TileSched.XCD_GROUP_M),
+            int(TileSched.XCD_EXPERT_NMAJOR),
+            int(TileSched.XCD_EXPERT_NMAJOR_SNAKE),
         ),
         f"TILE_SCHED {tc.TILE_SCHED.value} is not a TileSched",
     )
-    check(tc.GROUP_M.value >= 1, f"GROUP_M ({tc.GROUP_M.value}) must be at least 1")
+    min_group_m = (
+        0
+        if tc.TILE_SCHED.value
+        in (
+            int(TileSched.XCD_EXPERT_NMAJOR),
+            int(TileSched.XCD_EXPERT_NMAJOR_SNAKE),
+        )
+        else 1
+    )
+    check(
+        tc.GROUP_M.value >= min_group_m,
+        f"GROUP_M ({tc.GROUP_M.value}) must be at least {min_group_m}",
+    )
     check(tc.NUM_XCDS.value >= 1, f"NUM_XCDS ({tc.NUM_XCDS.value}) must be at least 1")
     check(
         tc.SCHED_MODE.value

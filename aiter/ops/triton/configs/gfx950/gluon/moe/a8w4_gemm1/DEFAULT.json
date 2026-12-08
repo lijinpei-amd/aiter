@@ -100,6 +100,13 @@
     "bm64_half": {
         "result_cache_modifier": ".cs"
     },
+    "bm64_many": {
+        "expert_cache_modifier": "",
+        "expert_scale_cache_modifier": "",
+        "result_cache_modifier": ".cs",
+        "TILE_SCHED": 3,
+        "GROUP_M": 8
+    },
     "bm64_half_tile": {
         "BLOCK_N": 256,
         "BLOCK_K": 256,
@@ -135,6 +142,12 @@
     },
     "bm128_half": {
         "result_cache_modifier": ".cs"
+    },
+    "bm128_many": {
+        "expert_cache_modifier": "",
+        "expert_scale_cache_modifier": "",
+        "result_cache_modifier": ".cs",
+        "TILE_SCHED": 3
     },
     "bm128_half_tile": {
         "ALLOW_B_VIA_LDS": true

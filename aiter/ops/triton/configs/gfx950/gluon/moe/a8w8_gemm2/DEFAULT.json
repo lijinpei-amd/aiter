@@ -48,6 +48,11 @@
         "WAVES_PER_EU": 1,
         "BLOCK_N": 256
     },
+    "bm64_many": {
+        "result_cache_modifier": ".cs",
+        "expert_cache_modifier": "",
+        "TILE_SCHED": 3
+    },
     "bm128_any": {
         "BLOCK_N": 256,
         "BLOCK_K": 128,
@@ -91,5 +96,8 @@
     },
     "bm128_multi": {
         "expert_cache_modifier": ""
+    },
+    "bm128_many": {
+        "TILE_SCHED": 3
     }
 }

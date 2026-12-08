@@ -141,6 +141,15 @@ def _multi_block(routing_data, M) -> bool:
     return M >= 2 * routing_data.block_m * routing_data.n_expts_tot
 
 
+def _many_blocks(routing_data, M) -> bool:
+    """True when the experts average more than four M blocks (exceeding ``GROUP_M`` =
+    4), so each expert's weights are reused heavily across consecutive M groups.
+    Caching B and its scales (dropping ``.cg`` / ``sc0 nt``) avoids the CDNA4 vL1D
+    bypass stall while ``.cs`` result stores prevent write-once outputs from evicting
+    the reused weights."""
+    return M > 4 * routing_data.block_m * routing_data.n_expts_tot
+
+
 def _half_block(routing_data, M) -> bool:
     """True when the experts average at most half an M block, so the experts at or
     below the mean fit a half-height tile (the routing raises block_m at an exact
@@ -348,6 +357,7 @@ def gluon_supported(
         _reads_b_directly(w, N, K, dq_b),
         _half_block(routing_data, M),
         b_cdna4,
+        _many_blocks(routing_data, M),
     )
     # The launch reads the weight scales and payloads in the layout of the input.
     flag_changed = (
@@ -443,6 +453,7 @@ def _launch_spec(
     direct_b=False,
     half_block=False,
     b_cdna4=False,
+    many_blocks=False,
 ):
     """Host-side constexpr work, memoised.
 
@@ -467,6 +478,7 @@ def _launch_spec(
             direct_b,
             half_block,
             b_cdna4,
+            many_blocks,
         )
     assert c["BLOCK_M"] == block_m, (
         f"config BLOCK_M {c['BLOCK_M']} must match routing block_m {block_m}"
@@ -1244,6 +1256,7 @@ def moe_gemm_gluon(
     )
     small_grid = _small_grid(routing_data, M, N)
     multi_block = _multi_block(routing_data, M)
+    many_blocks = _many_blocks(routing_data, M)
     half_block = _half_block(routing_data, M)
     direct_b = _reads_b_directly(w, N, K, dq_b)
 
@@ -1288,6 +1301,7 @@ def moe_gemm_gluon(
             direct_b,
             half_block,
             b_cdna4,
+            many_blocks,
         )
 
     grid_n, constexpr_args, num_warps, waves_per_eu, _cfg, _tc, _half_tc = _spec(

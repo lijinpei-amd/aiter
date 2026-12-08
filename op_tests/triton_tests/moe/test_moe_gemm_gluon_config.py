@@ -42,6 +42,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     EpilogueMode,
     FuncSpec,
     SchedMode,
+    TileSched,
     TuningSpec,
     WaitCommitScheme,
     WeightGuHbmLayout,
@@ -847,7 +848,7 @@ def test_gemm2_families_hold_tuning_values_only(family):
     grid_keys = {
         f"bm{bm}_{grid}"
         for bm in conf._SUPPORTED_BLOCK_M
-        for grid in ("small", "multi", "half", "half_tile")
+        for grid in ("small", "many", "multi", "half", "half_tile")
     }
     assert any_keys <= set(table) <= any_keys | grid_keys
     known = set(
@@ -896,6 +897,33 @@ def test_gemm2_multi_block_streams_the_result_and_caches_the_weights(dq_a, dq_b)
     assert changed <= set(modifiers)
 
 
+@pytest.mark.parametrize("dq_a,dq_b", list(conf._GEMM2_FAMILIES))
+def test_gemm2_many_blocks_caches_bm64_weights_and_keeps_bm128_multi(dq_a, dq_b):
+    # At > 4 M blocks per expert (many_blocks), bm64 caches B and its scales,
+    # streams the result (.cs), and switches to XCD_EXPERT_NMAJOR; at 2..4 blocks
+    # (multi_block only) bm64 keeps `.cg` and XCD_GROUP_M.
+    modifiers = (
+        "result_cache_modifier",
+        "expert_cache_modifier",
+        "expert_scale_cache_modifier",
+    )
+    args64 = (64, 7168, 2048, dq_a, dq_b, False, False)
+    plain64 = conf._default_launch_config(*args64)
+    multi64 = conf._default_launch_config(*args64, multi_block=True)
+    many64 = conf._default_launch_config(*args64, multi_block=True, many_blocks=True)
+    assert multi64 == plain64
+    assert plain64["expert_cache_modifier"] == ".cg"
+    assert [many64[k] for k in modifiers] == [".cs", "", ""]
+    assert many64["TILE_SCHED"] == int(TileSched.XCD_EXPERT_NMAJOR)
+    expected_gm64 = 16 if (dq_a, dq_b) == (DtypeQuant.MXFP4, DtypeQuant.MXFP4) else 8
+    assert many64["GROUP_M"] == expected_gm64
+    # bm128 keeps its bm128_multi cache policy and switches to XCD_EXPERT_NMAJOR.
+    args128 = (128, 7168, 2048, dq_a, dq_b, False, False)
+    multi128 = conf._default_launch_config(*args128, multi_block=True)
+    many128 = conf._default_launch_config(*args128, multi_block=True, many_blocks=True)
+    assert many128 == dict(multi128, TILE_SCHED=int(TileSched.XCD_EXPERT_NMAJOR))
+
+
 def test_gemm2_grid_entry_overlays_the_any_entry(gemm2_tables):
     # A grid entry lists only the keys it changes on top of bm<block_m>_any.
     gemm2_tables["A4W4-GEMM2"]["bm64_multi"] = {"GROUP_M": 2}
@@ -906,21 +934,22 @@ def test_gemm2_grid_entry_overlays_the_any_entry(gemm2_tables):
 
 
 @pytest.mark.parametrize(
-    "small_grid,multi_block,half_block,grid",
+    "small_grid,many_blocks,multi_block,half_block,grid",
     [
-        (False, False, True, "half"),
-        (False, False, False, "any"),
-        (False, True, False, "multi"),
-        (True, False, True, "small"),
+        (False, False, False, True, "half"),
+        (False, False, False, False, "any"),
+        (False, False, True, False, "multi"),
+        (False, True, True, False, "many"),
+        (True, True, True, True, "small"),
     ],
 )
 def test_gemm2_grid_class_order(
-    gemm2_tables, small_grid, multi_block, half_block, grid
+    gemm2_tables, small_grid, many_blocks, multi_block, half_block, grid
 ):
-    # A small grid wins, then several M blocks per expert, then half an M block.
-    for name in ("small", "multi", "half"):
+    # A small grid wins, then >4 M blocks, then >=2 M blocks, then half an M block.
+    for name in ("small", "many", "multi", "half"):
         gemm2_tables["A4W4-GEMM2"][f"bm64_{name}"] = {
-            "GROUP_M": {"small": 1, "multi": 2, "half": 16}[name]
+            "GROUP_M": {"small": 1, "many": 4, "multi": 2, "half": 16}[name]
         }
     config = conf._default_launch_config(
         64,
@@ -932,8 +961,9 @@ def test_gemm2_grid_class_order(
         False,
         multi_block=multi_block,
         half_block=half_block,
+        many_blocks=many_blocks,
     )
-    expected = {"small": 1, "multi": 2, "half": 16, "any": 8}[grid]
+    expected = {"small": 1, "many": 4, "multi": 2, "half": 16, "any": 8}[grid]
     assert config["GROUP_M"] == expected
 
 
