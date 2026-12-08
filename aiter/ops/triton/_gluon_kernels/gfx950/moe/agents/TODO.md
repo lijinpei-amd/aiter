@@ -513,6 +513,27 @@ leaving prologue, peeled, the peeling replay, and all production kernels (max im
 
 Priority: low. It costs a few loads once per tile.
 
+Done 2026-12-08 for the remainder, as an opt-in: `STATIC_K_TAIL` emits only the
+`Schedule.remainder_count()` steps, with no runtime guard. The binary then runs only
+`NUM_K == num_k_tiles(K)`. The larger gain was not the waits: with a register ring,
+each guard is a CFG join, and the ring's rotation there becomes PHI copies that wait on
+the ring's loads. In `G1_a4w4` (block_m 64, N 4096, K 4096, ATT) the time from the
+loop exit to the last MFMA lost 555 cycles of `vmcnt` waits and 82 copies per wave.
+The a4w4 GEMM1 `bm64_any` entry sets it. Measured 2026-12-08, cold (PMC), E8 with 16 M
+blocks per expert, `scripts/wip_gluon_moe_20261208/run_combined.py`, bit-identical:
+
+| Shape | Stock LLVM | CoExec |
+|---|---|---|
+| block_m 64, N 4096, K 4096 | 167.7 -> 162.9 us (113.0 -> 108.8) | 167.9 -> 164.2 us (116.8 -> 112.1) |
+| block_m 64, N 4096, K 2048 | 100.8 -> 94.7 us (69.4 -> 64.8) | 98.3 -> 93.6 us (66.5 -> 66.2) |
+| block_m 128, N 4096, K 4096 | 129.4 -> 127.9 us (100.7 -> 100.9) | 127.8 -> 125.8 us (106.4 -> 108.2) |
+| block_m 64, N 4096, K 7168 | 263.8 -> 264.6 us (193.0 -> 189.7) | 262.6 -> 273.6 us (193.0 -> 192.4) |
+
+Not set elsewhere. N 4096 with K 7168 takes only its own shape entry, and with CoExec
+it was 4% slower in all three cold rounds (cause not known). GEMM2 block_m 128 with
+CoExec was flat: a4w4 cold 120.3 -> 120.5 us, a8w4 156.6 -> 158.3 us. Still open: the
+static drain's phase copies, and the other GEMM1 families.
+
 The static remainder emits `unroll - 1` steps, each behind a runtime `if`, and the
 static drain one copy per value of `main % buffer_period`, behind `if phase == p`. LLVM
 merges the asyncmarks over every path through them (PIPELINE.md, Wait plan), including

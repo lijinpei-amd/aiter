@@ -2201,6 +2201,28 @@ def test_a8w4_gemm1_block_m128_b_ring(N, K, ring):
     assert conf._launch_error(conf._cfg_key(config), dq_a, dq_b, N, K) is None
 
 
+@pytest.mark.parametrize(
+    "N, K, static",
+    [
+        (4096, 2048, True),  # bm64_any
+        (4096, 4096, True),  # bm64_any
+        (4096, 7168, False),  # the H7168-I2048 shape takes only its own entry
+    ],
+)
+def test_a4w4_gemm1_block_m64_static_k_tail(N, K, static):
+    dq = DtypeQuant.MXFP4
+    config = conf._default_launch_config(64, N, K, dq, dq, False, True)
+    assert config["STATIC_K_TAIL"] is static
+    assert conf._launch_error(conf._cfg_key(config), dq, dq, N, K) is None
+
+
+def test_environment_wins_over_the_a4w4_gemm1_static_k_tail(monkeypatch):
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_STATIC_K_TAIL", "0")
+    dq = DtypeQuant.MXFP4
+    config = conf._default_launch_config(64, 4096, 4096, dq, dq, False, True)
+    assert config["STATIC_K_TAIL"] is False
+
+
 def test_environment_wins_over_the_a8w4_gemm1_b_ring(monkeypatch):
     monkeypatch.setenv("AITER_TRITON_MOE_GLUON_B_NUM_BUFFER", "3")
     dq = (DtypeQuant.MXFP8, DtypeQuant.MXFP4)
