@@ -102,6 +102,17 @@ DQ = DtypeQuant
 _ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
 
 
+# Opt-in tuning knobs added after the recorded baselines. A config prints one only when
+# it is set, so adding a knob that is off by default keeps the dump byte-identical.
+_OPT_IN_KNOBS = ("STATIC_K_TAIL",)
+
+
+def _unset_opt_in(tc, name):
+    return name in _OPT_IN_KNOBS and ser(getattr(tc, name)) == ser(
+        gl.constexpr(TuningSpec._field_defaults[name])
+    )
+
+
 def ser(v):
     """Deterministic, type-strict, value-based string for ``v``.
 
@@ -129,6 +140,8 @@ def ser(v):
         return "{" + ", ".join(f"{ser(k)}: {ser(x)}" for k, x in v.items()) + "}"
     agg = getattr(type(v), "__aggregate_fields__", None)
     if agg is not None:
+        if isinstance(v, KernelTuningConfig):
+            agg = [f for f in agg if not _unset_opt_in(v, f)]
         inner = ", ".join(f"{f}={ser(getattr(v, f))}" for f in agg)
         return f"{type(v).__name__}({inner})"
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
