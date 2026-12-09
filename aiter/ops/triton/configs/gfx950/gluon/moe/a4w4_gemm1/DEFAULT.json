@@ -141,7 +141,8 @@
         "DS_READ_A_PAYLOAD_IN_MFMA": true,
         "ALLOW_B_VIA_LDS": false,
         "B_PRESHUFFLED": true,
-        "A_SCALE_PRELOAD": true
+        "A_SCALE_PRELOAD": true,
+        "STATIC_K_TAIL": true
     },
     "bm128_n6144_k7168_any": {},
     "bm128_half": {

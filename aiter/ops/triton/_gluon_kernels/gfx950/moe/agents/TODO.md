@@ -529,10 +529,31 @@ blocks per expert, `scripts/wip_gluon_moe_20261208/run_combined.py`, bit-identic
 | block_m 128, N 4096, K 4096 | 129.4 -> 127.9 us (100.7 -> 100.9) | 127.8 -> 125.8 us (106.4 -> 108.2) |
 | block_m 64, N 4096, K 7168 | 263.8 -> 264.6 us (193.0 -> 189.7) | 262.6 -> 273.6 us (193.0 -> 192.4) |
 
-Not set elsewhere. N 4096 with K 7168 takes only its own shape entry, and with CoExec
-it was 4% slower in all three cold rounds (cause not known). GEMM2 block_m 128 with
-CoExec was flat: a4w4 cold 120.3 -> 120.5 us, a8w4 156.6 -> 158.3 us. Still open: the
-static drain's phase copies, and the other GEMM1 families.
+N 4096 with K 7168 takes only its own shape entry, and with CoExec it was 4% slower in
+all three cold rounds. The code does not explain it. The K loops are the same (418 and
+425 instructions, no SGPR spill code in either). The static tail moves 7 more SGPR
+reloads (`v_readlane`) into the epilogue loop. An ATT of one dispatch (32 waves) gives
+37.6k -> 36.8k cycles per wave for the K loop and the epilogue, so the loss is in the
+memory timing of the cold run, not in the instructions. GEMM2 block_m 128 with
+CoExec was flat: a4w4 cold 120.3 -> 120.5 us, a8w4 156.6 -> 158.3 us.
+
+Measured 2026-12-09 for the a8w4 GEMM1 tiles, cold, two rounds (block_m 128 with CoExec:
+four rounds in two batches), bit-identical:
+
+| Shape | Stock LLVM | CoExec |
+|---|---|---|
+| block_m 64, N 4096, K 4096 | 192.5 -> 184.7 us | 185.4 -> 180.3 us |
+| block_m 128, N 4096, K 4096 | 178.2 -> 164.6 us (scratch 40 B -> 0) | 153.0 -> 155.2 us |
+| block_m 128, N 4096, K 7168 | 292.2 -> 262.8 us (scratch 40 B -> 0) | 240.9 -> 238.3 us |
+| block_m 64, N 4096, K 7168 (one round) | 312.8 -> 308.7 us | 318.2 -> 325.3 us |
+| a4w4 block_m 128, N 4096, K 7168 | | 208.1 -> 207.4 us |
+
+The a8w4 `bm64_any`, `bm128_any` and `bm128_n4096_k7168_any` entries set it. With
+CoExec, block_m 128 at K 4096 stays within the noise (warm 157.9 -> 157.6 us); the
+entry sets it for the stock-LLVM scratch. The a8w4 block_m 64 September shape takes no
+entry. On top of the A-scale slab, a4w4 block_m 128 (N 4096, K 4096, CoExec) went
+116.4 -> 112.2 us cold and 104.7 -> 106.4 us warm, so the a4w4 `bm128_any` entry sets
+it too. Still open: the static drain's phase copies.
 
 The static remainder emits `unroll - 1` steps, each behind a runtime `if`, and the
 static drain one copy per value of `main % buffer_period`, behind `if phase == p`. LLVM

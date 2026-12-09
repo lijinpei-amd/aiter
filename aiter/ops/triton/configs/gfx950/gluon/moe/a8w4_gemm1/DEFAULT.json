@@ -96,6 +96,7 @@
         "HALF_M_TILE": true,
         "ALLOW_B_VIA_LDS": false,
         "B_PRESHUFFLED": true,
+        "STATIC_K_TAIL": true,
         "A_SCALE_PRELOAD": true
     },
     "bm64_half": {
@@ -136,10 +137,12 @@
     },
     "bm128_any": {
         "HALF_M_TILE": true,
-        "B_NUM_BUFFER": 2
+        "B_NUM_BUFFER": 2,
+        "STATIC_K_TAIL": true
     },
     "bm128_n4096_k7168_any": {
-        "B_NUM_BUFFER": 2
+        "B_NUM_BUFFER": 2,
+        "STATIC_K_TAIL": true
     },
     "bm128_half": {
         "result_cache_modifier": ".cs"
