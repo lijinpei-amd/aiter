@@ -337,7 +337,9 @@ def _moe_gemm_tile(
     )
     b_scale_hbm_offs = layout.scale_hbm_offsets(1, b, pid_n, N, K, func_cfg, tuning_cfg)
 
-    lds_ptrs = LDSManager.alloc(func_cfg, tuning_cfg, layout)
+    lds_ptrs = LDSManager.alloc(
+        func_cfg, tuning_cfg, layout, schedule.a_scale_slab_tiles
+    )
 
     # per-fill pointer bumps (K is the contiguous axis of every operand)
     a_step: gl.constexpr = layout.payload_hbm_step(0)

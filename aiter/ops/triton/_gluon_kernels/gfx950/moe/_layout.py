@@ -22,6 +22,9 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
     packed_scale_sel,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    A_SCALE,
+    LDS_CAP_BYTES,
+    LDS_USABLE_BYTES,
     Component,
     DtypeQuant,
     WeightGuHbmLayout,
@@ -743,6 +746,89 @@ class KernelLayout:
         return total
 
     @gluon.constexpr_function
+    def a_scale_slab_tiles(self, tuning_cfg, K):
+        """K tiles in the A-scale slab, or 0 when the A scales stream through a ring.
+
+        The slab holds the tile's raw A scales for all of ``K`` in LDS, filled once
+        before the K loop (``A_SCALE_PRELOAD``). Its tile count is ``num_k_tiles(K)``
+        rounded up to a power of two, so that one tensor fills it. It replaces the
+        A-scale ring only when the LDS still fits and the workgroups per CU that the
+        LDS allows at ``WAVES_PER_EU`` do not drop.
+        """
+        tc = tuning_cfg
+        if not (
+            tc.A_SCALE_PRELOAD.value
+            and tc.func_cfg.has_scale(0)
+            and not tc.preshuffled(0, True)
+            and self.component_via_lds(A_SCALE)
+        ):
+            return 0
+        tiles = 1 << (self.num_k_tiles(K) - 1).bit_length()
+        slot = self._scale_slot_shape_storage.value[0]
+        ring = self._scale_shape_tile.value[0][0] * slot[0] * slot[1]
+        grow = tiles * self.num_m_slots.value * slot[0] * slot[1] - ring
+        padded = self.lds_padded_bytes(tc)
+        if (
+            self.lds_bytes.value + grow > LDS_USABLE_BYTES
+            or padded + grow > LDS_CAP_BYTES
+        ):
+            return 0
+        # Each CU has four SIMDs; WAVES_PER_EU 0 asks for no occupancy.
+        groups = tc.WAVES_PER_EU.value * 4 // self.num_warps.value
+        if groups > 1 and (padded + grow) * groups > LDS_CAP_BYTES >= padded * groups:
+            return 0
+        return tiles
+
+    @gluon.constexpr_function
+    def a_scale_slab_shape_tile(self, tiles):
+        """Allocation shape of an A-scale slab of ``tiles`` K tiles: the raw scale slot
+        of K tile ``t`` and M slot ``s`` is at leading index ``t * num_m_slots + s``, as
+        in a ring with one buffer per K tile."""
+        return [tiles * self.num_m_slots.value] + self.lds_shape_slot(0, True)
+
+    @gluon.constexpr_function
+    def a_scale_slab_load_layout(self, tuning_cfg, K):
+        """Register layout of the slab fill, ``[BLOCK_M, slab columns]`` ``uint8``.
+
+        A lane loads up to 16 B of consecutive scales of one row. The vector never
+        crosses the end of the row's ``K // 32`` scales. A warp's lanes run down the
+        rows first, because the slab keeps one K tile of all rows contiguous: 256 B of
+        rows fill the 64 banks, and the LDS store of each K tile is free of bank
+        conflicts. Lanes along K would hit the same banks, since one K tile of the
+        slab is ``BLOCK_M * scale_block_k`` bytes.
+        """
+        cols = self.a_scale_slab_tiles(tuning_cfg, K) * self.scale_block_k.value
+        rows = tuning_cfg.BLOCK_M.value
+        scale_k = K // MX_GROUP
+        num_warps = self.num_warps.value
+        per_thread = max(1, rows * cols // (num_warps * WARP_SIZE))
+        vec = min(16, cols, scale_k & -scale_k, per_thread)
+        # The bytes of one K tile that a lane stores with one DS write.
+        piece = min(vec, self.scale_block_k.value)
+        lanes_m = min(WARP_SIZE, rows, 256 // piece)
+        warps_m = min(num_warps, rows // lanes_m)
+        return gl.BlockedLayout(
+            size_per_thread=[1, vec],
+            threads_per_warp=[lanes_m, WARP_SIZE // lanes_m],
+            warps_per_cta=[warps_m, num_warps // warps_m],
+            order=[1, 0],
+        )
+
+    @gluon.constexpr_function
+    def a_scale_slab_lds_view_layout(self, cols):
+        """The A-scale slab as ``[BLOCK_M, cols]`` ``uint8`` over its allocation
+        (``a_scale_slab_shape_tile``): a row's scales split at each K tile into the
+        raw scale slots that the K steps DS-read."""
+        block_k = self.scale_block_k.value
+        slot_m = self.slot_nonk(0)
+        return gl.SharedLinearLayout(
+            offset_bases=_pow2_bases(1, 2, _ramp(1, block_k))
+            + _pow2_bases(0, 2, _ramp(1, slot_m))
+            + _pow2_bases(0, 2, _ramp(slot_m, slot_m * self.num_m_slots.value))
+            + _pow2_bases(1, 2, _ramp(block_k, cols))
+        )
+
+    @gluon.constexpr_function
     def num_slots(self, idx):
         return (self.num_m_slots.value, self.num_n_slots.value)[idx]
 
@@ -1197,6 +1283,8 @@ class KernelLayout:
         HAS_SCALE: gl.constexpr = func_cfg.has_scale(operand)
         if require_constexpr(not HAS_SCALE):
             return None
+        # The A-scale slab takes one fill for all of K instead of per-slot copies.
+        SLAB: gl.constexpr = operand == 0 and self.a_scale_slab_tiles(tuning_cfg, K) > 0
 
         PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand, True)
 
@@ -1209,8 +1297,16 @@ class KernelLayout:
                 "and whole 32-row A stripes",
             )
 
-        NUM_SLOTS: gl.constexpr = self.num_slots(operand) if HAS_SCALE else 0
-        offsets = () if require_constexpr(HAS_SCALE) else None
+        # The code after the early return still compiles, so keep the HAS_SCALE guards.
+        NUM_SLOTS: gl.constexpr = (
+            self.num_slots(operand) if HAS_SCALE and not SLAB else 0
+        )
+        if require_constexpr(SLAB):
+            offsets = self.a_scale_slab_hbm_offsets(
+                tensor, K, func_cfg, tuning_cfg, rt, block_id, M_e, start_m
+            )
+        else:
+            offsets = () if require_constexpr(HAS_SCALE) else None
         for slot_idx in gl.static_range(NUM_SLOTS):
             if require_constexpr(PRESHUFFLED):
                 offs = self.scale_slot_offsets_preshuffled(
@@ -1232,3 +1328,38 @@ class KernelLayout:
                 )
             offsets = offsets + (offs,)
         return offsets
+
+    @gluon.jit
+    def a_scale_slab_hbm_offsets(
+        self, tensor, K, func_cfg, tuning_cfg, rt, block_id, M_e, start_m
+    ):
+        """The A-scale slab fill's ``(offsets, mask)``, in ``a_scale_slab_load_layout``.
+
+        The mask drops the columns past the row's ``K // 32`` scales, which the
+        power-of-two slab pads. Without such columns, the tuple holds only the offsets.
+        """
+        BLOCK_M: gl.constexpr = tuning_cfg.BLOCK_M
+        COLS: gl.constexpr = self.a_scale_slab_tiles(tuning_cfg, K) * self.scale_block_k
+        SCALE_K: gl.constexpr = self.num_k_tiles(K) * self.scale_block_k
+        layout: gl.constexpr = self.a_scale_slab_load_layout(tuning_cfg, K)
+        rows = _gather_rows(
+            rt,
+            block_id,
+            M_e,
+            start_m,
+            gl.SliceLayout(1, layout),
+            BLOCK_M,
+            0,
+            BLOCK_M,
+            func_cfg.has_gather,
+        )
+        cols = gl.arange(0, COLS, layout=gl.SliceLayout(0, layout))
+        offs = (
+            rows[:, None] * tensor.scale_stride_m
+            + cols[None, :] * tensor.scale_stride_k
+        )
+        if require_constexpr(COLS > SCALE_K):
+            out = (offs, cols[None, :] < SCALE_K)
+        else:
+            out = (offs,)
+        return out

@@ -167,9 +167,11 @@ def _index(
     BUFFER_LOAD: gl.constexpr,
 ):
     # The LDS buffer of the K tile this step DS-reads, `ds_read_tile`, or of the one
-    # its buffer load copies, F - 1 tiles later.
+    # its buffer load copies, F - 1 tiles later. The A-scale slab holds every K tile.
     static: gl.constexpr = sched.static_lds_index(STEP, component, BUFFER_LOAD)
-    if require_constexpr(static is not None):
+    if require_constexpr(sched.in_slab(component)):
+        out = ds_read_tile
+    elif require_constexpr(static is not None):
         out = static
     else:
         depth: gl.constexpr = sched.num_buffers(component)
@@ -661,6 +663,12 @@ def _run_buffered_pipeline(pc, ptrs, NUM_K):
     remaining = main - peeled
     unroll_end = remaining // unroll * unroll
     buffers = _init_buffers(pc)
+    if require_constexpr(sched.a_scale_slab_tiles > 0):
+        # Issued before the prologue copies, so the LDS store below waits only for
+        # these loads.
+        a_scale_slab = pc.lds_ptrs.load_a_scale_slab(
+            ptrs.a_scale_hbm_ptr, pc.a_scale_hbm_offs
+        )
     # Prologue steps before -1 only copy; step -1 also waits and DS-reads K tile 0.
     for x in gl.static_range(-depth, -1):
         for ni in gl.static_range(layout.num_n_slots):
@@ -676,6 +684,8 @@ def _run_buffered_pipeline(pc, ptrs, NUM_K):
                 )
         ptrs = _advance(pc, ptrs, sched.prologue_step(x))
         buffers = _rotate_buffers(buffers, sched, layout, x)
+    if require_constexpr(sched.a_scale_slab_tiles > 0):
+        pc.lds_ptrs.store_a_scale_slab(a_scale_slab)
     acc = ()
     for ni in gl.static_range(layout.num_n_slots):
         for mi in gl.static_range(layout.num_m_slots):

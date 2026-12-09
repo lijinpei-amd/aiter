@@ -474,6 +474,11 @@ class TuningSpec(NamedTuple):
     #: The host passes ``NUM_K == K // BLOCK_K``, so the count is static. The binary
     #: then runs only that ``NUM_K``: a smaller runtime ``NUM_K`` gives wrong results.
     STATIC_K_TAIL: bool = False
+    #: Load the tile's raw A scales for all of K into LDS once, before the K loop,
+    #: with wide coalesced loads, in place of one A-scale copy per K step. A layout
+    #: takes it only for a raw A scale through LDS whose slab fits the LDS budget
+    #: (``KernelLayout.a_scale_slab_tiles``); otherwise the A scales stream as before.
+    A_SCALE_PRELOAD: bool = False
 
 
 class ActivationSpec(NamedTuple):

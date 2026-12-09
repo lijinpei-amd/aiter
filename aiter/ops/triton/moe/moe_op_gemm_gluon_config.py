@@ -723,6 +723,9 @@ def get_gluon_config_uncached(
             ),
             "SOFF_UNROLL": bool(_env_int("AITER_TRITON_MOE_GLUON_SOFF_UNROLL", 0)),
             "STATIC_K_TAIL": bool(_env_int("AITER_TRITON_MOE_GLUON_STATIC_K_TAIL", 0)),
+            "A_SCALE_PRELOAD": bool(
+                _env_int("AITER_TRITON_MOE_GLUON_A_SCALE_PRELOAD", 0)
+            ),
             "SCALE_FILL_MID": bool(
                 _env_int("AITER_TRITON_MOE_GLUON_SCALE_FILL_MID", 0)
             ),
@@ -806,6 +809,7 @@ _FAMILY_ENV = {
     **{
         key: (key,)
         for key in (
+            "A_SCALE_PRELOAD",
             "ALLOW_B_SCALE_VIA_LDS",
             "ALLOW_B_VIA_LDS",
             "B_NUM_BUFFER",

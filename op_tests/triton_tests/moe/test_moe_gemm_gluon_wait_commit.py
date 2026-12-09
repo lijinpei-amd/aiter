@@ -123,6 +123,9 @@ class _ScheduleConfig:
         assert K % self.BLOCK_K == 0
         return K // self.BLOCK_K
 
+    def a_scale_slab_tiles(self, tuning_cfg, K):
+        return 0
+
     def make_schedule(self, num_k=64, epilogue_groups=0):
         """The build's schedule; the default K is long enough for any test depth."""
         return Schedule(self, self, num_k * self.BLOCK_K, epilogue_groups)

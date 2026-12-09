@@ -228,6 +228,7 @@ class KernelTuningConfig:
     OUT_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
     A_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
     STATIC_K_TAIL: gl.constexpr
+    A_SCALE_PRELOAD: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(self, func_cfg, *args, **kwargs):

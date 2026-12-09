@@ -149,6 +149,40 @@ For operand `idx`, `scale_block_k = BLOCK_K // 32`, `scale_unit_nonk = 32` (shuf
      `packed_scale_shape` (power-of-two `[stripes, dwords]`), reading dwords with zero
      unpacking.
 
+### A-scale slab (`A_SCALE_PRELOAD`)
+
+A raw A scale through LDS can hold all of K in LDS instead of a ring, filled once before
+the prologue copies. `KernelLayout.a_scale_slab_tiles(tuning_cfg, K)` decides it: the
+knob is set, the A scale is raw and via LDS, and the slab still fits. Else it returns 0
+and the A scales stream through the ring.
+
+- **Tiles**: `num_k_tiles(K)` rounded up to a power of two, so one tensor fills the slab.
+- **Budget**: the slab replaces the A-scale ring. `lds_bytes` and `lds_padded_bytes`
+  grow by the difference and must stay within `LDS_USABLE_BYTES` and `LDS_CAP_BYTES`.
+  The workgroups per CU that the LDS allows at `WAVES_PER_EU` must not drop.
+- **Allocation (`a_scale_slab_shape_tile`)**: `[tiles * num_m_slots, SLOT_M, scale_block_k]`
+  with the ring's row-major layout. The raw scale slot of K tile `t` and M slot `s` is
+  at index `t * num_m_slots + s`, so `ds_read_scale(0, t, s)` reads it unchanged.
+- **Fill (`a_scale_slab_load_layout`)**: `[BLOCK_M, tiles * scale_block_k]` `uint8`,
+  `BlockedLayout([1, vec], [lanes_m, 64 // lanes_m], [warps_m, num_warps // warps_m], [1, 0])`.
+  `vec` is at most 16 B and divides `K // 32`. The lanes run down the rows first:
+  `lanes_m = min(64, BLOCK_M, 256 // piece)`, where `piece = min(vec, scale_block_k)`
+  is the bytes of one K tile in one DS write. One K tile of the slab is
+  `BLOCK_M * scale_block_k` contiguous bytes, so 256 B of rows fill the 64 banks.
+  Lanes along K hit the same banks: with 16 K lanes, the store of K 7168 was 16-way
+  conflicted and cost about 1.8k cycles per wave before the first MFMA.
+  `scale_hbm_offsets(0, ...)` gives the offsets, and a mask when the slab pads
+  columns past `K // 32`.
+- **Store view (`a_scale_slab_lds_view_layout`)**: a `SharedLinearLayout` over
+  `[BLOCK_M, cols]` with `offset_bases`:
+  ```python
+  [*[[0, v] for v in ramp(1, scale_block_k)],
+   *[[v, 0] for v in ramp(1, SLOT_M)],
+   *[[v, 0] for v in ramp(SLOT_M, BLOCK_M)],
+   *[[0, v] for v in ramp(scale_block_k, cols)]]
+  ```
+  A lane's 16 B of a row split into `ds_write_b64` pieces, one per K tile.
+
 ### Direct-to-register scale loads
 
 When `component_in_reg(Component(idx, True))`, `_lds.py::buffer_load_scale` loads

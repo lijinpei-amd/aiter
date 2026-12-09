@@ -49,6 +49,11 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   distance `F`, `buffer_period` and register-ring unrolling (`reg_buffer_period`,
   `_rotate_buffers`).
   * **LDS ring**: `D` LDS allocations indexed at runtime or compile time.
+  * **A-scale slab** (`A_SCALE_PRELOAD`): the raw A scales of all of K in LDS, one raw
+    scale slot per K tile and M slot, filled once before the prologue copies with wide
+    coalesced loads (`KernelLayout.a_scale_slab_tiles`, `Schedule.a_scale_slab_tiles`).
+    The A scale then has no ring, copies or waits: step `x` DS-reads slot
+    `(x + 1) * NUM_M_SLOTS + mi` in place (`LAYOUT.md`, `PIPELINE.md`).
   * **register ring**: flat buffer-major tuple of `D` fragments (for scales,
     `num_slots * R` fragments per buffer) read directly by MFMA without DS reads.
 * **storage / `pack_divisor`**: for non-sub-byte dtypes (FP8, BF16, FP32), storage

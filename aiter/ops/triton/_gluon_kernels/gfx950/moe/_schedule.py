@@ -15,6 +15,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import strip_annotate
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A,
     A_PAYLOAD,
+    A_SCALE,
     B_PAYLOAD,
     COMPONENTS,
     CompSlot,
@@ -292,6 +293,10 @@ class Schedule:
     _buffer_load_slots: gl.constexpr
     _ds_read_slots: gl.constexpr
     num_k: gl.constexpr
+    #: K tiles in the A-scale slab (``KernelLayout.a_scale_slab_tiles``), or 0. The
+    #: slab is filled before the prologue, so the A scale has no copies, groups or
+    #: waits, and each step DS-reads its K tile from the slab in place.
+    a_scale_slab_tiles: gl.constexpr
     depth: gl.constexpr
     unroll: gl.constexpr
     peeled: gl.constexpr
@@ -324,6 +329,12 @@ class Schedule:
             not c.is_scale.value or bool(fc.has_scale(c.operand_index.value))
             for c in COMPONENTS
         )
+        a_scale_slab_tiles = layout.a_scale_slab_tiles(tc, K)
+        # The components the K steps copy: every present one but a slab's.
+        streamed = tuple(
+            p and not (c == A_SCALE and a_scale_slab_tiles > 0)
+            for p, c in zip(component_present, COMPONENTS)
+        )
         num_buffers = tuple(
             tc.num_buffers(c.operand_index.value, c.is_scale.value) for c in COMPONENTS
         )
@@ -339,7 +350,7 @@ class Schedule:
 
         depth, buffer_period, reg_buffer_period, copy_period = 0, 1, 1, 1
         for component_index, c in enumerate(COMPONENTS):
-            if component_present[component_index]:
+            if streamed[component_index]:
                 r = _scale_r(scale_slot_span, c)
                 depth = max(depth, buffer_live_span[component_index])
                 buffer_period = math.lcm(
@@ -389,7 +400,11 @@ class Schedule:
             f"buffer-load panes are not a valid mapping for {nm} x {nn} slots",
         )
         # Per pane index, the slot of each component it buffer-loads, or None.
-        buffer_load_slots = _by_pane_index(buffer_load_pane, first_slots, num_panes)
+        buffer_load_slots = _by_pane_index(
+            buffer_load_pane,
+            {cs for cs in first_slots if streamed[cs.component.index()]},
+            num_panes,
+        )
         # A slot is DS-read in the pane that buffer-loads its operand's payload slot.
         # Only LDS components have a DS read: the MFMA reads a register ring itself.
         ds_read_pane = {
@@ -433,7 +448,7 @@ class Schedule:
         def step_plan(kind, stage, phase):
             return _step_plan(
                 layout,
-                component_present,
+                streamed,
                 scale_slot_span,
                 load_to_mfma_distance,
                 depth,
@@ -454,6 +469,7 @@ class Schedule:
                     load_to_mfma_distance[component_index]
                     for component_index, slot in enumerate(slots)
                     if slot is not None
+                    and streamed[component_index]
                     and (x + 1) % _scale_r(scale_slot_span, COMPONENTS[component_index])
                     == 0
                 ]
@@ -470,7 +486,7 @@ class Schedule:
         # their twins sit in the `copy_period` steps after it. `reach(x) <= max(F)`,
         # so only steps below `max(F) - min(F) - 1` can fail.
         peeled = 1
-        present = [f for f, p in zip(load_to_mfma_distance, component_present) if p]
+        present = [f for f, p in zip(load_to_mfma_distance, streamed) if p]
         first_steady = -min(present)
         bound = 1
         for x in range(max(present) + first_steady - 1):
@@ -502,6 +518,7 @@ class Schedule:
         self._buffer_load_slots = gl.constexpr(buffer_load_slots)
         self._ds_read_slots = gl.constexpr(ds_read_slots)
         self.num_k = gl.constexpr(num_k)
+        self.a_scale_slab_tiles = gl.constexpr(a_scale_slab_tiles)
         self.depth = gl.constexpr(depth)
         self.unroll = gl.constexpr(unroll)
         self.peeled = gl.constexpr(peeled)
@@ -741,6 +758,10 @@ class Schedule:
     @gluon.constexpr_function
     def component_present(self, component):
         return self._component_present.value[component.index()]
+
+    @gluon.constexpr_function
+    def in_slab(self, component):
+        return component == A_SCALE and self.a_scale_slab_tiles.value > 0
 
     @gluon.constexpr_function
     def num_buffers(self, component):

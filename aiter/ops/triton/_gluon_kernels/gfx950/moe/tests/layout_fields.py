@@ -104,7 +104,7 @@ _ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
 
 # Opt-in tuning knobs added after the recorded baselines. A config prints one only when
 # it is set, so adding a knob that is off by default keeps the dump byte-identical.
-_OPT_IN_KNOBS = ("STATIC_K_TAIL",)
+_OPT_IN_KNOBS = ("STATIC_K_TAIL", "A_SCALE_PRELOAD")
 
 
 def _unset_opt_in(tc, name):

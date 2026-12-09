@@ -97,6 +97,16 @@ Per emitted step, `Schedule` stores:
 
 Note: `depth = max(L)`, not `max(F)`, so if the deepest ring is in registers, prologue step `-depth` copies nothing.
 
+**A-scale slab (`A_SCALE_PRELOAD`, `Schedule.a_scale_slab_tiles > 0`)**: the A scale is
+present but not streamed. It takes no part in `depth`, `buffer_period`, peeling, copies,
+commit groups or waits, and `_advance` never moves its pointer. `_run_buffered_pipeline`
+issues the slab's loads before the prologue copies and stores them to LDS after them,
+before step `-1`. The store then waits only for the slab's loads, and Triton's barrier
+pass puts one barrier between the store and the first DS read. Every step DS-reads its K
+tile from the slab (`_index` returns `ds_read_tile` for it, `Schedule.in_slab`). The slab
+holds every K tile, so a runtime `NUM_K` below `num_k_tiles(K)` still reads the right
+scales.
+
 ## Pane walk and slot ownership
 
 `_step_live` walks panes in `pane_index` order (`N` outer, `M` inner):

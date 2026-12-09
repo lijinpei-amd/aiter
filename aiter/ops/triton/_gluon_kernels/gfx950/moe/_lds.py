@@ -151,7 +151,7 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
 
 
 @gluon.jit
-def _alloc_comp(func_cfg, layout, component):
+def _alloc_comp(func_cfg, layout, component, A_SCALE_SLAB_TILES: gl.constexpr = 0):
     op: gl.constexpr = component.operand_index
     is_scale: gl.constexpr = component.is_scale
     if require_constexpr(
@@ -159,10 +159,12 @@ def _alloc_comp(func_cfg, layout, component):
         and layout.component_via_lds(component)
     ):
         ty: gl.constexpr = gl.uint8 if is_scale else func_cfg.operand_storage_ty(op)
+        if require_constexpr(op == 0 and is_scale and A_SCALE_SLAB_TILES > 0):
+            shape: gl.constexpr = layout.a_scale_slab_shape_tile(A_SCALE_SLAB_TILES)
+        else:
+            shape: gl.constexpr = layout.shape_tile(op, is_scale)
         lds_ptr = gl.allocate_shared_memory(
-            ty,
-            layout.shape_tile(op, is_scale),
-            layout=layout.lds_layout(op, is_scale),
+            ty, shape, layout=layout.lds_layout(op, is_scale)
         )
     else:
         lds_ptr: gl.constexpr = None
@@ -202,7 +204,7 @@ class LDSManager:
         self.b_scale_lds_ptr = _opt(b_scale_lds_ptr)
 
     @gluon.jit
-    def alloc(func_cfg, tuning_cfg, layout):
+    def alloc(func_cfg, tuning_cfg, layout, A_SCALE_SLAB_TILES: gl.constexpr = 0):
         """Static factory -- invoked as ``LDSManager.alloc(...)``, no ``self``.
 
         The leading axis runs over pipeline buffer *and* slot
@@ -216,7 +218,7 @@ class LDSManager:
         """
         a_payload_lds_ptr = _alloc_comp(func_cfg, layout, A_PAYLOAD)
         b_payload_lds_ptr = _alloc_comp(func_cfg, layout, B_PAYLOAD)
-        a_scale_lds_ptr = _alloc_comp(func_cfg, layout, A_SCALE)
+        a_scale_lds_ptr = _alloc_comp(func_cfg, layout, A_SCALE, A_SCALE_SLAB_TILES)
         b_scale_lds_ptr = _alloc_comp(func_cfg, layout, B_SCALE)
 
         return LDSManager(
@@ -325,6 +327,28 @@ class LDSManager:
                 scale = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF)
                 fragments = (scale,)
             return fragments
+
+    @gluon.jit
+    def load_a_scale_slab(self, hbm_ptr, hbm_offs):
+        """Load the A-scale slab into registers. ``hbm_offs`` is the offsets and the
+        optional mask that ``KernelLayout.scale_hbm_offsets`` gives for the slab."""
+        if require_constexpr(len(hbm_offs) > 1):
+            mask = hbm_offs[1]
+        else:
+            mask: gl.constexpr = None
+        return gl.amd.cdna4.buffer_load(
+            ptr=hbm_ptr,
+            offsets=hbm_offs[0],
+            mask=mask,
+            cache=self.tuning_cfg.token_scale_cache_modifier,
+        )
+
+    @gluon.jit
+    def store_a_scale_slab(self, slab):
+        """Write the A-scale slab to LDS. A K step then DS-reads K tile ``t`` of slot
+        ``s`` through ``ds_read_scale(0, t, s)``, as from a ring buffer."""
+        view: gl.constexpr = self.layout.a_scale_slab_lds_view_layout(slab.shape[1])
+        self.a_scale_lds_ptr.reinterpret(gl.uint8, slab.shape, view).store(slab)
 
     @gluon.jit
     def ds_read_scale(self, operand: gl.constexpr, SCALE_READ_IDX, slot: gl.constexpr):
