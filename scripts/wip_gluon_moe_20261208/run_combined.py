@@ -37,6 +37,19 @@ CASES = {
     "G1_a4w4_k7168": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=7168),
     "G1_a4w4_k2048": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=4096, K=2048),
     "G1_a4w4_bm128": dict(stage=1, dt="a4w4", bm=128, E=8, bpe=8, N=4096, K=4096),
+    "G1_a4w4_bm128_k7168": dict(stage=1, dt="a4w4", bm=128, E=8, bpe=8, N=4096, K=7168),
+    # K7168 at a TP8 width: takes the bm64_any entry, unlike the September shape.
+    "G1_a4w4_n512_k7168": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=512, K=7168),
+    "G1_a8w4_n512_k7168": dict(stage=1, dt="a8w4", bm=64, E=8, bpe=16, N=512, K=7168),
+    "G1_a4w4_n1024_k7168": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=1024, K=7168),
+    "G1_a4w4_n2048_k7168": dict(stage=1, dt="a4w4", bm=64, E=8, bpe=16, N=2048, K=7168),
+    "G1_a8w4": dict(stage=1, dt="a8w4", bm=64, E=8, bpe=16, N=4096, K=4096),
+    "G1_a8w4_k7168": dict(stage=1, dt="a8w4", bm=64, E=8, bpe=16, N=4096, K=7168),
+    "G1_a8w4_bm128": dict(stage=1, dt="a8w4", bm=128, E=8, bpe=8, N=4096, K=4096),
+    "G1_a8w4_bm128_k7168": dict(stage=1, dt="a8w4", bm=128, E=8, bpe=8, N=4096, K=7168),
+    # E256 top-8, T=4096: the A-scale sort pre-pass has an instance at these K.
+    "G1_a4w4_e256": dict(stage=1, dt="a4w4", bm=64, E=256, bpe=2, N=4096, K=4096),
+    "G1_a4w4_e256_k7168": dict(stage=1, dt="a4w4", bm=64, E=256, bpe=2, N=4096, K=7168),
 }
 
 DEFAULT_REBUILT_LLVM = os.environ.get(
@@ -392,17 +405,28 @@ def main():
 
     x_k_storage = K // 2 if dt == "a4w4" else K
     w_k_storage = K // 2
+    # RC_PAD_{A,AS,B}_BYTES pad the row stride of x, x scales and w (same values).
+    pad_a, pad_as, pad_b = (
+        int(os.environ.get(f"RC_PAD_{n}_BYTES", "0")) for n in ("A", "AS", "B")
+    )
     x = torch.randint(
         0, 120, (T if is_g1 else M, x_k_storage), dtype=torch.uint8, device=device
-    ).view(x_ty)
+    )
+    x = torch.nn.functional.pad(x, (0, pad_a))[:, :x_k_storage].view(x_ty)
     xs = torch.randint(
         122, 130, (T if is_g1 else M, K // 32), dtype=torch.uint8, device=device
     )
+    xs = torch.nn.functional.pad(xs, (0, pad_as))[:, : K // 32]
+    w = torch.randint(0, 120, (E, N, w_k_storage), dtype=torch.uint8, device=device)
     w = (
-        torch.randint(0, 120, (E, N, w_k_storage), dtype=torch.uint8, device=device)
+        torch.nn.functional.pad(w, (0, pad_b))[:, :, :w_k_storage]
         .view(w_ty)
         .transpose(-1, -2)
     )
+    if pad_a or pad_as or pad_b:
+        print(
+            f"PAD x.stride={x.stride()} xs.stride={xs.stride()} w.stride={w.stride()}"
+        )
     ws_raw = torch.randint(
         122, 130, (E, N, K // 32), dtype=torch.uint8, device=device
     ).transpose(-1, -2)
@@ -442,11 +466,21 @@ def main():
     # exact same kernel config and zero auxiliary kernels run inside the timed window.
     a_scales, a_shuffled = xs, False
     a_scale_stride_m, a_scale_stride_k = xs.stride(0), xs.stride(1)
-    if _a_sort_requested(cfg, is_g1, g_indx):
+    # RC_RAW_A_SCALES=1 keeps the raw A scales even where the sort pre-pass runs.
+    raw_a = os.environ.get("RC_RAW_A_SCALES", "0") == "1"
+    if not raw_a and _a_sort_requested(cfg, is_g1, g_indx):
         shuffled_a = _sorted_shuffle_a_scales(xs, rdata, g_indx, K, cfg)
         if shuffled_a is not None:
             a_scales, a_shuffled = shuffled_a, True
             a_scale_stride_m, a_scale_stride_k = 0, 32
+            # The pre-pass the launch runs per call, timed here (sort map memoised).
+            ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            ev0.record()
+            for _ in range(20):
+                _sorted_shuffle_a_scales(xs, rdata, g_indx, K, cfg)
+            ev1.record()
+            torch.cuda.synchronize()
+            print(f"APREP us={ev0.elapsed_time(ev1) * 1000 / 20:.2f}")
 
     cfg_eff = dict(
         cfg,
@@ -582,6 +616,7 @@ def main():
                     k: getattr(sch, k).value
                     for k in (
                         "num_k",
+                        "a_scale_slab_tiles",
                         "depth",
                         "unroll",
                         "peeled",
