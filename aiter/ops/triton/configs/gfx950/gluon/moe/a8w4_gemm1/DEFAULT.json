@@ -95,7 +95,8 @@
     "bm64_any": {
         "HALF_M_TILE": true,
         "ALLOW_B_VIA_LDS": false,
-        "B_PRESHUFFLED": true
+        "B_PRESHUFFLED": true,
+        "A_SCALE_PRELOAD": true
     },
     "bm64_half": {
         "result_cache_modifier": ".cs"

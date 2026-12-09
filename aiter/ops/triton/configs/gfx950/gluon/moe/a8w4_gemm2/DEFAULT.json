@@ -84,7 +84,8 @@
         "B_SCALE_SHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
-        "ALLOW_B_SCALE_VIA_LDS": false
+        "ALLOW_B_SCALE_VIA_LDS": false,
+        "A_SCALE_PRELOAD": true
     },
     "bm128_half": {
         "HALF_M_TILE": true,

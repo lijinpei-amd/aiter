@@ -593,6 +593,8 @@ def test_gpu_4x2_per_op_loop_wait_asyncmark_emits_vmcnt():
         WARP_PIPELINE=int(WarpPipeline.NONE),
         B_SCALE_SHUFFLED=False,
         HALF_M_TILE=False,
+        # The clamped waits come from the A-scale ring; a slab has none.
+        A_SCALE_PRELOAD=False,
     )
     kernel = host.moe_gemm_gluon(
         y,

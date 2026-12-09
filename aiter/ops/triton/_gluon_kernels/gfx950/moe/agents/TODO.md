@@ -729,3 +729,52 @@ per-window cap on DS and VALU was tried before and regressed (`lgkmcnt` waits sp
 Try instead: pack the scales of the first post-loop step inside the last loop step, or
 read A scales as packed words. `STATIC_K_TAIL` alone did not help here (cold 156.6 ->
 158.3 us, warm 164.4 -> 162.0 us).
+
+## A-scale slab (`A_SCALE_PRELOAD`): the K 7168 prologue and the sort pre-pass
+
+Priority: medium. Done 2026-12-09: a raw A scale through LDS can live in a slab that
+holds all of K, filled once before the K loop (LAYOUT.md, A-scale slab). The slab
+removes the L2 to vL1D overfetch of the per-step A-scale copies: on `G1_a4w4` the L2
+to vL1D traffic went 1647 -> 1427 MB. Measured with CoExec, E8, cold and warm medians
+of two rounds, bit-identical, no scratch, `scripts/wip_gluon_moe_20261208/run_combined.py`:
+
+| Launch (entry) | Cold us | Warm us |
+|---|---|---|
+| a4w4 GEMM1 block_m 64, N 4096, K 4096 (`bm64_any`) | 164.9 -> 152.6 | 132.3 -> 118.7 |
+| a4w4 GEMM1 block_m 64, N 2048, K 7168 (`bm64_any`) | 129.3 -> 119.0 | 104.0 -> 96.1 |
+| a4w4 GEMM1 block_m 64, N 1024, K 7168 (`bm64_any`) | 70.0 -> 64.3 | 49.3 -> 49.7 |
+| a4w4 GEMM1 block_m 64, N 512, K 7168 (`bm64_any`) | 37.1 -> 34.0 | 37.4 -> 38.7 |
+| a4w4 GEMM1 block_m 128, N 4096, K 4096 (`bm128_any`) | 128.3 -> 116.4 | 112.5 -> 104.7 |
+| a8w4 GEMM1 block_m 64, N 4096, K 4096, with `STATIC_K_TAIL` (`bm64_any`) | 184.0 -> 169.3 | 178.1 -> 164.4 |
+| a4w4 GEMM2 block_m 128, N 7168, K 2048 (`bm128_any`) | 119.1 -> 117.5 | 123.7 -> 122.5 |
+| a4w4 GEMM2 block_m 128, N 7168, K 4096 (`bm128_any`) | 204.0 -> 190.5 | 202.3 -> 188.7 |
+| a8w4 GEMM2 block_m 128, N 7168, K 2048 (`bm128_any`) | 157.9 -> 150.9 | 164.8 -> 161.6 |
+
+The a4w4 GEMM2 K 2048 warm row drops one round of 156 us. Not set:
+
+- a8w4 GEMM1 block_m 128. With CoExec, K 4096 went 149.0 -> 150.8 us cold and 157.2 ->
+  158.0 us warm, and K 7168 went 240.1 -> 239.1 us cold and 246.0 -> 256.9 us warm.
+  With stock LLVM, on top of `STATIC_K_TAIL`, it gained 1.5% (K 4096) and 3.1% (K 7168)
+  cold.
+- The a4w4 September shape (block_m 64, N 4096, K 7168, Python tile). Stock LLVM:
+  264.6 -> 240.7 us cold, but 231.9 -> 243.1 us warm and 191.2 -> 197.1 us in the
+  serialized-dispatch PMC run. CoExec: 263.4 -> 248.2 us cold, 228.7 -> 222.6 us warm.
+
+Open:
+
+1. **The K 7168 prologue.** At K 7168 (block_m 64) a wave reaches its first MFMA about
+   2.1k cycles later with the slab (ATT, `G1_a4w4_k7168`, stock LLVM: 1.8k -> 3.9k
+   cycles from the first buffer load). At K 4096 the time stays at 1.5k cycles with
+   and without the slab. At K 7168 LLVM does not move the first MFMAs above the barrier
+   of step 0. This is the warm loss at N 512 and at the September shape. Fix it, then
+   measure the September shape again. The fill is not the cause: each K tile's DS write
+   is free of bank conflicts, and every enabled tile fits the whole slab, so a fill in
+   chunks does not help.
+2. **Drop the A-scale sort pre-pass.** Where the host has a sort instance (E 256), GEMM1
+   reads sorted-shuffled A scales, and the slab does not apply. E256 top-8, T 4096,
+   block_m 64, N 4096, K 4096, stock LLVM: the GEMM takes 619.8 us cold with sorted
+   scales, 657.6 us with raw scales and 621.8 us with raw scales in the slab. The
+   pre-pass costs 26 us per call, so raw scales with the slab save about 4% end to end.
+   To do it, the entry sets `A_SCALE_SORTED_SHUFFLED` false, and the half-height tile
+   (`bm64_half_tile`, which takes the launch's A-scale copy) needs the slab too.
+   Measure the `_half` and the small-grid launches first.

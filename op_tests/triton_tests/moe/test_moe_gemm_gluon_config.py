@@ -2231,6 +2231,46 @@ def test_environment_wins_over_the_a8w4_gemm1_b_ring(monkeypatch):
         assert config["B_NUM_BUFFER"] == 3
 
 
+_A_SCALE_PRELOAD_ENTRIES = [
+    # (dq_a, block_m, N, K, apply_swiglu, preload)
+    (DtypeQuant.MXFP4, 64, 4096, 4096, True, True),  # a4w4 GEMM1 bm64_any
+    (DtypeQuant.MXFP4, 64, 512, 7168, True, True),  # bm64_any at K 7168
+    (DtypeQuant.MXFP4, 128, 4096, 4096, True, True),  # a4w4 GEMM1 bm128_any
+    (DtypeQuant.MXFP8, 64, 4096, 4096, True, True),  # a8w4 GEMM1 bm64_any
+    (DtypeQuant.MXFP8, 128, 4096, 4096, True, False),  # a8w4 GEMM1 bm128_any
+    (DtypeQuant.MXFP8, 128, 4096, 7168, True, False),  # its H7168-I2048 shape entry
+    (DtypeQuant.MXFP4, 128, 7168, 2048, False, True),  # a4w4 GEMM2 bm128_any
+    (DtypeQuant.MXFP8, 128, 7168, 2048, False, True),  # a8w4 GEMM2 bm128_any
+    (DtypeQuant.MXFP4, 64, 4096, 7168, True, False),  # takes no family tile entry
+]
+
+
+@pytest.mark.parametrize(
+    "dq_a, block_m, N, K, apply_swiglu, preload", _A_SCALE_PRELOAD_ENTRIES
+)
+def test_family_a_scale_preload(dq_a, block_m, N, K, apply_swiglu, preload):
+    """An entry that sets A_SCALE_PRELOAD gets the A-scale slab for raw A scales."""
+    dq_b = DtypeQuant.MXFP4
+    config = conf._default_launch_config(
+        block_m, N, K, dq_a, dq_b, False, apply_swiglu, many_blocks=True
+    )
+    assert config["A_SCALE_PRELOAD"] is preload
+    # The host reads raw A scales when the sort pre-pass does not run.
+    raw = dict(config, A_SCALE_SORTED_SHUFFLED=False)
+    assert conf._launch_error(conf._cfg_key(raw), dq_a, dq_b, N, K) is None
+    tc = conf._probe_tuning_config(raw, dq_a, dq_b)
+    assert (KernelLayout(tc).a_scale_slab_tiles(tc, K) > 0) is preload
+
+
+def test_environment_wins_over_the_family_a_scale_preload(monkeypatch):
+    monkeypatch.setenv("AITER_TRITON_MOE_GLUON_A_SCALE_PRELOAD", "0")
+    for dq_a, block_m, N, K, apply_swiglu, _ in _A_SCALE_PRELOAD_ENTRIES:
+        config = conf._default_launch_config(
+            block_m, N, K, dq_a, DtypeQuant.MXFP4, False, apply_swiglu
+        )
+        assert config["A_SCALE_PRELOAD"] is False
+
+
 class _HostMetadataOnlyTensor:
     """Fake tensor exposing only host shape/size metadata and rejecting device ops."""
 

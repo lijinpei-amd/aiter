@@ -96,7 +96,8 @@
         "HALF_M_TILE": true,
         "ALLOW_B_VIA_LDS": false,
         "B_PRESHUFFLED": true,
-        "STATIC_K_TAIL": true
+        "STATIC_K_TAIL": true,
+        "A_SCALE_PRELOAD": true
     },
     "bm64_half": {
         "result_cache_modifier": ".cs"
@@ -139,7 +140,8 @@
         "SCHED_MODE": 4,
         "DS_READ_A_PAYLOAD_IN_MFMA": true,
         "ALLOW_B_VIA_LDS": false,
-        "B_PRESHUFFLED": true
+        "B_PRESHUFFLED": true,
+        "A_SCALE_PRELOAD": true
     },
     "bm128_n6144_k7168_any": {},
     "bm128_half": {
