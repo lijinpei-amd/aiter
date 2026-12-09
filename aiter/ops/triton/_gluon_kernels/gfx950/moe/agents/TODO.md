@@ -799,3 +799,34 @@ Open:
    To do it, the entry sets `A_SCALE_SORTED_SHUFFLED` false, and the half-height tile
    (`bm64_half_tile`, which takes the launch's A-scale copy) needs the slab too.
    Measure the `_half` and the small-grid launches first.
+
+## Pad A rows or K strides for vL1D and L2 set conflicts: measured, no win
+
+Priority: low. Proposal: pad the row stride of A (+128 B) or the K stride (+256 FP4
+values) so that the rows of a tile spread over the 4 vL1D tag sets (`TCP_TAGRAM0..3`)
+and the 16 L2 channels.
+
+Measured 2026-12-09 on `G1_a4w4` (block_m 64, N 4096, K 4096, E8, 16 M blocks per
+expert), stock LLVM, `scripts/wip_gluon_moe_20261208/run_combined.py`
+(`RC_PAD_A_BYTES`, `RC_PAD_AS_BYTES`, `RC_PAD_B_BYTES`), bit-identical. PMC is the
+serialized-dispatch run; L2 to vL1D is `TCP_TCC_READ_REQ` at 128 B:
+
+| Layout | Warm us | Cold us | PMC us | L2 hit | L2 to vL1D | vL1D pending stall |
+|---|---|---|---|---|---|---|
+| Not padded | 138.7 | 163.2 | 108.0 | 92.0% | 1647 MB | 11.4M cycles |
+| A rows +128 B | 142.5 | 165.3 | 108.9 | 91.8% | 1649 MB | 12.0M cycles |
+| A and A-scale rows +128 B | 139.3 | 162.8 | 107.3 | 91.8% | 1647 MB | 11.0M cycles |
+| B rows +128 B | 143.7 | 163.9 | 109.0 | 92.0% | 1648 MB | 11.9M cycles |
+| A-scale slab | 138.8 | 152.8 | 106.6 | 90.9% | 1427 MB | 15.9M cycles |
+| A-scale slab, A rows +128 B | 140.2 | 154.3 | 106.1 | 90.6% | 1427 MB | 15.9M cycles |
+
+Padding does not change the L2 to vL1D traffic or the L2 hit rate, and the times stay
+within the noise. The traffic comes from the access pattern, not from set conflicts:
+the A-scale slab, which removes the A-scale overfetch, cuts it by 13%. In the
+prototype, a K stride of 4352 for every operand raised the vL1D pending stalls by 24%.
+
+A layout with the rows of each M block contiguous in HBM needs a pre-pass for GEMM1,
+because the routing gathers the A rows. The A scales have one
+(`A_SCALE_SORTED_SHUFFLED`). GEMM2 gets this layout with no pre-pass: GEMM1 writes it
+(`OUT_PAYLOAD_SORTED_PRESHUFFLED`) and GEMM2 reads it (`A_PAYLOAD_SORTED_PRESHUFFLED`).
+Do not pad.
