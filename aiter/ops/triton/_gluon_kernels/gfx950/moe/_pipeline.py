@@ -629,13 +629,7 @@ def _step_live(pc, ptrs, buffers, regs, step, STEP: gl.constexpr):
             a_scale += asm + asf
             b_scale += bsm + bsf
             acc += (value,)
-    has_register_component: gl.constexpr = (
-        layout.component_in_reg(A_PAYLOAD)
-        or layout.component_in_reg(B_PAYLOAD)
-        or (sched.component_present(A_SCALE) and layout.component_in_reg(A_SCALE))
-        or (sched.component_present(B_SCALE) and layout.component_in_reg(B_SCALE))
-    )
-    if require_constexpr(IN_LOOP and has_register_component and not warp):
+    if require_constexpr(IN_LOOP and not warp):
         amd_sched_barrier()
     if require_constexpr(not IN_LOOP):
         buffers = _rotate_buffers(buffers, sched, layout, PHASE)

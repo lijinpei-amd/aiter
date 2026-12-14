@@ -942,7 +942,7 @@ def test_direct_b2_fills_k_plus_1_while_mfma_consumes_k(soff, monkeypatch):
     }
 
 
-def test_lds_b_has_only_the_existing_seed_sched_barrier(monkeypatch):
+def test_lds_b_emits_loop_step_sched_barriers(monkeypatch):
     tc = _Config(
         WaitCommitScheme.PER_STAGE_WHOLE,
         (3, 3, 3, 3),
@@ -952,8 +952,14 @@ def test_lds_b_has_only_the_existing_seed_sched_barrier(monkeypatch):
     num_k = tc.minimum_num_k() + 1
     machine = _execute(tc, num_k, monkeypatch)
 
-    assert any(in_loop for step, in_loop in machine.steps)
-    assert _sched_barrier_stream(machine) == [(-1, False, False, 0)]
+    in_loop_steps = _assert_direct_b_stage_barriers(machine)
+    assert in_loop_steps
+    for step in in_loop_steps:
+        assert [
+            op
+            for event_step, in_loop, drain, op, component, value, mini in machine.events
+            if in_loop and not drain and event_step == step
+        ][-1] == "sched_barrier"
 
 
 def test_compiler_pipeline_owns_register_stage_ordering(monkeypatch):

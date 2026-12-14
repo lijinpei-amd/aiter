@@ -107,7 +107,7 @@ Note: `depth = max(L)`, not `max(F)`, so if the deepest ring is in registers, pr
    - `mem` region: memory-region DS reads, then copies (`issued`) in `COMPONENTS` order with their commits.
    - `mfma` region: MFMAs for K tile `x` (when `dot`), then MFMA-region DS reads; last pane advances HBM pointers.
    - `commit` region: `PER_STAGE_WHOLE` commit after the last pane (when the step copied through LDS).
-3. `sched_barrier` after a loop step with a register ring (when not under `WARP_PIPELINE=1`); straight-line steps rotate register rings. Prologue step `-1` also emits `sched_barrier` before pane 0's `mem` region.
+3. `sched_barrier` after every loop step (when not under `WARP_PIPELINE=1`); straight-line steps rotate register rings. Prologue step `-1` also emits `sched_barrier` before pane 0's `mem` region.
 
 `WARP_PIPELINE=1` marks the regions as `TritonAMDGPUWarpPipeline` stages in loop steps only.
 
