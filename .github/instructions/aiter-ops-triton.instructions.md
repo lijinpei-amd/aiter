@@ -175,8 +175,9 @@ In MOE dispatch tables, flag:
   without `"B_PRESHUFFLED": true`; a `_half` key other than `HALF_M_TILE` and
   `result_cache_modifier` (the launch keys: they ask for the half-height tile and
   set its result policy); a `_many` key other than `expert_cache_modifier`,
-  `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED` and
-  `GROUP_M`; a launch key in a `_small` or `_n<N>_k<K>_` entry.
+  `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED`,
+  `GROUP_M` and `XCD_CHUNK_SIZE`; a launch key in a `_small` or
+  `_n<N>_k<K>_` entry.
   Do not flag a GEMM1 `_small` or shape entry that repeats keys of `_any`: unlike
   GEMM2, it is not merged over `_any`. Do not flag a GEMM1 block_m 64 or 128 entry
   with only a few tile keys: it changes the tile of a Python override.

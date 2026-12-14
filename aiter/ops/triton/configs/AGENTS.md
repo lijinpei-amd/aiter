@@ -220,7 +220,7 @@ there is no file. Do not change the returned dict.
 | `A8W4` | `triton` | `bm<block_m>_n<N>_k<K>` | `BLOCK_SIZE_N`, `BLOCK_SIZE_K`, `num_warps`, `num_stages`, `waves_per_eu`, `matrix_instr_nonkdim` |
 | `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
-| `A4W4-GEMM1`, `A8W4-GEMM1`, `A8W8-GEMM1` | `gluon` (gfx950) | `bm<block_m>_any`; optional `bm<block_m>_small`, `bm<block_m>_n<N>_k<K>_any`, `bm<block_m>_n<N>_k<K>_small`, `bm<block_m>_half`, `bm<block_m>_half_tile` and `bm<block_m>_many` | tile keys: the same keys as the `*-GEMM2` families; launch keys: `HALF_M_TILE`, `result_cache_modifier`; `bm<block_m>_many` keys: `expert_cache_modifier`, `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED`, `GROUP_M` |
+| `A4W4-GEMM1`, `A8W4-GEMM1`, `A8W8-GEMM1` | `gluon` (gfx950) | `bm<block_m>_any`; optional `bm<block_m>_small`, `bm<block_m>_n<N>_k<K>_any`, `bm<block_m>_n<N>_k<K>_small`, `bm<block_m>_half`, `bm<block_m>_half_tile` and `bm<block_m>_many` | tile keys: the same keys as the `*-GEMM2` families; launch keys: `HALF_M_TILE`, `result_cache_modifier`; `bm<block_m>_many` keys: `expert_cache_modifier`, `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED`, `GROUP_M`, `XCD_CHUNK_SIZE` |
 | `A4W4-GEMM2`, `A8W4-GEMM2`, `A8W8-GEMM2` | `gluon` (gfx950) | `bm<block_m>_any`, optional `bm<block_m>_small`, `bm<block_m>_many`, `bm<block_m>_multi`, `bm<block_m>_half` and `bm<block_m>_half_tile` | keys of the gfx950 Gluon MoE tuning config, e.g. `BLOCK_N`, `BLOCK_K`, `SLOT_M`, `SLOT_N`, `mfma_instr_shape`, `warps_per_cta`, `tiles_per_warp`, `NUM_LDS_BUFFER`, `K_UNROLL`, `VGPR_PREFETCH_K`, `WAVES_PER_EU`, `WAIT_COMMIT_SCHEME`, `SOFF_UNROLL`, `GROUP_M`, `TILE_SCHED`, `HALF_M_TILE`, `result_cache_modifier`, `B_SCALE_SHUFFLED`, `B_PRESHUFFLED`, `ALLOW_B_VIA_LDS` |
 | `MOE-REDUCE` | `triton` | `default`, optional `grouped_combine` | `BLOCK_N`, `num_warps`, `X_CACHE_MODIFIER` |
 
@@ -266,9 +266,9 @@ there is no file. Do not change the returned dict.
   - An optional `bm<block_m>_many` entry holds only cache-policy and
     tile-schedule keys (`_GEMM1_MANY_ENV`: `expert_cache_modifier`,
     `expert_scale_cache_modifier`, `result_cache_modifier`, `TILE_SCHED`,
-    `GROUP_M`) and overlays any tile when the experts average more than four M
-    blocks (`_many_blocks` in `moe_op_gemm_gluon.py`: M > 4 · block_m · E) on a
-    non-small grid.
+    `GROUP_M`, `XCD_CHUNK_SIZE`) and overlays any tile when the experts average
+    more than four M blocks (`_many_blocks` in `moe_op_gemm_gluon.py`:
+    M > 4 · block_m · E) on a non-small grid.
   - An optional `bm<block_m>_half_tile` entry lists the tile keys of the
     half-height tile of a block_m launch, on top of the `block_m / 2` config. The
     Python code keeps the eligibility checks (`_gemm1_half_m_config`): the second
@@ -316,6 +316,12 @@ there is no file. Do not change the returned dict.
   for. The input sets the real layout (`swizzle_mx_scale`). The host sets the
   flag from the input in a tuned or default config. An explicit `config=` must
   match the input, else the host raises `ValueError`.
+
+For the three XCD tile schedules, a positive `XCD_CHUNK_SIZE` sets the number
+of tiles assigned to each XCD per cycle. An incomplete cycle keeps its PID
+order. Zero maps the whole grid across XCDs. The product of `XCD_CHUNK_SIZE`
+and `NUM_XCDS` must fit in signed 32-bit arithmetic.
+`AITER_TRITON_MOE_GLUON_XCD_CHUNK_SIZE` overrides a family entry.
 
 ## Conv
 

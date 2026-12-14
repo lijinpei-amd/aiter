@@ -602,6 +602,7 @@ def get_gluon_config_uncached(
             ),
             "GROUP_M": _env_int("AITER_TRITON_MOE_GLUON_GROUP_M", 4),
             "NUM_XCDS": _env_int("AITER_TRITON_MOE_GLUON_NUM_XCDS", 8),
+            "XCD_CHUNK_SIZE": _env_int("AITER_TRITON_MOE_GLUON_XCD_CHUNK_SIZE", 0),
             "token_cache_modifier": _env_cache_modifier(
                 "TOKEN_CACHE_MODIFIER", "", "TOKEN_MOD"
             ),
@@ -817,6 +818,7 @@ _FAMILY_ENV = {
             "VGPR_PREFETCH_K",
             "WAIT_COMMIT_SCHEME",
             "WAVES_PER_EU",
+            "XCD_CHUNK_SIZE",
         )
     },
     "NUM_LDS_BUFFER": ("NB",),
@@ -858,6 +860,7 @@ _GEMM1_MANY_ENV = {
         "result_cache_modifier",
         "TILE_SCHED",
         "GROUP_M",
+        "XCD_CHUNK_SIZE",
     )
 }
 

@@ -68,11 +68,9 @@ indexes.
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid, remap_xcd
-
 from aiter.ops.triton._gluon_kernels.gfx950.moe._epilogue import (
-    _EpilogueOutputs,
     _epilogue_store,
+    _EpilogueOutputs,
     _stage_epilogue_inputs,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import require_constexpr
@@ -93,6 +91,11 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate,
     validate_pipeline,
+)
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+    pid_grid,
+    remap_xcd,
+    remap_xcd_chunked,
 )
 
 _TS_XCD_GROUP_M: gl.constexpr = gl.constexpr(int(TileSched.XCD_GROUP_M))
@@ -143,7 +146,15 @@ def _moe_gemm_body(
         total_tiles = unpadded_m * grid_n
         if pid >= total_tiles:
             return
-        rp = remap_xcd(pid, total_tiles, tuning_cfg.NUM_XCDS)
+        if require_constexpr(tuning_cfg.XCD_CHUNK_SIZE > 0):
+            rp = remap_xcd_chunked(
+                pid,
+                total_tiles,
+                tuning_cfg.NUM_XCDS,
+                tuning_cfg.XCD_CHUNK_SIZE,
+            )
+        else:
+            rp = remap_xcd(pid, total_tiles, tuning_cfg.NUM_XCDS)
         # Every expert occupies a contiguous span in expt_block_pid_map with
         # block_id = 0..bpe_e-1, so m_probe = rp // grid_n identifies the expert
         # without extra HBM loads.
@@ -179,9 +190,18 @@ def _moe_gemm_body(
             # grid-persistent mode would forfeit this early return, which is why it is out
             # of scope here.
             unpadded_m = gl.load(rt.expt_offs_sum)
-            if pid >= unpadded_m * grid_n:
+            total_tiles = unpadded_m * grid_n
+            if pid >= total_tiles:
                 return
-            pid = remap_xcd(pid, unpadded_m * grid_n, tuning_cfg.NUM_XCDS)
+            if require_constexpr(tuning_cfg.XCD_CHUNK_SIZE > 0):
+                pid = remap_xcd_chunked(
+                    pid,
+                    total_tiles,
+                    tuning_cfg.NUM_XCDS,
+                    tuning_cfg.XCD_CHUNK_SIZE,
+                )
+            else:
+                pid = remap_xcd(pid, total_tiles, tuning_cfg.NUM_XCDS)
             pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, tuning_cfg.GROUP_M)
         elif require_constexpr(tuning_cfg.TILE_SCHED == _TS_GROUP_M):
             pid_m, pid_n = pid_grid(pid, grid_m, grid_n, tuning_cfg.GROUP_M)

@@ -110,7 +110,15 @@ def validate(tc, N, K, layout=None):
         tc.GROUP_M.value >= min_group_m,
         f"GROUP_M ({tc.GROUP_M.value}) must be at least {min_group_m}",
     )
-    check(tc.NUM_XCDS.value >= 1, f"NUM_XCDS ({tc.NUM_XCDS.value}) must be at least 1")
+    num_xcds = tc.NUM_XCDS.value
+    chunk_size = tc.XCD_CHUNK_SIZE.value
+    check(num_xcds >= 1, f"NUM_XCDS ({num_xcds}) must be at least 1")
+    check(chunk_size >= 0, f"XCD_CHUNK_SIZE ({chunk_size}) must be non-negative")
+    check(
+        num_xcds * chunk_size < (1 << 31),
+        f"XCD_CHUNK_SIZE ({chunk_size}) times NUM_XCDS ({num_xcds}) "
+        "must fit in signed int32",
+    )
     check(
         tc.SCHED_MODE.value
         in (

@@ -470,6 +470,8 @@ class TuningSpec(NamedTuple):
     #: Read operand A's payload from a 16x16 B preshuffled tensor in padded
     #: ``pid_m * BLOCK_M`` block space (sorted rows, no gather).
     A_PAYLOAD_SORTED_PRESHUFFLED: bool = False
+    #: Tiles assigned to each XCD per remap cycle. Zero remaps the whole grid.
+    XCD_CHUNK_SIZE: int = 0
 
 
 class ActivationSpec(NamedTuple):

@@ -6,12 +6,14 @@
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.gfx950.moe import moe_gemm as kernel
 from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
@@ -21,6 +23,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     _moe_gluon_gemm2,
     moe_gemm_launch_metadata,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._quant import (
     mxfp4_quant_gluon,
@@ -270,11 +273,12 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         with pytest.raises(AssertionError, match="output_quant"):
             validate(bad_out_tc, 1024, 2048)
 
-    # Invalid TILE_SCHED, GROUP_M, NUM_XCDS rejected.
+    # Invalid TILE_SCHED, GROUP_M, NUM_XCDS, XCD_CHUNK_SIZE rejected.
     for key, val, pattern in (
         ("TILE_SCHED", 99, "TILE_SCHED"),
         ("GROUP_M", 0, "GROUP_M"),
         ("NUM_XCDS", 0, "NUM_XCDS"),
+        ("XCD_CHUNK_SIZE", -1, "XCD_CHUNK_SIZE"),
     ):
         with pytest.raises(AssertionError, match=pattern):
             validate(_make_tc(dict(cfg, **{key: val})), 1024, 2048)
@@ -345,6 +349,67 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
             1024,
             2048,
         )
+
+
+def test_validate_xcd_chunk_cycle_fits_int32():
+    cfg = dict(
+        _base_cfg(), TILE_SCHED=int(TileSched.XCD_GROUP_M), GROUP_M=4, NUM_XCDS=8
+    )
+    max_chunk_size = ((1 << 31) - 1) // cfg["NUM_XCDS"]
+    assert conf._cval(
+        validate(_make_tc(dict(cfg, XCD_CHUNK_SIZE=max_chunk_size)), 1024, 2048)
+    )
+    with pytest.raises(AssertionError, match="XCD_CHUNK_SIZE.*signed int32"):
+        validate(_make_tc(dict(cfg, XCD_CHUNK_SIZE=max_chunk_size + 1)), 1024, 2048)
+
+
+@pytest.mark.parametrize(
+    "tile_sched",
+    [
+        TileSched.XCD_GROUP_M,
+        TileSched.XCD_EXPERT_NMAJOR,
+        TileSched.XCD_EXPERT_NMAJOR_SNAKE,
+    ],
+)
+@pytest.mark.parametrize(
+    "chunk_size,expected_order",
+    [
+        (0, [0, 5, 1, 6, 2, 7, 3, 8, 4]),
+        (3, [0, 3, 1, 4, 2, 5, 6, 7, 8]),
+    ],
+)
+def test_xcd_dispatch_pid_order(monkeypatch, tile_sched, chunk_size, expected_order):
+    # One N tile and GROUP_M=1 make the first PID map lookup expose the remapped PID.
+    # Nine live CTAs cover one full six-tile cycle and a three-tile tail.
+    rt = SimpleNamespace(expt_offs_sum=-1, expt_block_pid_map=0)
+    cfg = SimpleNamespace(
+        HALF_M_TILE=False,
+        TILE_SCHED=int(tile_sched),
+        NUM_XCDS=2,
+        GROUP_M=1,
+        XCD_CHUNK_SIZE=chunk_size,
+    )
+    seen = []
+
+    def load(address):
+        if address == rt.expt_offs_sum:
+            return len(expected_order)
+        seen.append(address)
+        return -1  # Exercise the PID lookup and return before running the GEMM.
+
+    monkeypatch.setattr(gl, "load", load)
+    monkeypatch.setattr(gl, "static_assert", check)
+    monkeypatch.setattr(gl, "program_id", lambda _: pid)
+    monkeypatch.setattr(kernel, "pid_grid", kernel.pid_grid.fn)
+    monkeypatch.setattr(kernel, "remap_xcd", kernel.remap_xcd.fn)
+    monkeypatch.setattr(kernel, "remap_xcd_chunked", kernel.remap_xcd_chunked.fn)
+
+    grid_m = len(expected_order) + 2
+    for pid in range(grid_m):
+        kernel._moe_gemm_body.fn(
+            None, None, None, rt, None, 0, None, grid_m, 1, None, cfg, None, 0, 0, 0
+        )
+    assert seen == expected_order
 
 
 def test_validate_split_accepts_even_num_n_slots_and_rejects_single_slot():
@@ -1147,18 +1212,21 @@ def test_gpu_split_four_n_slots_matches_interleaved(
 
 
 @pytest.mark.parametrize(
-    "tile_sched,group_m",
+    "tile_sched,group_m,xcd_chunk",
     [
-        (TileSched.XCD_EXPERT_NMAJOR, 0),
-        (TileSched.XCD_EXPERT_NMAJOR, 4),
-        (TileSched.XCD_EXPERT_NMAJOR, 16),
-        (TileSched.XCD_EXPERT_NMAJOR_SNAKE, 4),
+        (TileSched.XCD_EXPERT_NMAJOR, 0, 0),
+        (TileSched.XCD_EXPERT_NMAJOR, 4, 0),
+        (TileSched.XCD_EXPERT_NMAJOR, 16, 0),
+        (TileSched.XCD_EXPERT_NMAJOR_SNAKE, 4, 0),
+        (TileSched.XCD_EXPERT_NMAJOR, 8, 3),
+        (TileSched.XCD_EXPERT_NMAJOR_SNAKE, 4, 3),
+        (TileSched.XCD_GROUP_M, 4, 3),
     ],
 )
 def test_gpu_xcd_expert_nmajor_matches_xcd_group_m_on_skewed_experts(
-    tile_sched, group_m
+    tile_sched, group_m, xcd_chunk
 ):
-    """Per-expert N-major tile schedules match XCD_GROUP_M bit-for-bit on skewed experts."""
+    """Check bitwise parity across XCD schedules with skewed experts."""
     _require_gfx950()
     torch.manual_seed(17)
     # Mix empty (0), partial (17, 65), exact (128), and multi-group (333, 600) experts.
@@ -1183,8 +1251,15 @@ def test_gpu_xcd_expert_nmajor_matches_xcd_group_m_on_skewed_experts(
     base_cfg = conf._default_launch_config(
         128, N, K, DtypeQuant.MXFP4, DtypeQuant.MXFP4, False, True
     )
-    cfg_ref = dict(base_cfg, TILE_SCHED=int(TileSched.XCD_GROUP_M), GROUP_M=4)
-    cfg_new = dict(base_cfg, TILE_SCHED=int(tile_sched), GROUP_M=group_m)
+    cfg_ref = dict(
+        base_cfg, TILE_SCHED=int(TileSched.XCD_GROUP_M), GROUP_M=4, XCD_CHUNK_SIZE=0
+    )
+    cfg_new = dict(
+        base_cfg,
+        TILE_SCHED=int(tile_sched),
+        GROUP_M=group_m,
+        XCD_CHUNK_SIZE=xcd_chunk,
+    )
 
     y_ref = torch.empty((1, M, N // 2), dtype=torch.bfloat16, device="cuda")
     y_new = torch.empty((1, M, N // 2), dtype=torch.bfloat16, device="cuda")
