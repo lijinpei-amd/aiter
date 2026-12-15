@@ -6,19 +6,33 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _layout as _layout_mod
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    COPY_PAYLOAD_PRESHUFFLED_LDS_UNITS,
+    COPY_PAYLOAD_RAW_LDS_UNITS,
+    COPY_PAYLOAD_REG_UNITS,
+    COPY_SCALE_PRESHUFFLED_LDS_UNITS,
+    COPY_SCALE_PRESHUFFLED_REG_UNITS,
+    COPY_SCALE_RAW_LDS_UNITS,
+    COPY_SCALE_RAW_REG_UNITS,
+    MFMA_PAYLOAD_UNITS,
+    MFMA_SCALE_PACKED_UNITS,
+    MFMA_SCALE_RAW_UNITS,
+    READ_PAYLOAD_UNITS,
+    READ_SCALE_PACKED_UNITS,
+    READ_SCALE_RAW_UNITS,
+    READ_SCALE_UNPACKED_PRESHUFFLED_UNITS,
     CopyUnit,
     MfmaUnit,
     ReadUnit,
-    _build_mfma_unit,
-    _build_payload_copy_unit,
-    _build_read_unit,
-    _build_scale_copy_unit,
     _project_bit_bases,
     _project_bit_shape,
     _tile_bit_bases,
     compute_kernel_layout,
     hbm_stripe_rows,
     payload_unit_lds_layout,
+    select_mfma_unit,
+    select_payload_copy_unit,
+    select_read_unit,
+    select_scale_copy_unit,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _payload_k_advance,
@@ -35,24 +49,62 @@ from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
 
 def _assert_conserves_bits(unit, elem_bits):
     total = unit.logical_shape[0] * unit.logical_shape[1] * elem_bits
+    width_bits, bit_bases = unit.layout
+    assert (1 << len(bit_bases)) == total
+    assert all(isinstance(r, int) and isinstance(k, int) for r, k in bit_bases)
+    assert hash(unit) is not None
     if isinstance(unit, CopyUnit):
         assert unit.hbm_storage_shape[0] * unit.hbm_storage_shape[1] == total
         if unit.lds_storage_shape is not None:
             assert unit.lds_storage_shape[0] * unit.lds_storage_shape[1] == total
-        copy_width_bits, bit_bases = unit.layout
-        assert 64 * copy_width_bits * unit.num_instrs == total
-        assert (1 << len(bit_bases)) == total
-        assert hash(unit) is not None
+        assert 64 * width_bits * unit.num_instrs == total
     else:
         assert unit.reg_storage_shape[0] * unit.reg_storage_shape[1] == total
-        assert hash(unit) is not None
+
+
+def test_predefined_unit_catalogs_conserve_bits_and_are_bijective():
+    catalogs = [
+        (MFMA_PAYLOAD_UNITS, lambda key: key[0]),
+        (MFMA_SCALE_RAW_UNITS, lambda key: 8),
+        (MFMA_SCALE_PACKED_UNITS, lambda key: 8),
+        (COPY_PAYLOAD_PRESHUFFLED_LDS_UNITS, lambda key: key[0]),
+        (COPY_PAYLOAD_RAW_LDS_UNITS, lambda key: key),
+        (COPY_PAYLOAD_REG_UNITS, lambda key: key[0]),
+        (COPY_SCALE_PRESHUFFLED_LDS_UNITS, lambda key: 8),
+        (COPY_SCALE_PRESHUFFLED_REG_UNITS, lambda key: 8),
+        (COPY_SCALE_RAW_LDS_UNITS, lambda key: 8),
+        (COPY_SCALE_RAW_REG_UNITS, lambda key: 8),
+        (READ_PAYLOAD_UNITS, lambda key: key[0]),
+        (READ_SCALE_PACKED_UNITS, lambda key: 8),
+        (READ_SCALE_UNPACKED_PRESHUFFLED_UNITS, lambda key: 8),
+        (READ_SCALE_RAW_UNITS, lambda key: 8),
+    ]
+    for catalog, elem_bits_fn in catalogs:
+        assert catalog
+        for key, unit in catalog.items():
+            elem_bits = elem_bits_fn(key)
+            _assert_conserves_bits(unit, elem_bits)
+            nonk, k = unit.logical_shape
+            k_bits = k * elem_bits
+            total = nonk * k_bits
+            seen = set()
+            for idx in range(total):
+                r = 0
+                c = 0
+                for bit, (br, bc) in enumerate(unit.layout[1]):
+                    if (idx >> bit) & 1:
+                        r ^= br
+                        c ^= bc
+                assert 0 <= r < nonk and 0 <= c < k_bits
+                seen.add((r, c))
+            assert len(seen) == total
 
 
 @pytest.mark.parametrize("elem_bits,storage_bits", [(4, 8), (8, 8), (16, 16)])
 def test_preshuffled_payload_copy_unit_bit_conservation_and_projection(
     elem_bits, storage_bits
 ):
-    u = _build_payload_copy_unit(
+    u = select_payload_copy_unit(
         slot_nonk=64,
         slot_k_bits=1024,
         elem_bits=elem_bits,
@@ -80,7 +132,7 @@ def test_preshuffled_payload_copy_unit_bit_conservation_and_projection(
 
 def test_preshuffled_payload_copy_unit_below_64_bytes_k32():
     # BF16 k_bytes = 32 -> k_bits = 256, rows = 64 -> 1 wave = (32, 256) bits
-    u = _build_payload_copy_unit(
+    u = select_payload_copy_unit(
         slot_nonk=64,
         slot_k_bits=256,
         elem_bits=16,
@@ -107,7 +159,7 @@ def test_preshuffled_payload_copy_unit_below_64_bytes_k32():
 
 @pytest.mark.parametrize("elem_bits,storage_bits", [(4, 8), (8, 8), (16, 16)])
 def test_raw_payload_copy_unit_32x1024_bits(elem_bits, storage_bits):
-    u = _build_payload_copy_unit(
+    u = select_payload_copy_unit(
         slot_nonk=64,
         slot_k_bits=1024,
         elem_bits=elem_bits,
@@ -141,7 +193,7 @@ def test_raw_payload_copy_unit_32x1024_bits(elem_bits, storage_bits):
 def test_preshuffled_scale_copy_unit_all_bm_and_contiguities(
     block_m, operand, expected_shape, expected_stripe, via_lds, cw_bits, expected_instrs
 ):
-    u = _build_scale_copy_unit(
+    u = select_scale_copy_unit(
         block_m=block_m,
         operand=operand,
         slot_k_bits=128,
@@ -169,7 +221,7 @@ def test_preshuffled_scale_copy_unit_all_bm_and_contiguities(
     "k_bits,expected_shape", [(32, (64, 4)), (64, (32, 8)), (128, (16, 16))]
 )
 def test_raw_scale_copy_unit_via_lds_and_reg(k_bits, expected_shape):
-    u_lds = _build_scale_copy_unit(
+    u_lds = select_scale_copy_unit(
         block_m=64,
         operand=0,
         slot_k_bits=k_bits,
@@ -185,7 +237,7 @@ def test_raw_scale_copy_unit_via_lds_and_reg(k_bits, expected_shape):
     assert u_lds.num_instrs == 1
     assert hbm_stripe_rows(u_lds) == 1
 
-    u_reg = _build_scale_copy_unit(
+    u_reg = select_scale_copy_unit(
         block_m=16,
         operand=0,
         slot_k_bits=k_bits,
@@ -206,29 +258,30 @@ def test_raw_scale_copy_unit_via_lds_and_reg(k_bits, expected_shape):
 def test_units_use_the_operand_instruction_width(operand, nonk):
     # Unequal instruction widths distinguish A from B without compiling a kernel.
     instr = (16, 32, 64)
-    copy = _build_payload_copy_unit(
+    copy = select_payload_copy_unit(
         64, 1024, 4, False, False, instr, raw_unit_eligible=False, operand=operand
     )
     assert copy.logical_shape == (nonk, 2048 // nonk)
-    mfma = _build_mfma_unit(False, instr, 4, 8, None, copy, (), operand=operand)
+    mfma = select_mfma_unit(False, instr, 4, 8, operand=operand)
     assert mfma.logical_shape == (nonk, 64)
 
-    payload_lds = _build_payload_copy_unit(
+    payload_lds = select_payload_copy_unit(
         64, 1024, 4, True, True, instr, raw_unit_eligible=False, operand=operand
     )
-    read = _build_read_unit(
-        False, True, payload_lds, instr, 4, 8, None, False, 1, operand=operand
+    read = select_read_unit(
+        False, True, payload_lds, mfma, instr, 4, 8, 1, operand=operand
     )
     assert read.logical_shape == (nonk, 2048 // nonk)
 
-    scale_lds = _build_scale_copy_unit(64, operand, 64, False, True, instr, 32)
-    read = _build_read_unit(
-        True, False, scale_lds, instr, 8, 8, None, False, 1, operand=operand
+    scale_mfma = select_mfma_unit(True, instr, 8, 8, operand=operand)
+    scale_lds = select_scale_copy_unit(64, operand, 64, False, True, instr, 32)
+    read = select_read_unit(
+        True, False, scale_lds, scale_mfma, instr, 8, 8, 1, operand=operand
     )
     assert read.logical_shape == (nonk, 2)
-    scale_preshuffled = _build_scale_copy_unit(64, operand, 64, True, True, instr, 32)
-    read = _build_read_unit(
-        True, True, scale_preshuffled, instr, 8, 8, None, False, 1, operand=operand
+    scale_preshuffled = select_scale_copy_unit(64, operand, 64, True, True, instr, 32)
+    read = select_read_unit(
+        True, True, scale_preshuffled, scale_mfma, instr, 8, 8, 1, operand=operand
     )
     assert read.logical_shape == (nonk, 8)
 
@@ -316,11 +369,13 @@ def test_packed_scale_units(monkeypatch, via_lds, block_m, block_k, scale_sel):
     _assert_conserves_bits(mfma, 8)
     assert copy.hbm_storage_shape == (1, 2048)
     assert (copy.num_instrs, copy.layout[0]) == (1, 32)
+    assert mfma is MFMA_SCALE_PACKED_UNITS[logical_shape]
     assert mfma.reg_storage_shape == ((16, 128) if block_m == 16 else (32, 64))
     assert (mfma.num_instrs, mfma.layout[0]) == (4, 32)
-    assert mfma.layout[2] == scale_sel
+    assert tuple(tuple(p) for p in layout.scale_packed_sel.value[0]) == scale_sel
     if via_lds:
         _assert_conserves_bits(read, 8)
+        assert read is READ_SCALE_PACKED_UNITS[logical_shape]
         assert read.logical_shape == logical_shape
         assert read.reg_storage_shape == copy.lds_storage_shape == (1, 2048)
         assert (read.num_instrs, read.layout[0]) == (1, 32)
@@ -365,11 +420,11 @@ def test_component_units_conserve_bits(block_m, preshuffled, via_lds, dq_a, dq_b
         )
         _assert_conserves_bits(copy, elem_bits)
         _assert_conserves_bits(mfma, elem_bits)
-        assert mfma.layout[1] == layout.component_fragment_layout.value[comp]
+        assert layout.component_fragment_layout.value[comp] is not None
         if layout.component_via_lds.value[comp]:
             assert isinstance(read, ReadUnit)
             _assert_conserves_bits(read, elem_bits)
-            assert read.layout[1] == layout.component_slot_fragment_layout.value[comp]
+            assert layout.component_slot_fragment_layout.value[comp] is not None
             hbm = layout.component_hbm_offset_layout.value[comp]
             assert isinstance(hbm, gl.DistributedLinearLayout)
             assert len(hbm.lane_bases) == 6

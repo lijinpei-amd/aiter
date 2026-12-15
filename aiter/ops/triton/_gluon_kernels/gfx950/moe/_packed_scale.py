@@ -47,23 +47,40 @@ _SCALE_UNIT = (UNIT_NONK, UNIT_K)
 
 
 @gluon.constexpr_function
-def _byte(row, col, unit_shape):
+def _default_unit_byte_bases(unit_shape):
+    byte_bases = ([0, 4], [0, 8]) if unit_shape[0] == 16 else ([16, 0], [0, 4])
+    return (*byte_bases, [1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2])
+
+
+@gluon.constexpr_function
+def _unit_byte_index(row, col, unit_shape, unit_byte_bases):
+    """Map logical (row, col) within one unit to its linear byte index."""
+    r = row % unit_shape[0]
+    c = col % unit_shape[1]
+    idx = 0
+    for bit, basis in enumerate(unit_byte_bases):
+        if (r & basis[0]) or (c & basis[1]):
+            idx |= 1 << bit
+    return idx
+
+
+@gluon.constexpr_function
+def _byte(row, col, unit_shape, unit_byte_bases):
     """Byte of scale ``(row, col)`` within its dword."""
-    nonk, k = unit_shape
-    return (nonk // 16) * (col % k // 4) + row % nonk // 16
+    return _unit_byte_index(row, col, unit_shape, unit_byte_bases) & 3
 
 
 @gluon.constexpr_function
-def _dword(row, col):
+def _dword(row, col, unit_shape, unit_byte_bases):
     """Dword of scale ``(row, col)`` within its unit: the lane that supplies it."""
-    return col % 4 * 16 + row % 16
+    return _unit_byte_index(row, col, unit_shape, unit_byte_bases) >> 2
 
 
 @gluon.constexpr_function
-def _word(row, col, unit_shape):
+def _word(row, col, unit_shape, unit_byte_bases):
     """Packed coordinate ``[stripe, dword]`` of the dword holding scale ``(row, col)``."""
     nonk, k = unit_shape
-    return [row // nonk, col // k * 64 + _dword(row, col)]
+    return [row // nonk, col // k * 64 + _dword(row, col, unit_shape, unit_byte_bases)]
 
 
 @gluon.constexpr_function
@@ -99,7 +116,9 @@ def packed_scale_shape(nonk, k, unit_shape=_SCALE_UNIT):
 
 
 @gluon.constexpr_function
-def packed_scale_layout(dot_operand_layout, nonk, k, unit_shape=_SCALE_UNIT):
+def packed_scale_layout(
+    dot_operand_layout, nonk, k, unit_shape=_SCALE_UNIT, unit_byte_bases=None
+):
     """The i32 layout of a ``nonk x k`` preshuffled scale for ``dot_operand_layout``.
 
     Derived from the u8 layout the MFMA takes the scale in, over
@@ -111,16 +130,25 @@ def packed_scale_layout(dot_operand_layout, nonk, k, unit_shape=_SCALE_UNIT):
     """
     u8 = gl.amd.cdna4.get_mfma_scale_layout(dot_operand_layout, [nonk, k], MX_GROUP)
     unit_nonk, unit_k = unit_shape
+    byte_bases = (
+        _default_unit_byte_bases(unit_shape)
+        if unit_byte_bases is None
+        else unit_byte_bases
+    )
     lane_bases = []
     for row, col in u8.lane_bases:
-        if row >= unit_nonk or col >= unit_k or _byte(row, col, unit_shape):
+        if row >= unit_nonk or col >= unit_k or _byte(row, col, unit_shape, byte_bases):
             return None
-        lane_bases.append([0, _dword(row, col)])
+        lane_bases.append([0, _dword(row, col, unit_shape, byte_bases)])
     reg_bases, folded = [], []
     for basis in u8.reg_bases:
         row, col = basis
-        if row < unit_nonk and col < unit_k and not _dword(row, col):
-            folded.append(_byte(row, col, unit_shape))
+        if (
+            row < unit_nonk
+            and col < unit_k
+            and not _dword(row, col, unit_shape, byte_bases)
+        ):
+            folded.append(_byte(row, col, unit_shape, byte_bases))
             continue
         packed = _unit_basis(basis, unit_shape)
         if packed is None:
@@ -157,7 +185,14 @@ def packed_scale_lds_view_layout(nonk, k, unit_shape=_SCALE_UNIT):
 
 
 @gluon.constexpr_function
-def packed_scale_sel(dot_operand_layout, nonk, k, k_offset=0, unit_shape=_SCALE_UNIT):
+def packed_scale_sel(
+    dot_operand_layout,
+    nonk,
+    k,
+    k_offset=0,
+    unit_shape=_SCALE_UNIT,
+    unit_byte_bases=None,
+):
     """Byte selectors for one ``nonk x k`` dot, or ``None`` if none exist.
 
     The dot reads the whole units that hold it, in :func:`packed_scale_layout`, and
@@ -168,6 +203,11 @@ def packed_scale_sel(dot_operand_layout, nonk, k, k_offset=0, unit_shape=_SCALE_
     whose consecutive instructions alternate K units, there is no selector list.
     """
     unit_nonk, unit_k = unit_shape
+    byte_bases = (
+        _default_unit_byte_bases(unit_shape)
+        if unit_byte_bases is None
+        else unit_byte_bases
+    )
     check(
         nonk > 0 and nonk % unit_nonk == 0,
         f"a packed dot spans whole {unit_nonk}-row stripes, got {nonk}",
@@ -177,7 +217,9 @@ def packed_scale_sel(dot_operand_layout, nonk, k, k_offset=0, unit_shape=_SCALE_
         k > 0 and stage_k % k == 0 and k_offset % k == 0 and 0 <= k_offset < stage_k,
         f"invalid packed scale K slice: k={k}, k_offset={k_offset}, stage_k={stage_k}",
     )
-    packed = packed_scale_layout(dot_operand_layout, nonk, stage_k, unit_shape)
+    packed = packed_scale_layout(
+        dot_operand_layout, nonk, stage_k, unit_shape, byte_bases
+    )
     if packed is None:
         return None
     u8 = gl.amd.cdna4.get_mfma_scale_layout(dot_operand_layout, [nonk, k], MX_GROUP)
@@ -187,8 +229,8 @@ def packed_scale_sel(dot_operand_layout, nonk, k, k_offset=0, unit_shape=_SCALE_
     regs, sel = [], []
     for i in range(1 << len(u8.reg_bases)):
         row, col = _span(u8.reg_bases, i)
-        regs.append(held[tuple(_word(row, col + k_offset, unit_shape))])
-        sel.append(_byte(row, col + k_offset, unit_shape))
+        regs.append(held[tuple(_word(row, col + k_offset, unit_shape, byte_bases))])
+        sel.append(_byte(row, col + k_offset, unit_shape, byte_bases))
     period = regs.count(0)
     for i in range(len(regs)):
         if regs[i] != i // period or sel[i] != sel[i % period]:
@@ -203,13 +245,17 @@ def packed_scale_dot_shape(nonk, k, sel):
 
 
 @gluon.constexpr_function
-def packed_scale_dot_layout(dot_operand_layout, nonk, k, sel, unit_shape=_SCALE_UNIT):
+def packed_scale_dot_layout(
+    dot_operand_layout, nonk, k, sel, unit_shape=_SCALE_UNIT, unit_byte_bases=None
+):
     """:func:`packed_scale_layout` of the dot's units, reshaped to the dot's shape.
 
     A row-major reshape: the registers, and so the bytes ``sel`` names, do not move.
     """
     stage_k = max(k, unit_shape[1])
-    packed = packed_scale_layout(dot_operand_layout, nonk, stage_k, unit_shape)
+    packed = packed_scale_layout(
+        dot_operand_layout, nonk, stage_k, unit_shape, unit_byte_bases
+    )
     shape = packed_scale_dot_shape(nonk, k, sel)
     stripes, old_cols = packed_scale_shape(nonk, stage_k, unit_shape)
     check(stripes * old_cols == shape[0] * shape[1], f"{(nonk, k, sel)}")

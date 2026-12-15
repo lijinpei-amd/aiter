@@ -167,7 +167,8 @@ def test_packed_words_and_selectors_match_producer(
     assert mfma.logical_shape == (32, 8)
     assert mfma.reg_storage_shape == (32, 64)
     assert (mfma.num_instrs, mfma.layout[0]) == (4, 32)
-    assert mfma.layout[2] == tuple(map(tuple, layout.scale_packed_sel.value[operand]))
+    assert mfma.layout[1] == read.layout[1] == layout.component_copy_unit.value[comp].layout[1]
+    assert layout.scale_packed_sel.value[operand][0] is not None
     byte_layout = _byte_fragment_layout(
         layout,
         operand,

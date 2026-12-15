@@ -11,13 +11,19 @@ defined in `CONCEPTS.md`.
 
 ## Unit-based layout model
 
-Layout derivation is organized around three per-component instruction units in
-canonical `(non-K, K)` order, with storage shapes and bit-level bases computed in
-**bits** (`elem_bits = 4` FP4, `8` FP8 / E8M0 scale, `16` BF16) and projected once to
-Gluon tensor elements (`// storage_bits`) at the Gluon boundary:
+Layout derivation is organized around predefined catalogs of three per-component
+instruction units in canonical `(non-K, K)` order, with storage shapes and
+bit-level bases computed in **bits** (`elem_bits = 4` FP4, `8` FP8 / E8M0 scale,
+`16` BF16) and projected once to Gluon tensor elements (`// storage_bits`) at
+the Gluon boundary. `compute_kernel_layout` selects `(MfmaUnit, CopyUnit, ReadUnit)`
+from the catalogs and derives every Gluon layout (`component_fragment_layout`,
+`component_slot_fragment_layout`, `component_lds_layout`,
+`component_hbm_offset_layout`, `component_slot_lds_read_layout`,
+`scale_packed_sel`) from the chosen units and tile geometry:
 
 - **`CopyUnit`** (`component_copy_unit`): `(logical_shape, hbm_storage_shape,
-  lds_storage_shape, num_instrs, layout)` for HBM -> LDS or HBM -> register copies.
+  lds_storage_shape, num_instrs, layout)` for HBM -> LDS or HBM -> register copies,
+  where `layout = (copy_width_bits, bit_bases)`.
   HBM contiguity is not required (raw units have `hbm_stripe_rows =
   logical_nonk // hbm_storage_shape[0] == 1`; preshuffled units have `16` for payload,
   `32` for K256 scale, or `16` for BM16 A K512 scale). No padding lives on `CopyUnit`.
@@ -27,16 +33,17 @@ Gluon tensor elements (`// storage_bits`) at the Gluon boundary:
   (`interval_padding_pairs`) attaches only when constructing a padded `PaddedSharedLayout`
   for raw payloads.
 - **`ReadUnit`** (`component_read_unit`, `None` when `via_lds=False`):
-  `(logical_shape, reg_storage_shape, num_instrs, layout)`. Its `layout` is
-  `(reg_storage_bits, slot_fragment_layout)`. Payload reads and raw scale reads
-  load the slot directly. Preshuffled scale reads use
-  `component_slot_lds_read_layout` to reinterpret flat stripe storage as logical
-  byte coordinates or as packed dwords.
+  `(logical_shape, reg_storage_shape, num_instrs, layout)`, where
+  `layout = (reg_storage_bits, bit_bases)` describes the wave DS read in bit space.
+  Payload reads and raw scale reads load the slot directly. Preshuffled scale reads
+  use `component_slot_lds_read_layout` (derived from `CopyUnit` and `ReadUnit`) to
+  reinterpret flat stripe storage as logical byte coordinates or as packed dwords.
 - **`MfmaUnit`** (`component_mfma_unit`): `(logical_shape, reg_storage_shape,
-  num_instrs, layout)`. Its `layout` is `(reg_storage_bits, fragment_layout,
-  scale_sel)` for `mfma`, `mfma_scaled` or `mfma_scaled_packed`. The fragment
-  layout covers one pane at one K step. Packed scales store immutable selector
-  tuples indexed by K phase.
+  num_instrs, layout)`, where `layout = (reg_storage_bits, bit_bases)` describes
+  one wave MFMA operand (or 4-instruction packed scale dword) in bit space.
+  `compute_kernel_layout` derives each pane's fragment layout (`DotOperandLayout`,
+  `get_mfma_scale_layout`, or `packed_scale_dot_layout` and `scale_packed_sel`)
+  directly from the selected `MfmaUnit`.
 
 ## Component fields
 
@@ -123,9 +130,10 @@ Two LDS footprints are checked in `_validate.py::validate_resources`:
 
 For each payload placed in LDS, `compute_kernel_layout` selects a shared layout.
 
-1. **`_payload_slot_copy`** builds a `CopyUnit` for a preshuffled or eligible raw
-   slot. `_payload_padded_layout` tiles that unit across the slot and applies the
-   padding. The slot must contain whole units along both axes.
+1. **`select_payload_copy_unit`** picks a predefined `CopyUnit` for a preshuffled or
+   eligible raw slot. `_derive_lds_layout` (`_payload_padded_layout`) tiles that unit
+   across the slot and applies the padding. The slot must contain whole units along
+   both axes.
 2. **`gl.amd.cdna4.compute_efficient_padded_shared_layout(frag, shape, storage_dtype, True)`**
    when the unit layout does not apply.
 3. **`gl.PaddedSharedLayout.with_identity_for([[WARP_SIZE * vec, vec]], shape, order)`**

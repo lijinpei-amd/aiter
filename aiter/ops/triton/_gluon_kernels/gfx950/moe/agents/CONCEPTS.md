@@ -67,28 +67,28 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   `storage_bits` (`8` for FP4-packed `uint8`, FP8 and unpacked `uint8` scales; `16` for
   BF16; `32` for packed `int32` scales). `pack_divisor = storage_bits / elem_bits` is `2`
   for FP4 (`uint8` packs two FP4 elements along K) and `1` otherwise.
-* **instruction units (`CopyUnit`, `ReadUnit`, `MfmaUnit`)**: immutable tuples that
-  describe the copy, LDS read and MFMA stages for each component. A unit has a
-  `logical_shape` in `(non-K, K)` element order, storage shapes in `(rows, K_bits)`
-  order, a wave instruction count `num_instrs` and a `layout`. The product of each
-  storage shape equals `logical_nonk * logical_k * elem_bits`.
+* **instruction units (`CopyUnit`, `ReadUnit`, `MfmaUnit`)**: immutable predefined
+  bit-space tuples selected per component for the copy, LDS read and MFMA stages,
+  from which `compute_kernel_layout` derives every Gluon layout. Each unit carries
+  a `logical_shape` in `(non-K, K)` element order, storage shapes in `(rows, K_bits)`
+  order, a wave instruction count `num_instrs` and `layout = (width_bits, bit_bases)`
+  in logical `(non-K, K_bits)` coordinates. The product of each storage shape equals
+  `logical_nonk * logical_k * elem_bits` and `1 << len(bit_bases)`.
   Units can span noncontiguous HBM addresses and carry no LDS padding.
   * **`CopyUnit`** (HBM -> LDS or HBM -> registers): carries
-    `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`.
-    Its `layout` contains the per-lane width in bits and offset bases in logical
-    `(non-K, K_bits)` coordinates. `hbm_stripe_rows` divides the logical row count
+    `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`
+    with per-lane copy width in bits. `hbm_stripe_rows` divides the logical row count
     by the HBM storage row count. On the LDS path, its instruction bases
     and slot-tiling bases map to warps and per-warp copy repetitions.
     `PaddedSharedLayout` applies bank-conflict padding at LDS allocation.
   * **`ReadUnit`** (LDS -> registers, `via_lds=True` only): carries
-    `(logical_shape, reg_storage_shape, num_instrs, layout)`. Its `layout` contains
-    the register element width and the slot's register layout. A preshuffled
-    scale read uses `component_slot_lds_read_layout` to reinterpret the allocation
-    before the load.
+    `(logical_shape, reg_storage_shape, num_instrs, layout)` with register element
+    width in bits. A preshuffled scale read derives `component_slot_lds_read_layout`
+    from `CopyUnit` and `ReadUnit` to reinterpret the allocation before the load.
   * **`MfmaUnit`** (registers -> MFMA): carries
-    `(logical_shape, reg_storage_shape, num_instrs, layout)`. Its `layout`
-    contains the register element width, the MFMA fragment layout and the
-    per-phase byte selectors for packed scales.
+    `(logical_shape, reg_storage_shape, num_instrs, layout)` with register element
+    width in bits. Pane/slot register layouts and packed scale byte selectors
+    (`scale_packed_sel`) derive from the selected `MfmaUnit`.
 * **preshuffle**: an HBM byte order matching CDNA4 MFMA lane layouts without runtime
   permutation (full byte orders and preconditions in `SHUFFLE.md`):
   * **16x16 B payload preshuffle** (`B_PRESHUFFLED`, `A_PAYLOAD_SORTED_PRESHUFFLED`,
