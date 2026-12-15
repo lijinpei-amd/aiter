@@ -29,7 +29,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
     packed_scale_sel,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
-    A_SCALE,
     COMPONENTS,
     DtypeQuant,
     WeightGuHbmLayout,
@@ -46,7 +45,6 @@ __all__ = [
     "scale_slot_extents",
 ]
 
-_A_SCALE_INDEX: gl.constexpr = gl.constexpr(A_SCALE.index())
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
 
 
@@ -123,10 +121,12 @@ def hbm_stripe_rows(copy_unit: CopyUnit) -> int:
 def _component_elem_bits(func_cfg, component):
     if component.is_scale.value:
         return 8
-    idx = component.operand_index.value
-    return func_cfg.operand_storage_ty(idx).primitive_bitwidth // func_cfg.pack_divisor(
-        idx
-    )
+    dtype = func_cfg.dtype_quant(component.operand_index.value)
+    if dtype == DtypeQuant.MXFP4:
+        return 4
+    if dtype == DtypeQuant.BF16:
+        return 16
+    return 8
 
 
 @gluon.constexpr_function
@@ -195,10 +195,12 @@ def _build_payload_copy_unit(
     via_lds,
     instr,
     raw_unit_eligible,
+    *,
+    operand,
     fallback_lds=None,
 ):
     if not via_lds:
-        unit_nonk = instr[0]
+        unit_nonk = instr[operand]
         unit_k_bits = LDS_WAVE_PAYLOAD_BITS // unit_nonk
         lds_shape = None
         num_instrs = 1
@@ -306,14 +308,16 @@ def _build_read_unit(
     slot_frag_layout,
     is_packed,
     tiles_per_warp_nk,
+    *,
+    operand,
 ):
     if copy_unit.lds_storage_shape is None:
         return None
+    instr_nonk = instr[operand]
     if not is_scale:
-        nonk = instr[0]
-        shape_bits = (nonk, LDS_WAVE_PAYLOAD_BITS // nonk)
+        shape_bits = (instr_nonk, LDS_WAVE_PAYLOAD_BITS // instr_nonk)
         return ReadUnit(
-            (nonk, shape_bits[1] // elem_bits),
+            (instr_nonk, shape_bits[1] // elem_bits),
             shape_bits,
             1,
             (storage_bits, slot_frag_layout),
@@ -327,9 +331,9 @@ def _build_read_unit(
         )
     if preshuffled:
         nonk, k = copy_unit.logical_shape
-        nonk = min(nonk, instr[0] * tiles_per_warp_nk)
+        nonk = min(nonk, instr_nonk * tiles_per_warp_nk)
     else:
-        nonk, k = instr[0], instr[2] // MX_GROUP
+        nonk, k = instr_nonk, instr[2] // MX_GROUP
     return ReadUnit(
         (nonk, k),
         (nonk, k * elem_bits),
@@ -340,9 +344,17 @@ def _build_read_unit(
 
 @gluon.constexpr_function
 def _build_mfma_unit(
-    is_scale, instr, elem_bits, storage_bits, mfma_layout, copy_unit, scale_sel
+    is_scale,
+    instr,
+    elem_bits,
+    storage_bits,
+    mfma_layout,
+    copy_unit,
+    scale_sel,
+    *,
+    operand,
 ):
-    nonk, _, k = instr
+    nonk, k = instr[operand], instr[2]
     if is_scale:
         k //= MX_GROUP
         if scale_sel:
@@ -382,6 +394,7 @@ def payload_unit_lds_layout(shape, nk_dim, storage_bits, preshuffled):
         True,
         None,
         raw_unit_eligible=not preshuffled,
+        operand=nk_dim,
     )
     if copy_unit is None:
         return None
@@ -487,7 +500,14 @@ def _payload_slot_copy(
         storage_bits != 8 or tiles_per_warp_nk >= 2
     )
     copy = _build_payload_copy_unit(
-        nonk, k_bits, elem_bits, preshuffled, via_lds, instr, raw_unit_eligible
+        nonk,
+        k_bits,
+        elem_bits,
+        preshuffled,
+        via_lds,
+        instr,
+        raw_unit_eligible,
+        operand=nk_dim,
     )
     if not via_lds:
         return copy, None
@@ -510,6 +530,7 @@ def _payload_slot_copy(
         via_lds,
         instr,
         raw_unit_eligible,
+        operand=nk_dim,
         fallback_lds=(lds, 1 - nk_dim, storage_bits),
     )
     return copy, lds
@@ -591,12 +612,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
     warps = tc.warps_per_cta.value
     tiles_per_warp = tc.tiles_per_warp.value
 
-    component_block_k_storage = tuple(
-        BK // (MX_GROUP if c.is_scale.value else fc.pack_divisor(c.operand_index.value))
-        for c in COMPONENTS
-    )
     scale_preshuffled = tuple(tc.preshuffled(idx, True) for idx in ops)
-    scale_block_k_storage = component_block_k_storage[_A_SCALE_INDEX.value]
     scale_slot_nonk, scale_slot_k, scale_stage_k = zip(
         *(scale_slot_extents(tc, idx, scale_preshuffled[idx]) for idx in ops)
     )
@@ -621,6 +637,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
     storage_dtype = tuple(fc.operand_storage_ty(idx) for idx in ops)
     storage_bits = tuple(ty.primitive_bitwidth for ty in storage_dtype)
 
+    component_block_k_storage = []
     component_slot_extents = []
     component_slot_span = []
     component_fragment_shape = []
@@ -650,21 +667,20 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
         elem_bits = _component_elem_bits(fc, c)
         preshuffled = tc.preshuffled(idx, is_scale)
         present = not is_scale or fc.has_scale(idx)
-        k_storage = component_block_k_storage[comp]
+        block_k_bits = (BK // MX_GROUP if is_scale else BK) * elem_bits
+        block_k_storage = block_k_bits // bits
+        component_block_k_storage.append(block_k_storage)
         pane_nonk = slot_nonk[idx]
-        nonk, k = (
-            (scale_slot_nonk[idx], scale_slot_k[idx])
-            if is_scale
-            else (pane_nonk, k_storage)
-        )
-        shape_bits = (nonk, k * bits)
+        nonk = scale_slot_nonk[idx] if is_scale else pane_nonk
+        slot_k_logical = scale_slot_k[idx] if is_scale else BK
+        shape_bits = (nonk, slot_k_logical * elem_bits)
+        slot_k_storage = shape_bits[1] // bits
         transpose = idx == 1 and not is_scale
-        frag_shape_bits = (pane_nonk, k_storage * bits)
-        fragment_shape = _project_bit_shape(frag_shape_bits, bits, transpose)
+        fragment_shape = _project_bit_shape((pane_nonk, block_k_bits), bits, transpose)
 
         copy_width_bits = 32 if is_scale else LDS_LANE_BITS
         copy_warps = 1 if is_scale else num_warps
-        lds_ok = nonk * k * bits >= WARP_SIZE * copy_width_bits * copy_warps
+        lds_ok = nonk * shape_bits[1] >= WARP_SIZE * copy_width_bits * copy_warps
         if is_scale:
             lds_ok = bool(preshuffled) or (
                 lds_ok and shape_bits[1] % copy_width_bits == 0
@@ -695,7 +711,11 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                 stride_rows = hbm_stripe_rows(copy)
                 payload_layout = component_fragment_layout[comp - 1]
                 mfma_layout, slot_fragment_layout, sel = _scale_fragment_layouts(
-                    payload_layout, fragment_shape, (nonk, k), scale_stage_k[idx], copy
+                    payload_layout,
+                    fragment_shape,
+                    (nonk, slot_k_storage),
+                    scale_stage_k[idx],
+                    copy,
                 )
                 is_packed = sel[0] is not None
                 if is_packed:
@@ -711,7 +731,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                     )
                     if is_packed:
                         read_layout = packed_scale_lds_view_layout(
-                            nonk, k, copy.logical_shape
+                            nonk, slot_k_storage, copy.logical_shape
                         )
                     elif preshuffled:
                         unit_nonk, unit_k = copy.logical_shape
@@ -749,6 +769,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                     mfma_layout,
                     copy,
                     tuple(tuple(phase) for phase in sel) if is_packed else (),
+                    operand=idx,
                 )
             shape = _project_bit_shape(
                 (nonk // stride_rows, stride_rows * shape_bits[1]), bits
@@ -784,7 +805,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                 else mfma_layout
             )
             mfma = _build_mfma_unit(
-                False, instr, elem_bits, bits, mfma_layout, copy, ()
+                False, instr, elem_bits, bits, mfma_layout, copy, (), operand=idx
             )
 
         if present:
@@ -798,6 +819,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                 slot_fragment_layout,
                 mfma.layout[0] == 32,
                 tiles_per_warp[idx],
+                operand=idx,
             )
             component_fragment_layout[comp] = mfma.layout[1]
             component_slot_fragment_layout[comp] = (
@@ -809,8 +831,8 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
         component_lds_layout[comp] = lds
         component_slot_lds_read_layout[comp] = read_layout
         component_hbm_offset_layout[comp] = hbm
-        component_slot_extents.append((nonk, k))
-        component_slot_span.append((nonk // pane_nonk, k // k_storage))
+        component_slot_extents.append((nonk, slot_k_storage))
+        component_slot_span.append((nonk // pane_nonk, slot_k_storage // block_k_storage))
         component_fragment_shape.append(fragment_shape)
         component_storage_shape_slot.append(shape)
         tile_slots = (BM, BN)[idx] // nonk

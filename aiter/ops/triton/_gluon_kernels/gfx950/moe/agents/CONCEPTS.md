@@ -72,6 +72,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   `logical_shape` in `(non-K, K)` element order, storage shapes in `(rows, K_bits)`
   order, a wave instruction count `num_instrs` and a `layout`. The product of each
   storage shape equals `logical_nonk * logical_k * elem_bits`.
+  Units can span noncontiguous HBM addresses and carry no LDS padding.
   * **`CopyUnit`** (HBM -> LDS or HBM -> registers): carries
     `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`.
     Its `layout` contains the per-lane width in bits and offset bases in logical
