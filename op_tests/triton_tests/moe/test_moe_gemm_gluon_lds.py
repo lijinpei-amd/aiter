@@ -13,7 +13,7 @@ from triton.experimental.gluon import language as gl
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
-from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import Component, DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.triton_tests.moe.test_moe_gemm_gluon_registers import _register_config
@@ -26,16 +26,14 @@ def _register_load_copy(
     # Unused staging allocations must disappear from the compiled kernel.
     layout = compute_kernel_layout(tc)
     lds = LDSManager.alloc(tc.func_cfg, tc, layout)
-    comp: gl.constexpr = 2 * operand + int(SCALE)
+    component: gl.constexpr = Component(operand, SCALE)
+    comp: gl.constexpr = component.index()
     shape: gl.constexpr = layout.component_storage_shape_slot[comp]
     frag_layout: gl.constexpr = layout.component_fragment_layout[comp]
     rows = gl.arange(0, shape[0], layout=gl.SliceLayout(1, frag_layout))
     cols = gl.arange(0, shape[1], layout=gl.SliceLayout(0, frag_layout))
     offsets = rows[:, None] * shape[1] + cols[None, :]
-    if SCALE:
-        fragments = lds.buffer_load_scale(operand, False, None, 0, src, offsets, 16)
-    else:
-        fragments = lds.buffer_load_payload(operand, False, None, 0, src, offsets, 16)
+    fragments = lds.buffer_load_component(component, False, None, 0, src, offsets, 16)
     gl.store(dst + offsets, fragments[0])
 
 

@@ -112,8 +112,9 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
     """Split one shuffled scale load in registers, retaining whole packed words."""
     sk: gl.constexpr = layout.component_slot_extents[2 * operand + 1][1]
     bk: gl.constexpr = layout.component_block_k_storage[2 * operand + 1]
-    # A step's whole units, 8 scale columns (K256) each.
-    stage_k: gl.constexpr = max(8, bk)
+    unit_nonk: gl.constexpr = layout.component_hbm_unit_shape[2 * operand + 1][0]
+    unit_k: gl.constexpr = layout.component_hbm_unit_shape[2 * operand + 1][1]
+    stage_k: gl.constexpr = max(unit_k, bk)
     q: gl.constexpr = layout.component_slot_span[2 * operand + 1][0]
     r: gl.constexpr = layout.component_slot_span[2 * operand + 1][1]
     packed: gl.constexpr = layout.scale_is_packed(operand)
@@ -132,8 +133,11 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
                 else:
                     words = gl.amd.slice(
                         scale,
-                        [slot_nonk // 32, 32 * stage_k // 4],
-                        [n * slot_nonk // 32, k * bk // 8 * 64],
+                        [slot_nonk // unit_nonk, unit_nonk * stage_k // 4],
+                        [
+                            n * slot_nonk // unit_nonk,
+                            k * bk // unit_k * (unit_nonk * unit_k // 4),
+                        ],
                     )
                     fragment = gl.convert_layout(
                         gl.reshape(words, fragment_shape),
@@ -227,100 +231,80 @@ class LDSManager:
         )
 
     @gluon.jit
-    def buffer_load_payload(
-        self,
-        operand: gl.constexpr,
-        VIA_LDS: gl.constexpr,
-        BUFFER_LOAD_IDX,
-        slot: gl.constexpr,
-        hbm_ptr,
-        hbm_offs,
-        SOFF: gl.constexpr = 0,
-    ):
-        """Load one slot of the A (0) or B (1) payload into LDS or registers.
-
-        The register path returns the complete BLOCK_K stage as one fragment; its
-        offsets must already use the operand fragment layout. The caller owns
-        the register ring, so this path never writes the LDS staging allocation.
-
-        Gathered A rows are clamped modulo the expert's token count. No load
-        mask is needed: the output store mask drops the padded rows.
-        """
-        cfg: gl.constexpr = self.tuning_cfg
+    def _slot_ptr(self, component, buffer_idx, slot: gl.constexpr):
         layout: gl.constexpr = self.layout
-        cache: gl.constexpr = (
-            cfg.token_cache_modifier if operand == 0 else cfg.expert_cache_modifier
-        )
-        if require_constexpr(VIA_LDS):
-            if require_constexpr(operand == 0):
-                lds_ptr = self.a_payload_lds_ptr
-            else:
-                lds_ptr = self.b_payload_lds_ptr
-            _buffer_load_to_lds(
-                lds_ptr.index(BUFFER_LOAD_IDX * layout.num_slots[operand] + slot),
-                hbm_ptr,
-                hbm_offs,
-                cache,
-                SOFF,
-            )
+        operand: gl.constexpr = component.operand_index
+        q: gl.constexpr = layout.component_slot_span[component.index()][0]
+        if require_constexpr(component.is_scale):
+            lds_ptr = self.a_scale_lds_ptr if operand == 0 else self.b_scale_lds_ptr
         else:
-            payload = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF)
-            return (payload,)
+            lds_ptr = self.a_payload_lds_ptr if operand == 0 else self.b_payload_lds_ptr
+        return lds_ptr.index(buffer_idx * (layout.num_slots[operand] // q) + slot // q)
 
     @gluon.jit
-    def buffer_load_scale(
+    def buffer_load_component(
         self,
-        operand: gl.constexpr,
-        VIA_LDS: gl.constexpr,
-        BUFFER_LOAD_IDX,
+        component,
+        via_lds: gl.constexpr,
+        buffer_idx,
         slot: gl.constexpr,
         hbm_ptr,
         hbm_offs,
         SOFF: gl.constexpr = 0,
     ):
-        """Load one slot of a scale, covering one or more whole K steps."""
+        """Copy a slot into LDS or return its MFMA fragments in registers."""
         cfg: gl.constexpr = self.tuning_cfg
         layout: gl.constexpr = self.layout
-        cache: gl.constexpr = (
-            cfg.token_scale_cache_modifier
-            if operand == 0
-            else cfg.expert_scale_cache_modifier
-        )
-        q: gl.constexpr = layout.component_slot_span[2 * operand + 1][0]
-        if require_constexpr(VIA_LDS):
+        operand: gl.constexpr = component.operand_index
+        comp: gl.constexpr = component.index()
+        is_scale: gl.constexpr = component.is_scale
+        if require_constexpr(is_scale):
+            cache: gl.constexpr = (
+                cfg.token_scale_cache_modifier
+                if operand == 0
+                else cfg.expert_scale_cache_modifier
+            )
+        else:
+            cache: gl.constexpr = (
+                cfg.token_cache_modifier if operand == 0 else cfg.expert_cache_modifier
+            )
+        if require_constexpr(via_lds):
+            q: gl.constexpr = layout.component_slot_span[comp][0]
             if require_constexpr(
-                self.func_cfg.has_scale(operand)
-                and layout.component_via_lds[2 * operand + 1]
-                and slot % q == 0
+                not is_scale
+                or (
+                    self.func_cfg.has_scale(operand)
+                    and layout.component_via_lds[comp]
+                    and slot % q == 0
+                )
             ):
-                if require_constexpr(operand == 0):
-                    lds_ptr = self.a_scale_lds_ptr
-                else:
-                    lds_ptr = self.b_scale_lds_ptr
                 _buffer_load_to_lds(
-                    lds_ptr.index(
-                        BUFFER_LOAD_IDX * (layout.num_slots[operand] // q) + slot // q
-                    ),
+                    self._slot_ptr(component, buffer_idx, slot),
                     hbm_ptr,
                     hbm_offs,
                     cache,
                     SOFF,
                 )
         else:
-            gl.static_assert(self.func_cfg.has_scale(operand))
-            gl.static_assert(not layout.component_via_lds[2 * operand + 1])
-            if require_constexpr(cfg.preshuffled(operand, True)):
+            if require_constexpr(is_scale):
+                gl.static_assert(self.func_cfg.has_scale(operand))
+                gl.static_assert(not layout.component_via_lds[comp])
+            if require_constexpr(
+                is_scale and layout.component_hbm_unit_shape[comp][0] > 1
+            ):
                 if require_constexpr(layout.scale_is_packed(operand)):
                     scale = _buffer_load(
-                        hbm_ptr.to(gl.pointer_type(gl.int32)), hbm_offs // 4, cache, SOFF
+                        hbm_ptr.to(gl.pointer_type(gl.int32)),
+                        hbm_offs // 4,
+                        cache,
+                        SOFF,
                     )
                 else:
                     contig: gl.constexpr = layout.scale_reg_load_contiguity(operand)
                     scale = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF, contig)
                 fragments = _scale_fragments(scale, layout, operand)
             else:
-                scale = _buffer_load(hbm_ptr, hbm_offs, cache, SOFF)
-                fragments = (scale,)
+                fragments = (_buffer_load(hbm_ptr, hbm_offs, cache, SOFF),)
             return fragments
 
     @gluon.jit
@@ -329,22 +313,9 @@ class LDSManager:
         layout: gl.constexpr = self.layout
         operand: gl.constexpr = component.operand_index
         comp: gl.constexpr = component.index()
-        if require_constexpr(component.is_scale):
-            if require_constexpr(operand == 0):
-                lds_ptr = self.a_scale_lds_ptr
-            else:
-                lds_ptr = self.b_scale_lds_ptr
-        elif require_constexpr(operand == 0):
-            lds_ptr = self.a_payload_lds_ptr
-        else:
-            lds_ptr = self.b_payload_lds_ptr
-
-        q: gl.constexpr = layout.component_slot_span[comp][0]
         slot_layout: gl.constexpr = layout.component_slot_fragment_layout[comp]
         view: gl.constexpr = layout.component_slot_lds_view_layout[comp]
-        slot_ptr = lds_ptr.index(
-            buffer_idx * (layout.num_slots[operand] // q) + slot // q
-        )
+        slot_ptr = self._slot_ptr(component, buffer_idx, slot)
         if require_constexpr(view is None):
             fragments = (slot_ptr.load(slot_layout),)
         else:

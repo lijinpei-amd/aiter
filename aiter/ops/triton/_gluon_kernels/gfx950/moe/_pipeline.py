@@ -262,10 +262,11 @@ def _init_buffers(pc):
 
 
 @gluon.constexpr_function
-def _payload_k_advance(layout, tuning_cfg, operand):
+def _payload_k_advance(layout, operand):
     """HBM pointer increment in payload storage elements for one K step."""
     k_storage = maybe_unwrap(layout.component_block_k_storage)[2 * operand]
-    return k_storage * (16 if tuning_cfg.preshuffled(operand) else 1)
+    unit_nonk, _ = maybe_unwrap(layout.component_hbm_unit_shape)[2 * operand]
+    return k_storage * unit_nonk
 
 
 @gluon.jit
@@ -300,7 +301,7 @@ def _load_comp(
         else:
             ptr = ptrs.a_hbm_ptr if op == 0 else ptrs.b_hbm_ptr
             offs = pc.a_hbm_offs[slot] if op == 0 else pc.b_hbm_offs[slot]
-            hbm_step: gl.constexpr = _payload_k_advance(layout, pc.tuning_cfg, op)
+            hbm_step: gl.constexpr = _payload_k_advance(layout, op)
             soff: gl.constexpr = (
                 offset_step
                 * hbm_step
@@ -308,21 +309,15 @@ def _load_comp(
             )
         if require_constexpr(layout.component_via_lds[component.index()]):
             buf = _index(sched, ds_read_tile, STEP, component, True)
-            if require_constexpr(is_scale):
-                pc.lds_ptrs.buffer_load_scale(op, True, buf, slot, ptr, offs, soff)
-            else:
-                pc.lds_ptrs.buffer_load_payload(op, True, buf, slot, ptr, offs, soff)
+            pc.lds_ptrs.buffer_load_component(
+                component, True, buf, slot, ptr, offs, soff
+            )
             if require_constexpr(sched.commit_per_copy):
                 pc.lds_ptrs.commit_buffer_load()
         else:
-            if require_constexpr(is_scale):
-                fragments = pc.lds_ptrs.buffer_load_scale(
-                    op, False, None, slot, ptr, offs, soff
-                )
-            else:
-                fragments = pc.lds_ptrs.buffer_load_payload(
-                    op, False, None, slot, ptr, offs, soff
-                )
+            fragments = pc.lds_ptrs.buffer_load_component(
+                component, False, None, slot, ptr, offs, soff
+            )
             ring = _replace_fragments(
                 ring,
                 fragments,
@@ -384,9 +379,9 @@ def _advance(pc, ptrs, STEP: gl.constexpr):
     steps: gl.constexpr = sched.unroll if soff else 1
     if require_constexpr(not soff or sched.ki(STEP) + 1 == sched.unroll):
         if require_constexpr(sched.loads(STEP, A_PAYLOAD)):
-            a += steps * _payload_k_advance(pc.layout, pc.tuning_cfg, 0)
+            a += steps * _payload_k_advance(pc.layout, 0)
         if require_constexpr(sched.loads(STEP, B_PAYLOAD)):
-            b += steps * _payload_k_advance(pc.layout, pc.tuning_cfg, 1)
+            b += steps * _payload_k_advance(pc.layout, 1)
         if require_constexpr(
             sched.active(STEP, A_SCALE) and (soff or sched.loads(STEP, A_SCALE))
         ):

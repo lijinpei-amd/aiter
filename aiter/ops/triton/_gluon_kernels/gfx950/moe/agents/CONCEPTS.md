@@ -11,15 +11,33 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     sharing the launch's operand copies and K accumulation order. GEMM1 shares `BLOCK_N`
     and waves/EU with the full tile; GEMM2 may widen `BLOCK_N` by an integer factor so
     full-tile CTAs loop over `half_BLOCK_N / BLOCK_N` N passes.
-* **slot**: an operand's share of the tile along its non-K axis: `SLOT_M` rows of A
-  (`NUM_M_SLOTS = BLOCK_M / SLOT_M`, indexed by `mi`) or `SLOT_N` columns of B
-  (`NUM_N_SLOTS = BLOCK_N / SLOT_N`, indexed by `ni`; `layout.num_slots[operand]`).
-  Copies and DS reads are tracked per `CompSlot(component, index)`
-  (`Schedule.buffer_load_pane`, `Schedule.ds_read_pane`, and inverses
+* A **slot** is a slice of the CTA tile along an operand's non-K axis. It covers
+  `SLOT_M` rows of A (indexed by `mi`) or `SLOT_N` columns of B (indexed by `ni`).
+  The counts are `NUM_M_SLOTS = BLOCK_M / SLOT_M` and `NUM_N_SLOTS = BLOCK_N / SLOT_N`
+  (`layout.num_slots[operand]`). The schedule tracks copies and DS reads by
+  `CompSlot(component, index)`. A scale slot uses the index of the first slot it
+  covers (`Schedule.buffer_load_pane`, `Schedule.ds_read_pane`, and their inverses
   `buffer_load_slots` / `ds_read_slot`).
-* **pane**: the `SLOT_M x SLOT_N` slice `Pane(m_index, n_index)` (`(mi, ni)`) where A
-  slot `mi` and B slot `ni` multiply into one accumulator; the CTA owns
-  `NUM_M_SLOTS * NUM_N_SLOTS` panes visited in the pane loop.
+* A **payload slot** holds the operand values for one slot at one K-loop step. Its
+  logical shape is `[SLOT_M, BLOCK_K]` for A or `[BLOCK_K, SLOT_N]` for B. In storage,
+  the K extent is `BLOCK_K / pack_divisor`.
+* A **scale slot** holds the `scale_slot_nonk x scale_slot_k` slice of an operand's
+  E8M0 scales fetched by one copy (`SCALE_SLOT_M/N`, `SCALE_SLOT_K`). Each byte scales
+  32 payload elements along K at one non-K position. The scale entry in
+  `component_block_k_storage` gives `scale_block_k_storage = BLOCK_K / 32` scale
+  columns per step. A shuffled scale slot can cover `Q = scale_slot_nonk / SLOT_{M,N}`
+  payload slots along the non-K axis and `R = scale_slot_k / scale_block_k_storage`
+  K-loop steps. `KernelLayout.component_slot_span` records `(Q, R)` per component.
+  Payload slots and raw scale slots have span `(1, 1)`. One copy serves all `Q * R`
+  fragments. The LDS path also shares one DS read across them.
+  * **logical vs storage shape**: logical is `[scale_slot_nonk, scale_slot_k]` (`uint8`);
+    the scale entry in `component_storage_shape_slot` is
+    `[scale_slot_nonk / U, U * scale_slot_k]`
+    (`U = 32` for shuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
+    `LAYOUT.md` for scale shapes/views and `SHUFFLE.md` for the 32x8 byte order.
+* A **pane** is the `SLOT_M x SLOT_N` slice `Pane(m_index, n_index)` (`(mi, ni)`) whose
+  accumulator combines A payload slot `mi` and B payload slot `ni` at each K-loop
+  step. The CTA owns `NUM_M_SLOTS * NUM_N_SLOTS` panes visited in the pane loop.
   * **pane index (`pane_index`)**: `ni * NUM_M_SLOTS + mi` (`Pane.linear_index(num_m_slots)`),
     in `[0, NUM_M_SLOTS * NUM_N_SLOTS)` — the pane visit order, accumulator index and
     per-pane schedule key.
@@ -27,20 +45,6 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   tile `x` and DS-reads K tile `x + 1` (`PIPELINE.md`).
   * **emitted step**: one generated step body `Step(kind, index)` (`_schedule.py`),
     keyed by `StepKind` (prologue, peeled, loop, remainder, drain) and emission order.
-* **scale slot** is the `scale_slot_nonk x scale_slot_k` slice fetched by one copy
-  (`SCALE_SLOT_M/N`, `SCALE_SLOT_K`). Each E8M0 byte covers 32 payload K elements in
-  one row. The scale entry in `component_block_k_storage` gives
-  `scale_block_k_storage = BLOCK_K / 32` columns per K-loop step. A shuffled scale
-  slot can span `Q = scale_slot_nonk / SLOT_{M,N}` slots and
-  `R = scale_slot_k / scale_block_k_storage` steps. The scale entry in
-  `KernelLayout.component_slot_span` stores `(Q, R)`. Payload and raw scale entries
-  have `(1, 1)`. One copy serves all `Q * R` consumers. The LDS path also shares one
-  DS read across them.
-  * **logical vs storage shape**: logical is `[scale_slot_nonk, scale_slot_k]` (`uint8`);
-    the scale entry in `component_storage_shape_slot` is
-    `[scale_slot_nonk / U, U * scale_slot_k]`
-    (`U = 32` for shuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
-    `LAYOUT.md` for scale shapes/views and `SHUFFLE.md` for the 32x8 byte order.
 * **component**: `Component(operand_index, is_scale)` — one of `A_PAYLOAD`, `A_SCALE`,
   `B_PAYLOAD`, `B_SCALE` (`_types.py`). Each component has its own placement (LDS or
   registers), ring buffer and copies.
@@ -59,6 +63,12 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   dtype/shape matches logical and `pack_divisor = 1`; for FP4, two elements pack along K
   into one `uint8` (`pack_divisor = 2`), so logical refers to FP4 and storage to packed
   `uint8`.
+* An **HBM unit** is a rectangle of storage elements along an operand's non-K and K
+  axes. Its bytes occupy a contiguous range in HBM. A raw unit is one storage
+  element. A preshuffled unit is 16 non-K positions by 16 K bytes for payload or
+  32 non-K positions by 8 scale bytes for scales. A preshuffled slot contains whole
+  units along both axes and preserves their byte order when staged in LDS
+  (`SHUFFLE.md`).
 * **preshuffle**: an HBM byte order matching CDNA4 MFMA lane layouts without runtime
   permutation (full byte orders and preconditions in `SHUFFLE.md`):
   * **16x16 B payload preshuffle** (`B_PRESHUFFLED`, `A_PAYLOAD_SORTED_PRESHUFFLED`,
@@ -77,10 +87,12 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   LDS layout with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B used for
   eligible raw payloads. Other shapes use Triton's
   `compute_efficient_padded_shared_layout` (`LAYOUT.md`).
-* **fragment**: a component's distributed register tensor — unqualified, one slot's MFMA
-  operand or one pane's accumulator; a scale slot fragment holds a full `(Q, R)` scale
-  slot before slicing into the MFMA fragment. Its shape is `component_fragment_shape`
-  and its layout is the scale entry in `component_fragment_layout` (`LAYOUT.md`).
+* A **fragment** is a distributed register tensor. An MFMA operand fragment holds
+  the payload or scales for one slot at one K-loop step. Its shape and layout are
+  `component_fragment_shape` and `component_fragment_layout`. A scale slot fragment
+  holds the full scale slot in `component_slot_fragment_layout` before producing
+  the `Q * R` MFMA scale fragments. An accumulator fragment holds the accumulated
+  values for one pane (`LAYOUT.md`).
 * **LDS view**: a `SharedLinearLayout` reinterpreting a flat LDS allocation in fragment
   order on `ds_read`, such as `component_slot_lds_view_layout` or
   `packed_scale_lds_view_layout` (`LAYOUT.md`).

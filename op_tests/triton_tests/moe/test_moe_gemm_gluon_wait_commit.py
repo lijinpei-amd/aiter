@@ -19,7 +19,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_PAYLOAD,
     B_SCALE,
     COMPONENTS,
-    PAYLOAD,
     SCALE,
     A,
     B,
@@ -97,6 +96,10 @@ class _ScheduleConfig:
     @property
     def scale_block_k_storage(self):
         return self.BLOCK_K // 32
+
+    @property
+    def component_hbm_unit_shape(self):
+        return ((1, 1),) * len(COMPONENTS)
 
     @property
     def component_block_k_storage(self):
@@ -258,23 +261,18 @@ class _LDSRecorder:
         self.copies = [[] for _ in range(tc.nm * tc.nn)]
         self.groups = [[] for _ in self.copies]
 
-    def buffer_load_payload(self, operand, VIA_LDS, buffer, tile, *args):
-        if VIA_LDS:
-            _lds.LDSManager.buffer_load_payload.fn(
-                self, operand, VIA_LDS, buffer, tile, *args
-            )
-        else:
-            # A direct-register load is issued but owns no LDS async-copy group.
-            self.copies[self.pane].append(CompSlot(Component(operand, PAYLOAD), tile))
-            return (0,)
+    def _slot_ptr(self, component, buffer, tile):
+        return _lds.LDSManager._slot_ptr.fn(self, component, buffer, tile)
 
-    def buffer_load_scale(self, operand, VIA_LDS, *args, **kwargs):
-        if VIA_LDS:
-            _lds.LDSManager.buffer_load_scale.fn(
-                self, operand, VIA_LDS, *args, **kwargs
+    def buffer_load_component(self, component, via_lds, buffer, tile, *args):
+        if via_lds:
+            _lds.LDSManager.buffer_load_component.fn(
+                self, component, via_lds, buffer, tile, *args
             )
         else:
             # A register load has no LDS destination and owns no async-copy group.
+            if not component.is_scale.value:
+                self.copies[self.pane].append(CompSlot(component, tile))
             return (0,)
 
     def copy(self, descriptor, base, offsets, modifier, soffset):

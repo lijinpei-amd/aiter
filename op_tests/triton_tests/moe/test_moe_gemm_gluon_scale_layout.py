@@ -26,10 +26,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedul
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_PAYLOAD,
     COMPONENTS,
-    PAYLOAD,
-    SCALE,
     ActivationSpec,
-    Component,
     DtypeQuant,
     EpilogueMode,
 )
@@ -406,21 +403,11 @@ class _CopyRecorder:
             self.lds[key] = value
         return value
 
-    def buffer_load_payload(
-        self, operand, VIA_LDS, buffer, tile, pointer, offsets, soffset
+    def buffer_load_component(
+        self, component, via_lds, buffer, tile, pointer, offsets, soffset
     ):
-        value = self._record(
-            Component(operand, PAYLOAD), buffer, tile, pointer, offsets, soffset
-        )
-        if not VIA_LDS:
-            return (value,)
-
-    def buffer_load_scale(
-        self, operand, VIA_LDS, buffer, tile, pointer, offsets, soffset
-    ):
-        component = Component(operand, SCALE)
         value = self._record(component, buffer, tile, pointer, offsets, soffset)
-        if not VIA_LDS:
+        if not via_lds:
             return (value,) * self._k_fragments(component)
 
     def _k_fragments(self, component):

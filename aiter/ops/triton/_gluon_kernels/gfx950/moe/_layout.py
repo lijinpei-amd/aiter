@@ -14,6 +14,12 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     strip_annotate,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
+    UNIT_K as SCALE_UNIT_K,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
+    UNIT_NONK as SCALE_UNIT_NONK,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
     packed_scale_dot_layout,
     packed_scale_dot_shape,
     packed_scale_layout,
@@ -27,7 +33,12 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     WeightGuHbmLayout,
 )
 
-__all__ = ["KernelLayout", "compute_kernel_layout", "scale_slot_extents"]
+__all__ = [
+    "KernelLayout",
+    "compute_kernel_layout",
+    "hbm_unit_shape",
+    "scale_slot_extents",
+]
 
 _A_SCALE_INDEX: gl.constexpr = gl.constexpr(A_SCALE.index())
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
@@ -62,6 +73,18 @@ LDS_UNIT_K_BYTES = 128
 LDS_LANE_BYTES = 16
 LDS_PAD_INTERVAL_BYTES = 1024
 LDS_PAD_BYTES = 32
+PAYLOAD_UNIT_NONK = 16
+PAYLOAD_UNIT_K_BYTES = 16
+
+
+@gluon.constexpr_function
+def hbm_unit_shape(is_scale, preshuffled, storage_bits):
+    """Return the contiguous HBM unit in (non-K, K) storage elements."""
+    if not preshuffled:
+        return (1, 1)
+    if is_scale:
+        return (SCALE_UNIT_NONK, SCALE_UNIT_K)
+    return (PAYLOAD_UNIT_NONK, PAYLOAD_UNIT_K_BYTES * 8 // storage_bits)
 
 
 @gluon.constexpr_function
@@ -97,14 +120,14 @@ def preshuffled_payload_lds_layout(shape, nk_dim, storage_bits):
     rank = len(shape)
     kd = 1 - nk_dim
     rows, k_storage = shape[nk_dim], shape[kd]
-    V = LDS_LANE_BYTES * 8 // storage_bits
+    unit_nonk, unit_k = hbm_unit_shape(False, True, storage_bits)
     K = lambda vs: _pow2_bases(kd, rank, vs)
     NK = lambda vs: _pow2_bases(nk_dim, rank, vs)
     bases = (
-        K(_ramp(1, V))
-        + NK(_ramp(1, 16))
-        + K(_ramp(V, k_storage))
-        + NK(_ramp(16, rows))
+        K(_ramp(1, unit_k))
+        + NK(_ramp(1, unit_nonk))
+        + K(_ramp(unit_k, k_storage))
+        + NK(_ramp(unit_nonk, rows))
     )
     return gl.PaddedSharedLayout(
         interval_padding_pairs=[[1 << (rows * k_storage).bit_length(), 16]],
@@ -168,6 +191,12 @@ def _gather_rows(
     return rows_slot.to(gl.int32)
 
 
+@gluon.jit
+def _preshuffled_stripe_offset(nonk, stripe_stride, unit_nonk: gl.constexpr):
+    """Locate the contiguous stripe of K units containing a non-K coordinate."""
+    return nonk // unit_nonk * stripe_stride
+
+
 @gluon.constexpr_function
 def _n_reduction_slot(func_cfg):
     if func_cfg.weight_gu_hbm_layout.value == WeightGuHbmLayout.SPLIT:
@@ -181,7 +210,8 @@ def scale_slot_extents(tuning_cfg, operand, preshuffled):
     tc = tuning_cfg
     slot = (tc.SLOT_M, tc.SLOT_N)[operand].value
     scale_block_k_storage = tc.BLOCK_K.value // MX_GROUP
-    stage_k = max(8 if preshuffled else 1, scale_block_k_storage)
+    _, unit_k = hbm_unit_shape(True, preshuffled, 8)
+    stage_k = max(unit_k, scale_block_k_storage)
     if preshuffled:
         nonk = (tc.SCALE_SLOT_M, tc.SCALE_SLOT_N)[operand].value or slot
         return nonk, tc.SCALE_SLOT_K.value or stage_k, stage_k
@@ -207,7 +237,6 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
     )
     scale_preshuffled = tuple(tc.preshuffled(idx, True) for idx in ops)
     scale_block_k_storage = component_block_k_storage[_A_SCALE_INDEX.value]
-    scale_unit_nonk = tuple(32 if scale_preshuffled[idx] else 1 for idx in ops)
     scale_slot_nonk, scale_slot_k, scale_stage_k = zip(
         *(scale_slot_extents(tc, idx, scale_preshuffled[idx]) for idx in ops)
     )
@@ -237,6 +266,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
 
     component_slot_extents = []
     component_slot_span = []
+    component_hbm_unit_shape = []
     component_fragment_shape = []
     component_storage_shape_slot = []
     component_storage_shape_tile = []
@@ -246,11 +276,13 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
         idx = c.operand_index.value
         is_scale = c.is_scale.value
         k_storage = component_block_k_storage[c.index()]
+        preshuffled = (scale_preshuffled if is_scale else payload_preshuffled)[idx]
+        unit_nonk, unit_k = hbm_unit_shape(is_scale, preshuffled, storage_bits[idx])
+        component_hbm_unit_shape.append((unit_nonk, unit_k))
         if is_scale:
             nonk = scale_slot_nonk[idx]
-            unit = scale_unit_nonk[idx]
             k = scale_slot_k[idx]
-            shape = [nonk // unit, unit * k]
+            shape = [nonk // unit_nonk, unit_nonk * k]
             fragment_shape = [slot_nonk[idx], k_storage]
             lds_ok = bool(scale_preshuffled[idx]) or (
                 shape[0] * shape[1] >= WARP_SIZE * 4 and shape[1] % 4 == 0
@@ -295,11 +327,8 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
         rows, k_storage = shape[idx], shape[1 - idx]
         bits = storage_bits[idx]
         preshuffled = payload_preshuffled[idx]
-        if (
-            preshuffled
-            and rows % 16 == 0
-            and k_storage % (LDS_LANE_BYTES * 8 // bits) == 0
-        ):
+        unit_nonk, unit_k = component_hbm_unit_shape[payload]
+        if preshuffled and rows % unit_nonk == 0 and k_storage % unit_k == 0:
             layout = preshuffled_payload_lds_layout(shape, idx, bits)
         elif (
             not preshuffled
@@ -342,6 +371,7 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
             continue
         frag = component_fragment_layout[2 * idx]
         nonk, k = component_slot_extents[scale]
+        unit_nonk, unit_k = component_hbm_unit_shape[scale]
         component_fragment_layout[scale] = gl.amd.cdna4.get_mfma_scale_layout(
             frag, component_fragment_shape[scale], MX_GROUP
         )
@@ -365,8 +395,8 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
                     offset_bases=[[16, 0], [0, 4]]
                     + _pow2_bases(0, 2, [1, 2, 4, 8])
                     + _pow2_bases(1, 2, [1, 2])
-                    + _pow2_bases(1, 2, _ramp(8, k))
-                    + _pow2_bases(0, 2, _ramp(32, nonk))
+                    + _pow2_bases(1, 2, _ramp(unit_k, k))
+                    + _pow2_bases(0, 2, _ramp(unit_nonk, nonk))
                 )
 
     scale_packed_sel = []
@@ -499,6 +529,8 @@ class KernelLayout:
     component_via_lds: gl.constexpr
     #: Storage K extent consumed per K-loop step, in COMPONENTS order.
     component_block_k_storage: gl.constexpr
+    #: HBM unit (non-K, K) in storage elements, in COMPONENTS order.
+    component_hbm_unit_shape: gl.constexpr
     #: Physical storage shape of one slot, in COMPONENTS order.
     component_storage_shape_slot: gl.constexpr
     #: Buffered tile shape with a flattened buffer and slot axis, in COMPONENTS order.
@@ -701,87 +733,50 @@ class KernelLayout:
         return out
 
     @gluon.jit
-    def payload_hbm_offsets(
+    def _payload_slot_offsets_preshuffled(
         self,
         operand: gl.constexpr,
-        tensor,
         pid,
+        slot_idx: gl.constexpr,
         N,
         K,
         func_cfg,
-        tuning_cfg,
-        rt=None,
-        block_id=None,
-        M_e=None,
-        start_m=None,
+        block_m,
     ):
         NONK_SLOT: gl.constexpr = self.accumulator_fragment_shape_pane[operand]
-        PAYLOAD_BLOCK_K_STORAGE: gl.constexpr = self.component_block_k_storage[
-            2 * operand
-        ]
-        layout: gl.constexpr = self.component_hbm_offset_layout[2 * operand]
-        layout_k: gl.constexpr = gl.SliceLayout(operand, layout)
-        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand)
+        comp: gl.constexpr = 2 * operand
+        BLOCK_K_STORAGE: gl.constexpr = self.component_block_k_storage[comp]
+        layout: gl.constexpr = self.component_hbm_offset_layout[comp]
         K_STORAGE: gl.constexpr = K // func_cfg.pack_divisor(operand)
-        RUN: gl.constexpr = 128 // func_cfg.operand_storage_ty(operand).primitive_bitwidth
+        UNIT_NONK: gl.constexpr = self.component_hbm_unit_shape[comp][0]
+        UNIT_K: gl.constexpr = self.component_hbm_unit_shape[comp][1]
+        STRIPE_STRIDE: gl.constexpr = K_STORAGE * UNIT_NONK
 
-        num_slots: gl.constexpr = self.num_slots[operand]
-        offsets = ()
-        for slot_idx in gl.static_range(num_slots):
-            if require_constexpr(PRESHUFFLED):
-                if require_constexpr(operand == 0):
-                    m0 = pid * tuning_cfg.BLOCK_M + slot_idx * NONK_SLOT
-                    m_local = gl.arange(
-                        0, NONK_SLOT, layout=gl.SliceLayout(1, layout)
-                    )
-                    kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[None, :]
-                    offs = (
-                        m0 * K_STORAGE
-                        + ((m_local // 16) * (K_STORAGE * 16) + (m_local % 16) * RUN)[
-                            :, None
-                        ]
-                        + (kk // RUN) * (16 * RUN)
-                        + kk % RUN
-                    )
-                else:
-                    n0 = self.n_start(pid, slot_idx, N)
-                    kk = gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
-                    nn = (
-                        n0 + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout))
-                    )[None, :]
-                    offs = (
-                        (nn // 16) * (K_STORAGE * 16)
-                        + (kk // RUN) * (16 * RUN)
-                        + (nn % 16) * RUN
-                        + kk % RUN
-                    )
-            elif require_constexpr(operand == 0):
-                rows = _gather_rows(
-                    rt,
-                    block_id,
-                    M_e,
-                    start_m,
-                    gl.SliceLayout(1, layout),
-                    tuning_cfg.BLOCK_M,
-                    slot_idx * NONK_SLOT,
-                    NONK_SLOT,
-                    func_cfg.has_gather,
-                )
-                offs = (
-                    rows[:, None] * tensor.stride_m
-                    + gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[None, :]
-                )
-            else:
-                offs = (
-                    gl.arange(0, PAYLOAD_BLOCK_K_STORAGE, layout=layout_k)[:, None]
-                    * tensor.stride_k
-                    + (
-                        self.n_start(pid, slot_idx, N)
-                        + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout))
-                    )[None, :]
-                    * tensor.stride_n
-                )
-            offsets = offsets + (offs,)
+        layout_k: gl.constexpr = gl.SliceLayout(operand, layout)
+        layout_nonk: gl.constexpr = gl.SliceLayout(1 - operand, layout)
+        if require_constexpr(operand == 0):
+            m0 = pid * block_m + slot_idx * NONK_SLOT
+            nonk = gl.arange(0, NONK_SLOT, layout=layout_nonk)
+            k = gl.arange(0, BLOCK_K_STORAGE, layout=layout_k)[None, :]
+            offsets = (
+                m0 * K_STORAGE
+                + (
+                    _preshuffled_stripe_offset(nonk, STRIPE_STRIDE, UNIT_NONK)
+                    + nonk % UNIT_NONK * UNIT_K
+                )[:, None]
+                + (k // UNIT_K) * (UNIT_NONK * UNIT_K)
+                + k % UNIT_K
+            )
+        else:
+            n0 = self.n_start(pid, slot_idx, N)
+            k = gl.arange(0, BLOCK_K_STORAGE, layout=layout_k)[:, None]
+            nonk = (n0 + gl.arange(0, NONK_SLOT, layout=layout_nonk))[None, :]
+            offsets = (
+                _preshuffled_stripe_offset(nonk, STRIPE_STRIDE, UNIT_NONK)
+                + (k // UNIT_K) * (UNIT_NONK * UNIT_K)
+                + nonk % UNIT_NONK * UNIT_K
+                + k % UNIT_K
+            )
         return offsets
 
     @gluon.jit
@@ -796,15 +791,19 @@ class KernelLayout:
         layout: gl.constexpr = self.component_hbm_offset_layout[2 * operand + 1]
         nonk: gl.constexpr = self.component_slot_extents[2 * operand + 1][0]
         scale_slot_k: gl.constexpr = self.component_slot_extents[2 * operand + 1][1]
+        UNIT_NONK: gl.constexpr = self.component_hbm_unit_shape[2 * operand + 1][0]
+        UNIT_K: gl.constexpr = self.component_hbm_unit_shape[2 * operand + 1][1]
         if require_constexpr(self.scale_is_packed(operand)):
-            stripe = gl.arange(0, nonk // 32, layout=gl.SliceLayout(1, layout))[:, None]
-            dword = gl.arange(0, scale_slot_k * 8, layout=gl.SliceLayout(0, layout))[
-                None, :
+            stripe = gl.arange(0, nonk // UNIT_NONK, layout=gl.SliceLayout(1, layout))[
+                :, None
             ]
-            row = stripe * 32
+            dword = gl.arange(
+                0, scale_slot_k * UNIT_NONK // 4, layout=gl.SliceLayout(0, layout)
+            )[None, :]
+            row = stripe * UNIT_NONK
             if require_constexpr(split_extent):
                 row = row // split_extent * split_stride + row % split_extent
-            offsets = ((nonk0 + row) // 32) * K + dword * 4
+            offsets = _preshuffled_stripe_offset(nonk0 + row, K, UNIT_NONK) + dword * 4
         else:
             nn = gl.arange(0, nonk, layout=gl.SliceLayout(1, layout))[:, None]
             if require_constexpr(split_extent):
@@ -812,12 +811,12 @@ class KernelLayout:
             nn += nonk0
             kk = gl.arange(0, scale_slot_k, layout=gl.SliceLayout(0, layout))[None, :]
             offsets = (
-                (nn // 32) * K
-                + (kk // 8) * 256
+                _preshuffled_stripe_offset(nn, K, UNIT_NONK)
+                + (kk // UNIT_K) * (UNIT_NONK * UNIT_K)
                 + (kk % 4) * 64
                 + (nn % 16) * 4
-                + ((kk % 8) // 4) * 2
-                + (nn % 32) // 16
+                + ((kk % UNIT_K) // 4) * 2
+                + (nn % UNIT_NONK) // 16
             )
         return offsets
 
@@ -832,13 +831,14 @@ class KernelLayout:
     ):
         layout: gl.constexpr = self.component_hbm_offset_layout[2 * operand + 1]
         fill_shape: gl.constexpr = self.component_storage_shape_slot[2 * operand + 1]
+        UNIT_NONK: gl.constexpr = self.component_hbm_unit_shape[2 * operand + 1][0]
         stripe = gl.arange(0, fill_shape[0], layout=gl.SliceLayout(1, layout))[:, None]
         byte = gl.arange(0, fill_shape[1], layout=gl.SliceLayout(0, layout))[None, :]
         if require_constexpr(not split_extent):
-            return (nonk0 // 32 + stripe) * K + byte
-        row = stripe * 32
+            return (nonk0 // UNIT_NONK + stripe) * K + byte
+        row = stripe * UNIT_NONK
         row = row // split_extent * split_stride + row % split_extent
-        return ((nonk0 + row) // 32) * K + byte
+        return _preshuffled_stripe_offset(nonk0 + row, K, UNIT_NONK) + byte
 
     @gluon.jit
     def scale_slot_offsets_preshuffled(
@@ -878,9 +878,9 @@ class KernelLayout:
         return offsets
 
     @gluon.jit
-    def scale_slot_offsets_raw(
+    def _slot_offsets_raw(
         self,
-        operand: gl.constexpr,
+        component,
         tensor,
         pid,
         slot_idx: gl.constexpr,
@@ -892,40 +892,53 @@ class KernelLayout:
         M_e,
         start_m,
     ):
+        operand: gl.constexpr = component.operand_index
+        is_scale: gl.constexpr = component.is_scale
+        comp: gl.constexpr = component.index()
         NONK_SLOT: gl.constexpr = self.accumulator_fragment_shape_pane[operand]
-        layout: gl.constexpr = self.component_hbm_offset_layout[2 * operand + 1]
-        if require_constexpr(operand == 0):
-            rows = _gather_rows(
-                rt,
-                block_id,
-                M_e,
-                start_m,
-                gl.SliceLayout(1, layout),
-                block_m,
-                slot_idx * NONK_SLOT,
-                NONK_SLOT,
-                has_gather,
+        BLOCK_K_STORAGE: gl.constexpr = self.component_block_k_storage[comp]
+        layout: gl.constexpr = self.component_hbm_offset_layout[comp]
+        if require_constexpr(operand == 1 and not is_scale):
+            # B payload has its K axis first. Scales and A payload have it last.
+            k = gl.arange(0, BLOCK_K_STORAGE, layout=gl.SliceLayout(1, layout))
+            offsets = (
+                k[:, None] * tensor.stride_k
+                + (
+                    self.n_start(pid, slot_idx, N)
+                    + gl.arange(0, NONK_SLOT, layout=gl.SliceLayout(0, layout))
+                )[None, :]
+                * tensor.stride_n
             )
-            row_offs = rows[:, None] * tensor.scale_stride_m
         else:
-            rows = self.n_start(pid, slot_idx, N) + gl.arange(
-                0, NONK_SLOT, layout=gl.SliceLayout(1, layout)
-            )
-            row_offs = rows[:, None] * tensor.scale_stride_n
-        return (
-            row_offs
-            + gl.arange(
-                0,
-                self.component_block_k_storage[2 * operand + 1],
-                layout=gl.SliceLayout(0, layout),
-            )[None, :]
-            * tensor.scale_stride_k
-        )
+            if require_constexpr(operand == 0):
+                rows = _gather_rows(
+                    rt,
+                    block_id,
+                    M_e,
+                    start_m,
+                    gl.SliceLayout(1, layout),
+                    block_m,
+                    slot_idx * NONK_SLOT,
+                    NONK_SLOT,
+                    has_gather,
+                )
+                row_stride = tensor.scale_stride_m if is_scale else tensor.stride_m
+            else:
+                rows = self.n_start(pid, slot_idx, N) + gl.arange(
+                    0, NONK_SLOT, layout=gl.SliceLayout(1, layout)
+                )
+                row_stride = tensor.scale_stride_n
+            row_off = rows[:, None] * row_stride
+            k = gl.arange(0, BLOCK_K_STORAGE, layout=gl.SliceLayout(0, layout))[None, :]
+            if require_constexpr(is_scale):
+                k *= tensor.scale_stride_k
+            offsets = row_off + k
+        return offsets
 
     @gluon.jit
-    def scale_hbm_offsets(
+    def component_hbm_offsets(
         self,
-        operand: gl.constexpr,
+        component,
         tensor,
         pid,
         N,
@@ -937,22 +950,18 @@ class KernelLayout:
         M_e=None,
         start_m=None,
     ):
-        HAS_SCALE: gl.constexpr = func_cfg.has_scale(operand)
-        if require_constexpr(not HAS_SCALE):
-            return None
-
-        PRESHUFFLED: gl.constexpr = tuning_cfg.preshuffled(operand, True)
-
-        NUM_SLOTS: gl.constexpr = self.num_slots[operand] if HAS_SCALE else 0
-        offsets = () if require_constexpr(HAS_SCALE) else None
-        for slot_idx in gl.static_range(NUM_SLOTS):
-            if require_constexpr(PRESHUFFLED):
-                offs = self.scale_slot_offsets_preshuffled(
-                    operand, pid, slot_idx, N, K, tuning_cfg.BLOCK_M
-                )
-            else:
-                offs = self.scale_slot_offsets_raw(
-                    operand,
+        """Build the source offsets for each slot index using its HBM layout."""
+        operand: gl.constexpr = component.operand_index
+        is_scale: gl.constexpr = component.is_scale
+        comp: gl.constexpr = component.index()
+        present: gl.constexpr = not is_scale or func_cfg.has_scale(operand)
+        preshuffled: gl.constexpr = self.component_hbm_unit_shape[comp][0] > 1
+        num_slots: gl.constexpr = self.num_slots[operand] if present else 0
+        offsets = () if require_constexpr(present) else None
+        for slot_idx in gl.static_range(num_slots):
+            if require_constexpr(not preshuffled):
+                offs = self._slot_offsets_raw(
+                    component,
                     tensor,
                     pid,
                     slot_idx,
@@ -964,5 +973,13 @@ class KernelLayout:
                     M_e,
                     start_m,
                 )
-            offsets = offsets + (offs,)
+            elif require_constexpr(is_scale):
+                offs = self.scale_slot_offsets_preshuffled(
+                    operand, pid, slot_idx, N, K, tuning_cfg.BLOCK_M
+                )
+            else:
+                offs = self._payload_slot_offsets_preshuffled(
+                    operand, pid, slot_idx, N, K, func_cfg, tuning_cfg.BLOCK_M
+                )
+            offsets += (offs,)
         return offsets

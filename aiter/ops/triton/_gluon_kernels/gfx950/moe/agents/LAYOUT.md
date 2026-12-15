@@ -14,6 +14,8 @@ fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
 `Component.index()` to look up a payload or scale entry.
 
 - `component_block_k_storage` is the K extent consumed per step in storage elements.
+- `component_hbm_unit_shape` is the `(non-K, K)` extent of one contiguous HBM unit
+  in storage elements. Its raw entry is `(1, 1)`.
 - `component_storage_shape_slot` is the physical shape of one slot.
 - `component_storage_shape_tile` is `[num_buffers * slots_per_tile, *slot_shape]`.
 - `component_hbm_offset_layout` is the distributed layout for HBM offsets.
@@ -26,6 +28,13 @@ fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
 - `component_slot_fragment_layout` is the register layout for a full slot.
 - `component_fragment_shape` and `component_fragment_layout` describe one pane's
   MFMA operand for one K-loop step.
+
+`component_hbm_offsets` builds the HBM offsets for payload and scale slots. Raw
+data uses its tensor strides and any A row gather. Preshuffled data uses the
+position of each unit in its HBM stripe and the scheme's in-unit byte order.
+`LDSManager.buffer_load_component` uses those offsets for an LDS copy or a direct
+register load. The LDS layout specifies the destination order independently of
+the HBM layout, including padding for eligible raw payloads.
 
 ## Placement and LDS budgets
 
@@ -131,8 +140,9 @@ Both are defined in bytes and converted to storage elements via
 
 The scale entry in `component_slot_extents` gives `(scale_slot_nonk, scale_slot_k)`.
 The scale entry in `component_block_k_storage` gives
-`scale_block_k_storage = BLOCK_K // 32`. The scale slot uses `scale_unit_nonk = 32` (shuffled) or
-`1` (raw), `scale_unit_k = 8` (shuffled) or `1` (raw), and
+`scale_block_k_storage = BLOCK_K // 32`. The scale entry in
+`component_hbm_unit_shape` is `(32, 8)` for shuffled scales and `(1, 1)` for
+raw scales. The slot span is
 `component_slot_span[component.index()] = (Q, R) = (scale_slot_nonk // slot_nonk, scale_slot_k // scale_block_k_storage)`:
 
 | Representation | Shape | Dtype | Used by |
@@ -290,8 +300,9 @@ or `_validate.py`:
   `_packed_scale.py` behind the layout builder.
 - Run `validate_kernel_config` before deriving layouts from a tuning config.
   The host launch check and JIT tile use it through `compute_layout_and_schedule`.
-- **Match HBM byte orders (`SHUFFLE.md`)**: keep `preshuffled_payload_lds_layout` bases
-  byte-identical to `payload_hbm_offsets`, `component_slot_lds_view_layout` byte-identical to
-  CDNA4 MX-scale order, and `k_width == 128 // storage_bits`.
+- **Match HBM byte orders (`SHUFFLE.md`)**. Keep `preshuffled_payload_lds_layout`
+  bases byte-identical to the payload offsets in `component_hbm_offsets`. Keep
+  `component_slot_lds_view_layout` byte-identical to CDNA4 MX-scale order and keep
+  `k_width == 128 // storage_bits`.
 - **Keep `packed_scale_dot_layout` zero-copy**: `packed_scale_dot_layout` must remain a
   row-major relabeling of `packed_scale_layout` with no cross-lane or cross-register moves.

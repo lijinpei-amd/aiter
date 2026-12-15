@@ -266,19 +266,16 @@ class _Machine:
             self.pending.append(token)
         return fragments
 
-    def buffer_load_payload(
-        self, operand, VIA_LDS, ring, mini, pointer, offset, soff=0
+    def buffer_load_component(
+        self, component, via_lds, ring, mini, pointer, offset, soff=0
     ):
-        k_storage = self.tc.component_block_k_storage[2 * operand]
-        tile, remainder = divmod(pointer + soff, k_storage)
-        assert remainder == 0
-        fragments = self.load(Component(operand, PAYLOAD), ring, mini, tile)
-        if not VIA_LDS:
-            return fragments
-
-    def buffer_load_scale(self, operand, VIA_LDS, ring, mini, pointer, offset, soff=0):
-        fragments = self.load(Component(operand, SCALE), ring, mini, pointer + soff)
-        if not VIA_LDS:
+        tile = pointer + soff
+        if not component.is_scale.value:
+            k_storage = self.tc.component_block_k_storage[component.index()]
+            tile, remainder = divmod(tile, k_storage)
+            assert remainder == 0
+        fragments = self.load(component, ring, mini, tile)
+        if not via_lds:
             return fragments
 
     def commit_buffer_load(self):

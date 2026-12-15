@@ -22,6 +22,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     compute_kernel_layout,
+    hbm_unit_shape,
     scale_slot_extents,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
@@ -145,8 +146,9 @@ def validate_kernel_config(tuning_cfg):
             _is_pow2(nonk),
             f"SCALE_SLOT_{axis} ({nonk}) must be a power of two",
         )
+        unit_nonk, unit_k = hbm_unit_shape(True, True, 8)
         check(
-            nonk % 32 == 0,
+            nonk % unit_nonk == 0,
             f"SCALE_SLOT_{axis} must contain whole 32-row stripes",
         )
         check(
@@ -154,7 +156,7 @@ def validate_kernel_config(tuning_cfg):
             "SCALE_SLOT_K must be at least 8 (K256) and at least BLOCK_K / 32",
         )
         check(
-            _is_pow2(sk) and sk % scale_block_k == 0,
+            _is_pow2(sk) and sk % scale_block_k == 0 and sk % unit_k == 0,
             "SCALE_SLOT_K must be a power of two and a multiple of BLOCK_K / 32",
         )
     return True
@@ -425,21 +427,20 @@ def validate_layout(tc, layout, N, K):
 
     for idx in (0, 1):
         if tc.preshuffled(idx):
-            # The 16x16 B blocked global offsets only stay inside the slot while
-            # every extent is a whole number of 16-row, 16-byte blocks.
             axis = "MN"[idx]
             block = tc.BLOCK_M.value if idx == 0 else BN
             slot = tc.SLOT_M.value if idx == 0 else tc.SLOT_N.value
             flag = "A_PAYLOAD_SORTED_PRESHUFFLED" if idx == 0 else "B_PRESHUFFLED"
-            pk = BK // fc.pack_divisor(idx)
+            unit_nonk, unit_k = layout.component_hbm_unit_shape.value[2 * idx]
+            pk = layout.component_block_k_storage.value[2 * idx]
             pk_bytes = pk * fc.operand_storage_ty(idx).primitive_bitwidth // 8
             check(
-                block % 16 == 0 and slot % 16 == 0,
+                block % unit_nonk == 0 and slot % unit_nonk == 0,
                 f"{flag} needs BLOCK_{axis} ({block}) and SLOT_{axis} "
                 f"({slot}) to be multiples of the 16-row block",
             )
             check(
-                pk_bytes % 16 == 0,
+                pk % unit_k == 0,
                 f"{flag} needs BLOCK_K/pack ({pk} elements, {pk_bytes} B) "
                 "to be a multiple of the 16-byte block",
             )

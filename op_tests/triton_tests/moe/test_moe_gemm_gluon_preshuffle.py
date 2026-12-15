@@ -9,6 +9,7 @@ import torch
 from triton.experimental.gluon import language as gl
 
 from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.triton._gluon_kernels.gfx950.moe import _layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     KernelLayout,
@@ -121,7 +122,7 @@ def test_preshuffled_a_lds_keeps_hbm_order_and_reads_conflict_free(
     assert maybe_unwrap(tc.preshuffled(0)) is True
     layout = compute_kernel_layout(tc)
     assert layout.component_via_lds.value[A_PAYLOAD.index()] is True
-    assert _payload_k_advance(layout, tc, 0) == (block_k // pack) * 16
+    assert _payload_k_advance(layout, 0) == (block_k // pack) * 16
     shape = [int(x) for x in layout.component_storage_shape_slot.value[0]]
     assert shape == [slot_m, block_k // pack]
     lds = layout.component_lds_layout.value[0]
@@ -156,7 +157,7 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     layout = compute_kernel_layout(tc)
     assert layout.component_via_lds.value[A_PAYLOAD.index()] is False
-    assert _payload_k_advance(layout, tc, 0) == 128 * 16
+    assert _payload_k_advance(layout, 0) == 128 * 16
     assert (
         layout.component_hbm_offset_layout.value[0]
         == layout.component_fragment_layout.value[0]
@@ -176,7 +177,7 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
 def test_payload_hbm_offsets_preshuffled_a_matches_16x16_order(
     monkeypatch, dtype, block_m, slot_m, block_k, K, pid_m
 ):
-    """Execute KernelLayout.payload_hbm_offsets(0, ...) on CPU and verify every
+    """Execute KernelLayout.component_hbm_offsets(A_PAYLOAD, ...) on CPU and verify every
     (slot, m, k) lands at the exact 16x16 B preshuffled offset in padded block space."""
     storage, quant, pack = _STORAGE[dtype]
     config = dict(
@@ -198,6 +199,9 @@ def test_payload_hbm_offsets_preshuffled_a_matches_16x16_order(
         def __init__(self, obj):
             self._obj = obj
 
+        def _payload_slot_offsets_preshuffled(self, *args):
+            return KernelLayout._payload_slot_offsets_preshuffled.fn(self, *args)
+
         def __getattr__(self, name):
             val = maybe_unwrap(getattr(self._obj, name))
             if callable(val):
@@ -211,9 +215,12 @@ def test_payload_hbm_offsets_preshuffled_a_matches_16x16_order(
     fc_host = _HostProxy(tc.func_cfg)
     tc_host = _HostProxy(tc)
     layout_host = _HostProxy(layout)
-    offsets = KernelLayout.payload_hbm_offsets.fn(
+    monkeypatch.setattr(
+        _layout, "_preshuffled_stripe_offset", _layout._preshuffled_stripe_offset.fn
+    )
+    offsets = KernelLayout.component_hbm_offsets.fn(
         layout_host,
-        0,
+        _HostProxy(A_PAYLOAD),
         None,
         pid_m,
         256,
