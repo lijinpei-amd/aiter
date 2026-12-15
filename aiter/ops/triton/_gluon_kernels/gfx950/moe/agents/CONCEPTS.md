@@ -33,8 +33,9 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   * **logical vs storage shape**: logical is `[scale_slot_nonk, scale_slot_k]` (`uint8`);
     the scale entry in `component_storage_shape_slot` is
     `[scale_slot_nonk / U, U * scale_slot_k]`
-    (`U = 32` for preshuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
-    `LAYOUT.md` for scale shapes/views and `SHUFFLE.md` for the 32x8 byte order.
+    (`U = 32` for preshuffled 32x8 K256 stripes, `U = 16` for BM16 A 16x16 K512 stripes,
+    `U = 1` for raw row-major scales). See `LAYOUT.md` for scale shapes and `SHUFFLE.md`
+    for the preshuffled byte orders.
 * A **pane** is the `SLOT_M x SLOT_N` slice `Pane(m_index, n_index)` (`(mi, ni)`) whose
   accumulator combines A payload slot `mi` and B payload slot `ni` at each K-loop
   step. The CTA owns `NUM_M_SLOTS * NUM_N_SLOTS` panes visited in the pane loop.
@@ -59,17 +60,36 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   * **LDS ring**: `D` LDS allocations indexed at runtime or compile time.
   * **register ring**: flat buffer-major tuple of `D` fragments (for scales,
     `num_slots * R` fragments per buffer) read directly by MFMA without DS reads.
-* **storage / `pack_divisor`**: for non-sub-byte dtypes (FP8, BF16, FP32), storage
-  dtype/shape matches logical and `pack_divisor = 1`; for FP4, two elements pack along K
-  into one `uint8` (`pack_divisor = 2`), so logical refers to FP4 and storage to packed
-  `uint8`.
-* An **HBM unit** is a rectangle of storage elements along an operand's non-K and K
-  axes. Its bytes occupy a contiguous range in HBM. A raw unit is one storage
-  element. A preshuffled unit is 16 non-K positions by 16 K bytes for payload or
-  32 non-K positions by 8 scale bytes for scales, or 16 by 16 for BM16 A scales.
-  A preshuffled slot contains whole
-  units along both axes and preserves their byte order when staged in LDS
-  (`SHUFFLE.md`).
+* **storage / `pack_divisor` / bit-space storage**: unit storage shapes and bit-level
+  offset bases are computed in bits (`elem_bits = 4` for FP4, `8` for FP8 and E8M0
+  scales, `16` for BF16), so FP4 needs no `pack_divisor` special cases inside unit math.
+  At the Gluon tensor boundary, bit extents and bit bases divide by the endpoint
+  `storage_bits` (`8` for FP4-packed `uint8`, FP8 and unpacked `uint8` scales; `16` for
+  BF16; `32` for packed `int32` scales). `pack_divisor = storage_bits / elem_bits` is `2`
+  for FP4 (`uint8` packs two FP4 elements along K) and `1` otherwise.
+* **instruction units (`CopyUnit`, `ReadUnit`, `MfmaUnit`)**: `(non-K, K)` tiles
+  describing how a slot issues instructions at each stage of a component's dataflow,
+  uniformly across `{preshuffled, raw} x {A, B} x {payload, scale}` and `BLOCK_M` 16..128.
+  Units do not require HBM contiguity and carry no LDS padding. Each unit specifies
+  `logical_shape` (component logical elements in `(non-K, K)` order), endpoint storage
+  shape(s) in bits (`total_bits = logical_nonk * logical_k * elem_bits`), `num_instrs`
+  (wave instructions per unit), and its within-unit `layout`. Tiling a unit above its
+  within-unit layout covers the slot (`LAYOUT.md`):
+  * **`CopyUnit`** (HBM -> LDS or HBM -> registers): carries
+    `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`.
+    On the LDS path, `CopyUnit`'s `num_instrs` bits and the above-unit slot-tiling bits
+    form the wave-instruction pool mapped onto `warp` and per-warp copy instructions.
+    LDS bank-conflict padding (`interval_padding_pairs`) attaches only when allocating
+    padded LDS (`PaddedSharedLayout`), not to `CopyUnit`.
+  * **`ReadUnit`** (LDS -> registers, `via_lds=True` only): carries
+    `(logical_shape, reg_storage_shape, num_instrs, layout)` mapping `logical_shape` to
+    `(num_instrs, reg_storage_shape)` for `ds_read`. Any Gluon `reinterpret` needed when
+    `CopyUnit`'s LDS storage shape or dtype differs from `ReadUnit`'s `reg_storage_shape`
+    is an internal lowering detail in `_lds.py`.
+  * **`MfmaUnit`** (registers -> MFMA): carries
+    `(logical_shape, reg_storage_shape, num_instrs, layout)` (plus per-phase `scale_sel`
+    when packed) mapping `logical_shape` to `(num_instrs, reg_storage_shape)` for
+    `mfma` / `mfma_scaled` / `mfma_scaled_packed`.
 * **preshuffle**: an HBM byte order matching CDNA4 MFMA lane layouts without runtime
   permutation (full byte orders and preconditions in `SHUFFLE.md`):
   * **16x16 B payload preshuffle** (`B_PRESHUFFLED`, `A_PAYLOAD_SORTED_PRESHUFFLED`,
@@ -95,10 +115,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   holds the full scale slot in `component_slot_fragment_layout` before producing
   the `Q * R` MFMA scale fragments. An accumulator fragment holds the accumulated
   values for one pane (`LAYOUT.md`).
-* **LDS view**: a `SharedLinearLayout` reinterpreting a flat LDS allocation in fragment
-  order on `ds_read`, such as `component_slot_lds_view_layout` or
-  `packed_scale_lds_view_layout` (`LAYOUT.md`).
-* **packed scale**: a preshuffled scale kept as `int32` dwords (`[nonk // 32, 8 * k]`,
+* **packed scale**: a preshuffled scale kept as `int32` dwords (`[nonk // U, U * k // 4]`,
   `_packed_scale.py`) from HBM/LDS straight into `gl.amd.cdna4.mfma_scaled_packed` using
   byte selectors `scale_packed_sel` when `KernelLayout.scale_is_packed(operand)` holds.
   Unpacked scales are read as `uint8` (`LAYOUT.md`).

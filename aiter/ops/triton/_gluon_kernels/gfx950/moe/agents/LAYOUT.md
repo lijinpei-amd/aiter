@@ -6,7 +6,37 @@ reads) and `_epilogue.py` (input staging, output quant staging and stores).
 
 HBM shuffle byte orders, MFMA instruction layouts and `WeightGuHbmLayout` live in
 `SHUFFLE.md`. Tile, slot, pane, component, scale slot, `Q`, `R`, `pack_divisor`,
-fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
+bit-space storage, `CopyUnit`, `ReadUnit`, `MfmaUnit`, fragment and packed scale are
+defined in `CONCEPTS.md`.
+
+## Unit-based layout model
+
+Layout derivation is organized around three per-component instruction units in
+canonical `(non-K, K)` order, with storage shapes and bit-level bases computed in
+**bits** (`elem_bits = 4` FP4, `8` FP8 / E8M0 scale, `16` BF16) and projected once to
+Gluon tensor elements (`// storage_bits`) at the Gluon boundary:
+
+- **`CopyUnit`** (`component_copy_unit`): `(logical_shape, hbm_storage_shape,
+  lds_storage_shape, num_instrs, layout)` for HBM -> LDS or HBM -> register copies.
+  HBM contiguity is not required (raw units have `hbm_stripe_rows =
+  logical_nonk // hbm_storage_shape[0] == 1`; preshuffled units have `16` for payload,
+  `32` for K256 scale, or `16` for BM16 A K512 scale). No padding lives on `CopyUnit`.
+  On the LDS path, tiling `CopyUnit` above its within-unit bases pools its
+  `lg2(num_instrs)` bits with the above-unit slot-tiling bits and assigns `warp` and
+  per-warp copy repetitions (`_bases_to_distributed`). LDS bank-conflict padding
+  (`interval_padding_pairs`) attaches only when constructing a padded `PaddedSharedLayout`
+  for raw payloads.
+- **`ReadUnit`** (`component_read_unit`, `None` when `via_lds=False`):
+  `(logical_shape, reg_storage_shape, num_instrs, layout)` mapping `logical_shape` to
+  `(num_instrs, reg_storage_shape)` for `ds_read`. Tiling `ReadUnit` across a slot
+  gives `component_slot_fragment_layout` (and when `CopyUnit`'s LDS storage shape or
+  dtype differs from `ReadUnit`'s `reg_storage_shape`, `_lds.py::ds_read_component`
+  emits the internal Gluon `reinterpret` from `component_slot_lds_read_layout`).
+- **`MfmaUnit`** (`component_mfma_unit`): `(logical_shape, reg_storage_shape,
+  num_instrs, layout)` (plus per-phase `scale_sel` when packed) mapping `logical_shape`
+  to `(num_instrs, reg_storage_shape)` for `mfma` / `mfma_scaled` /
+  `mfma_scaled_packed`. Tiling `MfmaUnit` across one pane and K-step gives
+  `component_fragment_shape` and `component_fragment_layout`.
 
 ## Component fields
 
@@ -16,19 +46,21 @@ fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
 scale layout can use the payload's MFMA fragment layout in the same pass.
 
 - `component_block_k_storage` is the K extent consumed per step in storage elements.
-- `component_hbm_unit_shape` is the `(non-K, K)` extent of one contiguous HBM unit
-  in storage elements. Its raw entry is `(1, 1)`.
+- `component_copy_unit` holds each component's `CopyUnit` (`None` when absent).
+- `component_read_unit` holds each component's `ReadUnit` (`None` when absent or `via_lds=False`).
+- `component_mfma_unit` holds each component's `MfmaUnit` (`None` when absent).
 - `component_storage_shape_slot` is the shape of one slot in its LDS storage view.
   Payloads retain the operand's axis order. Scale slots flatten each non-K stripe
-  of HBM units into one storage row.
+  of preshuffled units into one storage row.
 - `component_storage_shape_tile` is `[num_buffers * slots_per_tile, *slot_shape]`.
 - `component_hbm_offset_layout` is the distributed layout for HBM offsets.
 - `component_lds_layout` is the shared-memory allocation layout.
 - `component_slot_extents` gives the non-K and K extents of a full slot, with K
   in storage elements.
 - `component_slot_span` gives the number of payload slots and K steps it covers.
-- `component_slot_lds_view_layout` gives the reinterpretation layout for a preshuffled
-  scale slot staged in LDS.
+- `component_slot_lds_read_layout` is the internal Gluon `SharedLinearLayout` used by
+  `_lds.py::ds_read_component` to bridge flat-stripe LDS storage to `ReadUnit` when
+  their shapes or dtypes differ (`None` otherwise).
 - `component_slot_fragment_layout` is the register layout for a full slot.
 - `component_fragment_shape` and `component_fragment_layout` describe one pane's
   MFMA operand for one K-loop step.
@@ -37,13 +69,13 @@ scale layout can use the payload's MFMA fragment layout in the same pass.
 data uses its tensor strides and any A row gather. Preshuffled data uses the
 position of each unit in its HBM stripe and the scheme's in-unit byte order.
 `LDSManager.buffer_load_component` uses those offsets for an LDS copy or a direct
-register load. The LDS layout specifies the destination order independently of
+register load. The LDS allocation specifies the destination order independently of
 the HBM layout, including padding for eligible raw payloads.
 
-The raw and preshuffled payload LDS layouts and the unpacked preshuffled scale LDS
-view use `_slot_offset_bases` to extend their in-unit order across a slot. It
-appends the K-unit bases followed by the non-K stripe bases. The raw payload
-uses its LDS unit geometry for this calculation.
+The raw and preshuffled payload LDS layouts and the unpacked preshuffled scale
+`ds_read` lowering use `_slot_offset_bases` to extend their within-unit bit bases
+across a slot (projected to storage elements at the Gluon boundary). It appends
+the K-unit bases followed by the non-K stripe bases.
 
 ## Placement and LDS budgets
 
@@ -150,21 +182,23 @@ Both are defined in bytes and converted to storage elements via
 
 The scale entry in `component_slot_extents` gives `(scale_slot_nonk, scale_slot_k)`.
 The scale entry in `component_block_k_storage` gives
-`scale_block_k_storage = BLOCK_K // 32`. The scale entry in
-`component_hbm_unit_shape` is `(16, 16)` for BM16 preshuffled A scales, `(32, 8)`
-for other preshuffled scales, and `(1, 1)` for raw scales. The slot span is
+`scale_block_k_storage = BLOCK_K // 32`. The preshuffled scale `CopyUnit` logical
+shape is `(16, 16)` (2048 bits) for BM16 preshuffled A scales and `(32, 8)` (2048
+bits) for other preshuffled scales; raw scales use `(256 // scale_block_k_storage,
+scale_block_k_storage)` (2048 bits) on the LDS path and `(16, 4)` (512 bits) on the
+register path. The slot span is
 `component_slot_span[component.index()] = (Q, R) = (scale_slot_nonk // slot_nonk, scale_slot_k // scale_block_k_storage)`:
 
 | Representation | Shape | Dtype | Used by |
 |---|---|---|---|
-| **Logical** | `[scale_slot_nonk, scale_slot_k]` | `uint8` | Unpacked `component_slot_fragment_layout`, `component_slot_lds_view_layout` |
+| **Logical** | `[scale_slot_nonk, scale_slot_k]` | `uint8` | Unpacked `component_slot_fragment_layout`, `component_slot_lds_read_layout` |
 | **Storage** (`component_storage_shape_slot`) | `[scale_slot_nonk // U, U * scale_slot_k]` | `uint8` | LDS allocation (`component_storage_shape_tile`), direct-to-LDS copy |
 | **Packed** (`packed_scale_shape`) | `[scale_slot_nonk // U, U * scale_slot_k // 4]` | `int32` | `packed_scale_layout`, `packed_scale_lds_view_layout` (when `scale_is_packed(operand)` holds) |
 | **Dot fragment** (`component_fragment_shape`) | `[slot_nonk, scale_block_k_storage]` (u8) or `[slot_nonk, scale_block_k_storage // len(sel)]` (i32) | `uint8` or packed `int32` | `_mfma.py::_dot` |
 
 `U` is the non-K extent of the scale unit.
 
-### LDS allocation, copy, and DS-read views
+### LDS allocation, copy, and DS reads
 
 1. **Allocation** uses `uint8` and `BLOCK_M/N // scale_slot_nonk` slots per tile.
    Its entry in `component_lds_layout` is a row-major `SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])`.
@@ -179,8 +213,8 @@ for other preshuffled scales, and `(1, 1)` for raw scales. The slot span is
    `buffer_idx * (num_slots // Q) + slot // Q`. Payload and raw scales use
    `Q = R = 1` and load directly into the layout consumed by MFMA.
    - **Raw scale** uses `get_mfma_scale_layout(payload_frag, [slot_nonk, scale_block_k_storage], 32)`.
-   - **Preshuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], component_slot_lds_view_layout).load(component_slot_fragment_layout)`.
-     `component_slot_lds_view_layout` is `gl.SharedLinearLayout` with `offset_bases`:
+   - **Preshuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], component_slot_lds_read_layout).load(component_slot_fragment_layout)`.
+     `component_slot_lds_read_layout` is `gl.SharedLinearLayout` with `offset_bases`:
      ```python
      [[16, 0], [0, 4],
       [1, 0], [2, 0], [4, 0], [8, 0],
@@ -319,7 +353,7 @@ or `_validate.py`:
   The host launch check and JIT tile use it through `compute_layout_and_schedule`.
 - **Match HBM byte orders (`SHUFFLE.md`)**. Keep the preshuffled payload LDS bases
   byte-identical to the payload offsets in `component_hbm_offsets`. Keep
-  `component_slot_lds_view_layout` byte-identical to CDNA4 MX-scale order and keep
+  `component_slot_lds_read_layout` byte-identical to CDNA4 MX-scale order and keep
   `k_width == 128 // storage_bits`.
 - **Keep `packed_scale_dot_layout` zero-copy**: `packed_scale_dot_layout` must remain a
   row-major relabeling of `packed_scale_layout` with no cross-lane or cross-register moves.
