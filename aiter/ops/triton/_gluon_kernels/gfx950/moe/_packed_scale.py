@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Packed scales: the i32 layout of a shuffled E8M0 scale and its MFMA byte selectors.
+"""Packed scales: the i32 layout of a preshuffled E8M0 scale and its MFMA byte selectors.
 
-A shuffled scale is a run of 256-byte units. Each unit has 64 dwords, one per
+A preshuffled scale is a run of 256-byte units. Each unit has 64 dwords, one per
 MFMA lane. Within a 16xK128 instruction, lane ``l`` supplies row ``l % 16``
 and scale column ``l // 16``. In the 32xK256 unit, the dword holds two row halves
 by two K128 steps, with byte ``2 * kstep + rowhalf``. In the 16xK512 A unit,
@@ -88,7 +88,7 @@ def _unit_basis(basis, unit_shape):
 
 @gluon.constexpr_function
 def packed_scale_shape(nonk, k, unit_shape=_SCALE_UNIT):
-    """The i32 shape of a ``nonk x k`` shuffled scale."""
+    """The i32 shape of a ``nonk x k`` preshuffled scale."""
     unit_nonk, unit_k = unit_shape
     check(
         nonk > 0 and k > 0 and nonk % unit_nonk == 0 and k % unit_k == 0,
@@ -100,7 +100,7 @@ def packed_scale_shape(nonk, k, unit_shape=_SCALE_UNIT):
 
 @gluon.constexpr_function
 def packed_scale_layout(dot_operand_layout, nonk, k, unit_shape=_SCALE_UNIT):
-    """The i32 layout of a ``nonk x k`` shuffled scale for ``dot_operand_layout``.
+    """The i32 layout of a ``nonk x k`` preshuffled scale for ``dot_operand_layout``.
 
     Derived from the u8 layout the MFMA takes the scale in, over
     :func:`packed_scale_shape`. Each lane basis must name one dword bit of a unit, and

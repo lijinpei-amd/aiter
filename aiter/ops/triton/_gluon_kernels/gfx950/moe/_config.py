@@ -198,8 +198,8 @@ class KernelTuningConfig:
     result_scale_cache_modifier: gl.constexpr
     WARP_PIPELINE: gl.constexpr
     VGPR_PREFETCH_K: gl.constexpr
-    A_SCALE_SORTED_SHUFFLED: gl.constexpr
-    B_SCALE_SHUFFLED: gl.constexpr
+    A_SCALE_SORTED_PRESHUFFLED: gl.constexpr
+    B_SCALE_PRESHUFFLED: gl.constexpr
     B_PRESHUFFLED: gl.constexpr
     ACT_FAST_RCP: gl.constexpr
     WAIT_COMMIT_SCHEME: gl.constexpr
@@ -224,12 +224,12 @@ class KernelTuningConfig:
     #: A short M block (at most BLOCK_M / 2 rows) runs a second, half-height tile
     #: from its own config (agents/CONCEPTS.md); the launch passes that config.
     HALF_M_TILE: gl.constexpr
-    OUT_SCALE_SORTED_SHUFFLED: gl.constexpr
+    OUT_SCALE_SORTED_PRESHUFFLED: gl.constexpr
     OUT_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
     A_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
     #: Tiles assigned to each XCD per remap cycle. Zero remaps the whole grid.
     XCD_CHUNK_SIZE: gl.constexpr
-    #: Launch M block inherited by the half-height tile for shuffled output scales.
+    #: Launch M block inherited by the half-height tile for preshuffled output scales.
     OUT_SCALE_BLOCK_M: gl.constexpr
 
     @gluon.constexpr_function
@@ -290,8 +290,8 @@ class KernelTuningConfig:
         A payload is blocked 16 x 16 B: ``A_PAYLOAD_SORTED_PRESHUFFLED`` for A
         (sorted rows in padded ``BLOCK_M`` block space, no gather) and
         ``B_PRESHUFFLED`` for B, which the caller honours by handing over the permuted
-        tensor. A scale is in MFMA fragment order, set by ``A_SCALE_SORTED_SHUFFLED``
-        or ``B_SCALE_SHUFFLED``; never for an unscaled operand.
+        tensor. A scale is in MFMA fragment order, set by ``A_SCALE_SORTED_PRESHUFFLED``
+        or ``B_SCALE_PRESHUFFLED``; never for an unscaled operand.
         """
         if not is_scale:
             if idx == 0:
@@ -300,8 +300,8 @@ class KernelTuningConfig:
         if not self.func_cfg.has_scale(idx):
             return False
         if idx == 0:
-            return self.A_SCALE_SORTED_SHUFFLED.value
-        return self.B_SCALE_SHUFFLED.value
+            return self.A_SCALE_SORTED_PRESHUFFLED.value
+        return self.B_SCALE_PRESHUFFLED.value
 
     @gluon.constexpr_function
     def ds_read_in_mfma(self, operand, scale=False):

@@ -218,7 +218,7 @@ Key mechanics that make `OptB1` work without spilling registers:
    - Holding `lds_ptrs` live across `_epilogue_store` adds **~8 KiB** disjoint epilogue scratch (`LDS_EPILOGUE_RESERVE_BYTES` is currently 4096 B because non-persistent kernels alias LDS once the K-loop ends).
    - Add an explicit validation check when `OptB1` is enabled (verify `layout.lds_padded_bytes(tc) + epilogue_scratch <= LDS_CAP_BYTES`, i.e. 160 KiB on gfx950). This naturally restricts `OptB1` to **`B-in-reg`** configs with LDS headroom (`G1_a4w4` `BM=64` has ample room; check exact shared memory bytes in compiled metadata JSON).
 3. **Verify All Epilogue & Pipeline Modes:**
-   - Test both `WeightGuHbmLayout.INTERLEAVED` and `SPLIT` (`FUSE=True`), both `bf16` and fused `mxfp4`/`mxfp8` output quant (`OUT_SCALE_SORTED_SHUFFLED`, `OUT_PAYLOAD_SORTED_PRESHUFFLED`), bias, gammas, `x_static_scale`, and small `NUM_K` edge cases (`gl.assume(main >= peeled + unroll)`).
+   - Test both `WeightGuHbmLayout.INTERLEAVED` and `SPLIT` (`FUSE=True`), both `bf16` and fused `mxfp4`/`mxfp8` output quant (`OUT_SCALE_SORTED_PRESHUFFLED`, `OUT_PAYLOAD_SORTED_PRESHUFFLED`), bias, gammas, `x_static_scale`, and small `NUM_K` edge cases (`gl.assume(main >= peeled + unroll)`).
    - Keep `OptB1`'s split-prologue helpers inside `_pipeline.py` so `moe_gemm.py` does not reach into internal pipeline helpers directly (`agents/ARCHITECTURE.md`).
 4. **Target & Evaluate Carefully:**
    - Primary target is **`G1_a4w4`** (short 16 KiB epilogue, 4 stores, memory-bound — `OptB1` gave `-4.78%` warm / `-7.74%` cold on `G1_nocg`).

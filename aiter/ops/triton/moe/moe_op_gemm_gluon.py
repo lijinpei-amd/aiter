@@ -62,6 +62,7 @@ from aiter.ops.triton.moe.moe_op_gemm_gluon_config import (
     _SUPPORTED_BLOCK_M,
     MX_GROUP_SIZE,
     _b_scale_shuffle_fits,
+    _canonical_preshuffle_keys,
     _canonical_slot_keys,
     _cfg_key,
     _cval,
@@ -212,7 +213,7 @@ def infer_routed_m(
     x_scales: torch.Tensor | None = None,
     routing_data=None,
     x_payload_sorted_preshuffled: bool = False,
-    x_scales_sorted_shuffled: bool = False,
+    x_scales_sorted_preshuffled: bool = False,
     y: torch.Tensor | None = None,
     out_payload_sorted_preshuffled: bool = False,
 ) -> int:
@@ -227,7 +228,7 @@ def infer_routed_m(
         return int(gammas.shape[0])
     if not x_payload_sorted_preshuffled:
         return int(x.shape[-2])
-    if x_scales is not None and not x_scales_sorted_shuffled:
+    if x_scales is not None and not x_scales_sorted_preshuffled:
         return int(x_scales.shape[0])
     if routing_data is not None:
         if routing_data.gate_scal is not None:
@@ -366,7 +367,7 @@ def gluon_supported(
     )
     # The launch reads the weight scales and payloads in the layout of the input.
     flag_changed = (
-        bool(cfg.get("B_SCALE_SHUFFLED", False)) != b_cdna4
+        bool(cfg.get("B_SCALE_PRESHUFFLED", False)) != b_cdna4
         or bool(cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False))
         != bool(x_payload_sorted_preshuffled)
         or bool(cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False))
@@ -374,7 +375,7 @@ def gluon_supported(
     )
     cfg = dict(
         cfg,
-        B_SCALE_SHUFFLED=b_cdna4,
+        B_SCALE_PRESHUFFLED=b_cdna4,
         A_PAYLOAD_SORTED_PRESHUFFLED=bool(x_payload_sorted_preshuffled),
         OUT_PAYLOAD_SORTED_PRESHUFFLED=bool(out_payload_sorted_preshuffled),
     )
@@ -468,7 +469,7 @@ def _launch_spec(
     can read them (see :func:`_default_launch_config`).
     """
     if config_items:
-        c = _canonical_slot_keys(dict(config_items))
+        c = _canonical_preshuffle_keys(_canonical_slot_keys(dict(config_items)))
     else:
         c = _default_launch_config(
             block_m,
@@ -639,14 +640,14 @@ def _sorted_token_id_map(expt_data, gather_indx, n_expts_act, block_m, n_blocks,
 
 def _a_sort_requested(cfg, apply_swiglu, gather_indx) -> bool:
     """True when ``moe_gemm_gluon`` tries to sort and shuffle raw A scales."""
-    requested = cfg.get("A_SCALE_SORTED_SHUFFLED", False) or _env_int(
+    requested = cfg.get("A_SCALE_SORTED_PRESHUFFLED", False) or _env_int(
         "AITER_TRITON_MOE_GLUON_SORTED_SCALES", 0
     )
     return bool(requested) and (apply_swiglu or gather_indx is None)
 
 
 def _a_sort_fits(x_scales, K, cfg) -> bool:
-    """True when the config and the raw A scales allow the sorted-shuffled layout."""
+    """True when the config and the raw A scales allow the sorted-preshuffled layout."""
     if x_scales is None:
         return False
     block_m = int(cfg["BLOCK_M"])
@@ -691,7 +692,7 @@ def _cdna4_config_error(cfg) -> str | None:
 
 
 def _sorted_shuffle_a_scales(x_scales, routing_data, gather_indx, K, cfg):
-    """Sort token scales and permute them into the launch's shuffled A-scale format.
+    """Sort token scales and permute them into the launch's preshuffled A-scale format.
 
     Reuses ``csrc/kernels/mxfp4_moe/moe_aux/moe_sort_scales.cuh`` rather than doing the
     permute in Triton: it is ~19 us at T=4096 and the layout it writes is exactly the
@@ -723,7 +724,7 @@ def _sorted_shuffle_a_scales(x_scales, routing_data, gather_indx, K, cfg):
     has_instance = block_m != 16 and _a_sort_has_instance(routing_data, K)
     if not _a_sort_runs(routing_data, block_m, K, sorted_rows):
         _LOGGER.info(
-            "sorted-shuffled A scales unavailable, using raw scales: no aux instance "
+            "sorted-preshuffled A scales unavailable, using raw scales: no aux instance "
             f"for BM={block_m} NE={n_expts_tot} H={K}"
         )
         return None
@@ -1111,18 +1112,21 @@ def moe_gemm_gluon(
     config: dict | None = None,
     gate_up_split: bool | None = None,
     epilogue: EpilogueMode | int | None = None,
-    out_scale_sorted_shuffled: bool = False,
-    x_scales_sorted_shuffled: bool = False,
+    out_scale_sorted_preshuffled: bool | None = None,
+    x_scales_sorted_preshuffled: bool | None = None,
     swizzle_mx_scale: str | None = None,
     out_payload_sorted_preshuffled: bool = False,
     x_payload_sorted_preshuffled: bool = False,
+    *,
+    out_scale_sorted_shuffled: bool = False,
+    x_scales_sorted_shuffled: bool = False,
 ):
     """Launch the Gluon grouped GEMM into ``y`` (shape ``(1, M, N // ARN)``, or
     ``(1, n_blocks * block_m, out_n_storage)`` when ``out_payload_sorted_preshuffled``).
 
-    ``out_scale_sorted_shuffled``: with the fused MXFP8 output quant, write ``y_scales``
-    in the sorted-shuffled layout gemm2 reads (OUT_SCALE_SORTED_SHUFFLED).
-    ``x_scales_sorted_shuffled``: ``x_scales`` is already in that layout (sorted rows,
+    ``out_scale_sorted_preshuffled``: with the fused MXFP8 output quant, write
+    ``y_scales`` in the sorted-preshuffled layout gemm2 reads.
+    ``x_scales_sorted_preshuffled``: ``x_scales`` is already in that layout (sorted rows,
     gather_indx=None); it is read as is.
     ``out_payload_sorted_preshuffled``: write ``y`` in the 16x16 B preshuffled layout
     in padded ``pid_m * BLOCK_M`` block space (OUT_PAYLOAD_SORTED_PRESHUFFLED).
@@ -1137,21 +1141,21 @@ def moe_gemm_gluon(
     the routing offsets and block map are built for that geometry.
     ``scale_slot_m``, ``scale_slot_n`` and ``scale_slot_k``
     (also accepted in uppercase, and under the legacy ``scale_mini_block_*`` names)
-    set the scale slots, the shuffled-scale load extents, independently of the
+    set the scale slots, the preshuffled-scale load extents, independently of the
     payload slots. K counts scale columns, one E8M0 byte per MX group of 32
     payload K (the legacy ``scale_mini_block_k`` counted payload K and is divided by
-    32). Zero inherits the payload M/N extent, while shuffled scale K defaults to
+    32). Zero inherits the payload M/N extent, while preshuffled scale K defaults to
     ``max(8, BLOCK_K / 32)``. An explicit scale K must be a power-of-two multiple of
-    ``BLOCK_K / 32``, at least that wide, and divide total K / 32. Unshuffled scales
+    ``BLOCK_K / 32``, at least that wide, and divide total K / 32. Raw scales
     ignore these settings.
 
     ``swizzle_mx_scale`` is ``None`` (raw ``w_scales``) or ``"CDNA4_SCALE"`` (the tile
     that ``shuffle_scale_moe(arch="gfx950")`` returns). The kernel reads ``w_scales``
     in this layout and makes no copy. An unreadable tile raises ``ValueError``. A
     config that cannot read the tile raises ``ValueError``. Each scale operand is
-    read in its own layout. A shuffled operand needs a config that can read it (at
+    read in its own layout. A preshuffled operand needs a config that can read it (at
     ``BLOCK_K`` 128, ``tiles_per_warp`` of at least 2 on that operand). An explicit
-    ``config`` must set ``B_SCALE_SHUFFLED`` to match ``swizzle_mx_scale``.
+    ``config`` must set ``B_SCALE_PRESHUFFLED`` to match ``swizzle_mx_scale``.
 
     ``y_scales`` non-None selects the fused MXFP4 output quant: ``y`` then holds the
     E2M1 payload (``N // ARN // 2`` uint8 columns) and ``y_scales`` the E8M0 exponents,
@@ -1170,15 +1174,22 @@ def moe_gemm_gluon(
     Returns the compiled kernel handle so callers (the ISA-assertion test) can inspect
     ``.asm``; the result itself is written into ``y`` / ``y_scales``.
     """
+    if out_scale_sorted_preshuffled is None:
+        out_scale_sorted_preshuffled = out_scale_sorted_shuffled
+    if x_scales_sorted_preshuffled is None:
+        x_scales_sorted_preshuffled = x_scales_sorted_shuffled
     scale_error = _swizzle_error(swizzle_mx_scale, w_scales, N, K)
     if scale_error is not None:
         raise ValueError(scale_error)
     b_cdna4 = swizzle_mx_scale == "CDNA4_SCALE"
-    if config and bool(config.get("B_SCALE_SHUFFLED", False)) != b_cdna4:
-        raise ValueError(
-            f"config B_SCALE_SHUFFLED={config.get('B_SCALE_SHUFFLED', False)} does not "
-            f"match swizzle_mx_scale={swizzle_mx_scale}"
-        )
+    if config:
+        config = _canonical_preshuffle_keys(config)
+        b_scale_preshuffled = config.get("B_SCALE_PRESHUFFLED", False)
+        if bool(b_scale_preshuffled) != b_cdna4:
+            raise ValueError(
+                f"config B_SCALE_PRESHUFFLED={b_scale_preshuffled} does not match "
+                f"swizzle_mx_scale={swizzle_mx_scale}"
+            )
     if gate_up_split is None:
         gate_up_split = bool(_env_int("AITER_TRITON_MOE_GLUON_GU_SPLIT", 0))
     gate_up_split = bool(gate_up_split) and apply_swiglu
@@ -1199,7 +1210,7 @@ def moe_gemm_gluon(
         x_scales=x_scales,
         routing_data=routing_data,
         x_payload_sorted_preshuffled=a_preshuffled,
-        x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+        x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
         y=y,
         out_payload_sorted_preshuffled=out_preshuffled,
     )
@@ -1311,12 +1322,12 @@ def moe_gemm_gluon(
 
     # Tuning flags request preparation of the public raw scale inputs. Only pass an
     # effective shuffle flag to the kernel when preparation actually succeeded.
-    a_scales, a_shuffled = x_scales, False
+    a_scales, a_scale_preshuffled = x_scales, False
     a_scale_stride_m = a_scale_stride_k = 0
-    if x_scales is not None and not x_scales_sorted_shuffled:
+    if x_scales is not None and not x_scales_sorted_preshuffled:
         a_scale_stride_m, a_scale_stride_k = x_scales.stride(0), x_scales.stride(1)
     scale_unit_nonk, scale_unit_k = scale_shuffle_unit_shape(int(_cfg["BLOCK_M"]), 0)
-    if x_scales_sorted_shuffled:
+    if x_scales_sorted_preshuffled:
         # The supplied buffer uses the launch's padded routing-block space.
         if (
             gather_indx is not None
@@ -1326,7 +1337,7 @@ def moe_gemm_gluon(
             or K % (scale_unit_k * MX_GROUP_SIZE)
         ):
             raise ValueError(
-                "x_scales_sorted_shuffled needs sorted rows (gather_indx=None), "
+                "x_scales_sorted_preshuffled needs sorted rows (gather_indx=None), "
                 f"K % {scale_unit_k * MX_GROUP_SIZE} == 0 and a compatible A scale tile"
             )
         if scale_unit_nonk == 16 and (
@@ -1334,15 +1345,17 @@ def moe_gemm_gluon(
             or not x_scales.is_contiguous()
             or x_scales.numel() < grid_m * block_m * (K // MX_GROUP_SIZE)
         ):
-            raise ValueError("BM16 shuffled A scales need a contiguous padded routing-block buffer")
-        a_scales, a_shuffled = x_scales.reshape(-1), True
+            raise ValueError(
+                "BM16 preshuffled A scales need a contiguous padded routing-block buffer"
+            )
+        a_scales, a_scale_preshuffled = x_scales.reshape(-1), True
     elif _a_sort_requested(_cfg, apply_swiglu, gather_indx):
-        shuffled = _sorted_shuffle_a_scales(
+        preshuffled = _sorted_shuffle_a_scales(
             x_scales, routing_data, gather_indx, K, _cfg
         )
-        if shuffled is not None:
-            a_scales, a_shuffled = shuffled, True
-    if a_shuffled:
+        if preshuffled is not None:
+            a_scales, a_scale_preshuffled = preshuffled, True
+    if a_scale_preshuffled:
         a_scale_stride_m, a_scale_stride_k = 0, scale_unit_nonk
     # The input sets the B-scale layout. The kernel reads the tile as given.
     b_scales = w_scales
@@ -1354,17 +1367,16 @@ def moe_gemm_gluon(
         # The (E, N/32, K) view is the contiguous tile. Eight scales span 256 bytes.
         b_scales = w_scales.transpose(-1, -2)
         b_scale_stride_k = 32
-    b_shuffled = b_cdna4
     if (
-        bool(_cfg.get("A_SCALE_SORTED_SHUFFLED", False)) != a_shuffled
-        or bool(_cfg.get("B_SCALE_SHUFFLED", False)) != b_shuffled
+        bool(_cfg.get("A_SCALE_SORTED_PRESHUFFLED", False)) != a_scale_preshuffled
+        or bool(_cfg.get("B_SCALE_PRESHUFFLED", False)) != b_cdna4
         or bool(_cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False)) != a_preshuffled
         or bool(_cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False)) != out_preshuffled
     ):
         _cfg = dict(
             _cfg,
-            A_SCALE_SORTED_SHUFFLED=a_shuffled,
-            B_SCALE_SHUFFLED=b_shuffled,
+            A_SCALE_SORTED_PRESHUFFLED=a_scale_preshuffled,
+            B_SCALE_PRESHUFFLED=b_cdna4,
             A_PAYLOAD_SORTED_PRESHUFFLED=a_preshuffled,
             OUT_PAYLOAD_SORTED_PRESHUFFLED=out_preshuffled,
         )
@@ -1372,9 +1384,11 @@ def moe_gemm_gluon(
             _cfg_key(_cfg)
         )
 
-    if out_scale_sorted_shuffled and not _cfg.get("OUT_SCALE_SORTED_SHUFFLED", False):
+    if out_scale_sorted_preshuffled and not _cfg.get(
+        "OUT_SCALE_SORTED_PRESHUFFLED", False
+    ):
         assert y_scales is not None
-        _cfg = dict(_cfg, OUT_SCALE_SORTED_SHUFFLED=True)
+        _cfg = dict(_cfg, OUT_SCALE_SORTED_PRESHUFFLED=True)
         grid_n, constexpr_args, num_warps, waves_per_eu, _cfg, _tc, _half_tc = _spec(
             _cfg_key(_cfg)
         )
@@ -1509,7 +1523,7 @@ def try_gluon_grouped_gemm(
     quant_static_scale=None,
     swizzle_mx_scale=None,
     w_static_scale=None,
-    x_scales_sorted_shuffled=False,
+    x_scales_sorted_preshuffled=False,
     x_payload_sorted_preshuffled=False,
 ) -> bool:
     """The one hook every ``moe_gemm_*`` wrapper calls.
@@ -1563,7 +1577,7 @@ def try_gluon_grouped_gemm(
         limit,
         swiglu_add_residual,
         x_static_scale=x_static_scale,
-        x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+        x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
         swizzle_mx_scale=swizzle_mx_scale,
         x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
     )
@@ -1709,9 +1723,9 @@ def moe_gemm1_a8w4_mxfp8_out(
     32 emitted columns, the power-of-2 amax scheme of ``dynamic_mxfp8_quant``), rows in
     the sorted routing order, i.e. gemm2's operand A for an a8w4 layer.
 
-    ``scale_layout="sorted_shuffled"`` writes the scales the way gemm2 reads them with
-    A_SCALE_SORTED_SHUFFLED instead (moe_sort_scales.cuh): rows at their padded routing
-    position in ``routing_data.block_m`` blocks. The 256 B unit covers 16 rows by
+    ``scale_layout="sorted_preshuffled"`` writes the scales the way gemm2 reads them with
+    A_SCALE_SORTED_PRESHUFFLED (moe_sort_scales.cuh). Each row is written at its
+    padded routing position in a ``routing_data.block_m`` block. The 256 B unit covers 16 rows by
     K512 at BM16, or 32 rows by K256 for larger M blocks. The buffer is
     ``(n_blocks * block_m, N/64)`` bytes and only the bytes of routed rows are
     written: the rest (padding rows, unused blocks) is left uninitialised. GEMM2
@@ -1727,19 +1741,21 @@ def moe_gemm1_a8w4_mxfp8_out(
 
     Raises if the shape is outside the Gluon path.
     """
-    assert scale_layout in ("raw", "sorted_shuffled"), scale_layout
+    if scale_layout == "sorted_shuffled":
+        scale_layout = "sorted_preshuffled"
+    assert scale_layout in ("raw", "sorted_preshuffled"), scale_layout
     assert payload_layout in ("raw", "sorted_preshuffled"), payload_layout
     M = x.shape[0] if gather_indx is None else gather_indx.shape[0]
     N = w.shape[-1]
     K = x.shape[-1]
     out_n = N // 2
-    shuffled = scale_layout == "sorted_shuffled"
+    scale_preshuffled = scale_layout == "sorted_preshuffled"
     preshuffled = payload_layout == "sorted_preshuffled"
     block_m = int(routing_data.block_m)
     unit_nonk, unit_k = scale_shuffle_unit_shape(block_m, 0)
-    if shuffled and (block_m % unit_nonk or out_n % (unit_k * MX_GROUP_SIZE)):
+    if scale_preshuffled and (block_m % unit_nonk or out_n % (unit_k * MX_GROUP_SIZE)):
         raise ValueError(
-            f"sorted-shuffled output scales need whole {unit_nonk}-row "
+            f"sorted-preshuffled output scales need whole {unit_nonk}-row "
             f"K{unit_k * MX_GROUP_SIZE} units, got block_m={block_m}, output width={out_n}"
         )
     if preshuffled:
@@ -1753,7 +1769,7 @@ def moe_gemm1_a8w4_mxfp8_out(
     else:
         y_rows = M
     y = torch.empty((1, y_rows, out_n), dtype=torch.float8_e4m3fn, device=x.device)
-    if shuffled:
+    if scale_preshuffled:
         rows = routing_data.n_blocks(M, block_m) * block_m
         y_scales = torch.empty(
             (rows, out_n // MX_GROUP_SIZE), dtype=torch.uint8, device=x.device
@@ -1804,7 +1820,7 @@ def moe_gemm1_a8w4_mxfp8_out(
         config=config,
         gate_up_split=gate_up_split,
         epilogue=epilogue,
-        out_scale_sorted_shuffled=shuffled,
+        out_scale_sorted_preshuffled=scale_preshuffled,
         swizzle_mx_scale=swizzle_mx_scale,
         out_payload_sorted_preshuffled=preshuffled,
     )

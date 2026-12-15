@@ -284,7 +284,7 @@ def test_k_width_and_transposed_removed_and_specs_normalized(config):
             | {
                 "WARP_PIPELINE": True,
                 "WAIT_COMMIT_SCHEME": WaitCommitScheme.PER_PANE,
-                "A_SCALE_SORTED_SHUFFLED": 1,
+                "A_SCALE_SORTED_PRESHUFFLED": 1,
             }
         ),
     )
@@ -292,7 +292,7 @@ def test_k_width_and_transposed_removed_and_specs_normalized(config):
         assert type(getattr(tc, name).value) is list
     assert type(tc.WARP_PIPELINE.value) is int and tc.WARP_PIPELINE.value == 1
     assert type(tc.WAIT_COMMIT_SCHEME.value) is int
-    assert tc.A_SCALE_SORTED_SHUFFLED.value is True
+    assert tc.A_SCALE_SORTED_PRESHUFFLED.value is True
 
     for field, val in (("k_width", 8), ("transposed", False)):
         with pytest.raises(TypeError, match=field):
@@ -481,8 +481,8 @@ def test_t256_mxfp8_gemm1_uses_validated_streaming_geometry():
         "VGPR_PREFETCH_K": 256,
         "WAVES_PER_EU": 1,
         "WAIT_COMMIT_SCHEME": int(WaitCommitScheme.PER_STAGE_WHOLE),
-        "A_SCALE_SORTED_SHUFFLED": True,
-        "B_SCALE_SHUFFLED": True,
+        "A_SCALE_SORTED_PRESHUFFLED": True,
+        "B_SCALE_PRESHUFFLED": True,
         "B_PRESHUFFLED": False,
         "ALLOW_B_VIA_LDS": True,
         "ALLOW_B_SCALE_VIA_LDS": True,
@@ -536,7 +536,7 @@ def test_small_t_mxfp8_gemm1_fits_several_ctas_per_cu(dq_b, ctas_per_cu):
         "SLOT_N": 32,
         "warps_per_cta": (2, 2),
         "tiles_per_warp": (1, 1),
-        "B_SCALE_SHUFFLED": True,
+        "B_SCALE_PRESHUFFLED": True,
         "expert_cache_modifier": ".cg",
         "expert_scale_cache_modifier": ".cg",
     }
@@ -651,7 +651,7 @@ _GEMM2_TILE = {
     "tiles_per_warp": (2, 2),
     "NUM_LDS_BUFFER": 3,
     "GROUP_M": 8,
-    "B_SCALE_SHUFFLED": True,
+    "B_SCALE_PRESHUFFLED": True,
     "B_PRESHUFFLED": False,
     "ALLOW_B_VIA_LDS": True,
 }
@@ -768,7 +768,7 @@ def test_gemm2_small_block_m_reads_preshuffled_b(dq_a, dq_b, block_m, small_grid
     )
     changed = {name for name in config if config[name] != ladder[name]}
     # Only the family entry changes the ladder: GEMM2 does not take GEMM1's `.cg` hint
-    # for shuffled MXFP8 scales.
+    # for preshuffled MXFP8 scales.
     assert changed == {key for key, value in tuned.items() if ladder[key] != value}
     assert all(config[key] == value for key, value in tuned.items())
     assert config["B_PRESHUFFLED"] and not config["ALLOW_B_VIA_LDS"]
@@ -783,7 +783,7 @@ def test_gemm2_small_block_m_reads_preshuffled_b(dq_a, dq_b, block_m, small_grid
         (DtypeQuant.MXFP4, DtypeQuant.MXFP4, 32, 2880, 2048),
         # Too few K steps for the tile's pipeline.
         (DtypeQuant.MXFP4, DtypeQuant.MXFP4, 128, 4096, 1024),
-        # The ladder's BLOCK_K 128, where shuffled scales double the unroll.
+        # The ladder's BLOCK_K 128, where preshuffled scales double the unroll.
         (DtypeQuant.MXFP4, DtypeQuant.MXFP4, 16, 4096, 1024),
         (DtypeQuant.MXFP8, DtypeQuant.MXFP4, 32, 7168, 1280),
         # No MX activations or weights.
@@ -1025,7 +1025,7 @@ def test_gemm2_half_m_tile_is_the_half_block_m_config():
     )
     assert len(spec[1]) == 5 and _plain(spec[1][4]) == _tuning_spec(expected)
     assert _plain(half.BLOCK_M) == 64 and not _plain(half.HALF_M_TILE)
-    for key in ("WAVES_PER_EU", "B_PRESHUFFLED", "B_SCALE_SHUFFLED"):
+    for key in ("WAVES_PER_EU", "B_PRESHUFFLED", "B_SCALE_PRESHUFFLED"):
         assert _plain(getattr(half, key)) == _plain(getattr(tuning, key)), key
 
 
@@ -1146,7 +1146,7 @@ def test_gemm2_environment_keys_cover_the_family_entries():
         "warps_per_cta",
         "tiles_per_warp",
         "B_PRESHUFFLED",
-        "B_SCALE_SHUFFLED",
+        "B_SCALE_PRESHUFFLED",
     }
     families = {**conf._GEMM1_FAMILIES, **conf._GEMM2_FAMILIES}.values()
     for family in families:
@@ -1200,9 +1200,9 @@ def test_streaming_expert_payload_respects_explicit_config(explicit):
 
 
 @pytest.mark.parametrize(
-    "dq_b,block_m,K,stream,block_k,shuffled,expected",
+    "dq_b,block_m,K,stream,block_k,preshuffled,expected",
     [
-        # Shuffled MXFP8 B scales, the T>=256 tiles: T=256 streams B, T>=1024 does
+        # Preshuffled MXFP8 B scales, the T>=256 tiles: T=256 streams B, T>=1024 does
         # not.
         (DtypeQuant.MXFP8, 64, 7168, True, 256, True, ".cg"),
         (DtypeQuant.MXFP8, 128, 7168, False, 128, True, ".cg"),
@@ -1218,21 +1218,21 @@ def test_streaming_expert_payload_respects_explicit_config(explicit):
     ],
 )
 def test_mxfp8_weight_scale_hint_cases(
-    dq_b, block_m, K, stream, block_k, shuffled, expected
+    dq_b, block_m, K, stream, block_k, preshuffled, expected
 ):
-    # The hint follows the input layout: shuffled entries get CDNA4_SCALE input.
+    # The hint follows the input layout: preshuffled entries get CDNA4_SCALE input.
     config = conf._default_launch_config(
-        block_m, 4096, K, DtypeQuant.MXFP8, dq_b, False, True, stream, b_cdna4=shuffled
+        block_m, 4096, K, DtypeQuant.MXFP8, dq_b, False, True, stream, b_cdna4=preshuffled
     )
-    assert (config["BLOCK_K"], config["B_SCALE_SHUFFLED"]) == (block_k, shuffled)
+    assert (config["BLOCK_K"], config["B_SCALE_PRESHUFFLED"]) == (block_k, preshuffled)
     assert config["expert_scale_cache_modifier"] == expected
 
 
-def test_mxfp8_weight_scale_hint_skips_raw_input_on_a_shuffled_entry():
+def test_mxfp8_weight_scale_hint_skips_raw_input_on_a_preshuffled_entry():
     config = conf._default_launch_config(
         64, 4096, 7168, DtypeQuant.MXFP8, DtypeQuant.MXFP8, False, True, True
     )
-    assert (config["BLOCK_K"], config["B_SCALE_SHUFFLED"]) == (256, True)
+    assert (config["BLOCK_K"], config["B_SCALE_PRESHUFFLED"]) == (256, True)
     assert config["expert_scale_cache_modifier"] == ""
 
 
@@ -1732,14 +1732,14 @@ def test_a_scale_buffer_alias_is_accepted(config, monkeypatch):
 
 
 @pytest.mark.parametrize("independent", [False, True])
-def test_shuffled_k128_scales_constrain_lcm_unroll(config, independent):
+def test_preshuffled_k128_scales_constrain_lcm_unroll(config, independent):
     config.update(
         BLOCK_K=128,
         VGPR_PREFETCH_K=128,
         K_UNROLL=3,
         A_NUM_BUFFER=3 if independent else 0,
-        A_SCALE_SORTED_SHUFFLED=True,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
     )
     fc = KernelFuncConfig(
         *_func_spec()._replace(
@@ -1758,8 +1758,8 @@ def test_runtime_epilogue_rejects_multistep_scale_cadence(config):
     config.update(
         BLOCK_K=128,
         VGPR_PREFETCH_K=128,
-        A_SCALE_SORTED_SHUFFLED=True,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         UNROLL_EPILOGUE=False,
     )
     fc = KernelFuncConfig(
@@ -1785,8 +1785,8 @@ def test_gate_up_small_warp_extent_only_requires_mx_group_for_quantized_output(
         tiles_per_warp=(2, 1),
         B_PRESHUFFLED=True,
         ALLOW_B_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
     )
     fc = KernelFuncConfig(*_func_spec()._replace(output_quant=output_quant))
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
@@ -1876,7 +1876,7 @@ def test_independent_buffer_waits_match_copy_history(
     )
     if geometry == "middle_shared_a":
         config.update(
-            SCALE_FILL_MID=True, A_SCALE_SORTED_SHUFFLED=True, SCALE_SLOT_M=128
+            SCALE_FILL_MID=True, A_SCALE_SORTED_PRESHUFFLED=True, SCALE_SLOT_M=128
         )
     elif geometry == "unequal_tiles":
         config.update(SLOT_N=64, SCALE_FILL_MID=True)
@@ -1951,29 +1951,29 @@ def _gemm1_tuning(block_m, N, dq_a, out_quant, epilogue=EpilogueMode.DEFAULT, **
         (DtypeQuant.MXFP8, int(DtypeQuant.MXFP8), 4352, "whole K256 runs"),
     ],
 )
-def test_sorted_shuffled_output_scales_are_validated(dq_a, out_quant, N, message):
-    tuning = _gemm1_tuning(128, N, dq_a, out_quant, OUT_SCALE_SORTED_SHUFFLED=True)
+def test_sorted_preshuffled_output_scales_are_validated(dq_a, out_quant, N, message):
+    tuning = _gemm1_tuning(128, N, dq_a, out_quant, OUT_SCALE_SORTED_PRESHUFFLED=True)
     with pytest.raises(AssertionError, match=message):
         validate(tuning, N, 7168, compute_kernel_layout(tuning))
 
 
 @pytest.mark.parametrize("block_m", [16, 128])
-def test_sorted_shuffled_mxfp8_output_scales_pass_validation(block_m):
+def test_sorted_preshuffled_mxfp8_output_scales_pass_validation(block_m):
     tuning = _gemm1_tuning(
         block_m,
         4096,
         DtypeQuant.MXFP8,
         int(DtypeQuant.MXFP8),
-        OUT_SCALE_SORTED_SHUFFLED=True,
+        OUT_SCALE_SORTED_PRESHUFFLED=True,
     )
     assert conf._cval(validate(tuning, 4096, 7168, compute_kernel_layout(tuning)))
 
 
 @pytest.mark.parametrize("block_m", [32, 64, 128])
 @pytest.mark.parametrize("gate_up_split", [False, True])
-@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("preshuffled", [False, True])
 def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
-    block_m, gate_up_split, shuffled
+    block_m, gate_up_split, preshuffled
 ):
     spec = {
         "block_m": block_m,
@@ -1992,15 +1992,15 @@ def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
         "half_block": True,
     }
     *_, default, _, _ = host._launch_spec(**spec, config_items=None)
-    items = conf._cfg_key(dict(default, OUT_SCALE_SORTED_SHUFFLED=shuffled))
+    items = conf._cfg_key(dict(default, OUT_SCALE_SORTED_PRESHUFFLED=preshuffled))
     *_, tuning, half = host._launch_spec(**spec, config_items=items)
     assert tuning.HALF_M_TILE.value
     assert half is not None
     assert half.BLOCK_M.value == block_m // 2
-    if shuffled and block_m == 32:
+    if preshuffled and block_m == 32:
         assert half.OUT_SCALE_BLOCK_M.value == 32
     for tile in (tuning, half):
-        assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
+        assert tile.OUT_SCALE_SORTED_PRESHUFFLED.value == preshuffled
         assert conf._cval(
             validate(tile, spec["N"], spec["K"], compute_kernel_layout(tile))
         )
@@ -2172,7 +2172,7 @@ def test_infer_routed_m_never_uses_padded_rows():
             x=x_pad,
             x_scales=xs_raw,
             x_payload_sorted_preshuffled=True,
-            x_scales_sorted_shuffled=True,
+            x_scales_sorted_preshuffled=True,
         )
 
 
@@ -2396,8 +2396,8 @@ def test_host_launch_args_align_with_entry_signature(config, apply_swiglu, monke
     scatter = torch.arange(m * topk, dtype=torch.int32, device="cpu")
     cfg = dict(
         config,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         B_PRESHUFFLED=False,
         ALLOW_B_VIA_LDS=True,
     )

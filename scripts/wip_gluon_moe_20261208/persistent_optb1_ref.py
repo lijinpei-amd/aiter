@@ -447,7 +447,7 @@ def _run_epilogue_store(
         y_hbm_ptr = res.ptr
     else:
         y_hbm_ptr = res.ptr + start_m.to(gl.int64) * res.stride_m
-    if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_SHUFFLED):
+    if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_PRESHUFFLED):
         ys_hbm_ptr = res.scale_ptr
     elif require_constexpr(func_cfg.output_quant is not None):
         ys_hbm_ptr = res.scale_ptr + start_m.to(gl.int64) * res.scale_stride_m

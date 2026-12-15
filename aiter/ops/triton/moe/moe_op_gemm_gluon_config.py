@@ -102,6 +102,13 @@ _LEGACY_SLOT_KEYS = {
 _LEGACY_SLOT_DIVISORS = {"SCALE_SLOT_K": MX_GROUP_SIZE}
 
 
+_LEGACY_PRESHUFFLE_KEYS = {
+    "A_SCALE_SORTED_SHUFFLED": "A_SCALE_SORTED_PRESHUFFLED",
+    "B_SCALE_SHUFFLED": "B_SCALE_PRESHUFFLED",
+    "OUT_SCALE_SORTED_SHUFFLED": "OUT_SCALE_SORTED_PRESHUFFLED",
+}
+
+
 _DS_READ_FIELDS = (
     ("DS_READ_A_PAYLOAD_IN_MFMA", DSReadOperand.A),
     ("DS_READ_A_SCALE_IN_MFMA", DSReadOperand.A_SCALE),
@@ -181,6 +188,17 @@ def _canonical_slot_keys(c: dict) -> dict:
             c = {k: v for k, v in c.items() if k != legacy}
             c[name] = value
     return c
+
+
+def _canonical_preshuffle_keys(config: dict) -> dict:
+    """Normalize the scale layout keys used by older launch configs."""
+    for legacy, name in _LEGACY_PRESHUFFLE_KEYS.items():
+        if legacy in config:
+            if name in config and config[name] != config[legacy]:
+                raise ValueError(f"{name} and legacy {legacy} disagree")
+            config = dict(config)
+            config[name] = config.pop(legacy)
+    return config
 
 
 def _slot_override(name: str, default: int, block: int, warp_gran: int) -> int:
@@ -318,7 +336,7 @@ def _probe_tuning_config(cfg: dict, dq_a, dq_b):
     from triton.experimental.gluon import language as gl
 
     # The probe has no output quantization. The actual launch checks its output scales.
-    cfg = dict(cfg, OUT_SCALE_SORTED_SHUFFLED=False)
+    cfg = dict(cfg, OUT_SCALE_SORTED_PRESHUFFLED=False)
     func = KernelFuncConfig(
         int(dq_a),
         int(dq_b),
@@ -546,7 +564,7 @@ def get_gluon_config_uncached(
                 out_warps, out_tiles = (4, 1), (2, 1)
             out_bk = 256
             # Each payload stage carries one whole BLOCK_K fragment. M/N can still be
-            # split into pipeline slots, while shuffled scales have independent extents.
+            # split into pipeline slots, while preshuffled scales have independent extents.
             out_slot_m = _slot_override(
                 "SLOT_M", block_m, block_m, out_instr[0] * out_warps[0]
             )
@@ -577,11 +595,11 @@ def get_gluon_config_uncached(
             "BLOCK_N": bn,
             "BLOCK_K": out_bk,
             # The effective factor is the LCM of this request, every active
-            # payload/scale buffer period and the shuffled-scale K cadence.
+            # payload/scale buffer period and the preshuffled-scale K cadence.
             "K_UNROLL": _env_int("AITER_TRITON_MOE_GLUON_K_UNROLL", n_buf),
             "SLOT_M": out_slot_m,
             "SLOT_N": out_slot_n,
-            # Zero inherits the corresponding payload M/N extent. Shuffled scale K
+            # Zero inherits the corresponding payload M/N extent. Preshuffled scale K
             # counts scale columns and defaults to max(8, BLOCK_K / 32); an override
             # must be at least that wide and an integer multiple of BLOCK_K / 32.
             **{key: _env_slot_int(key, 0) for key in _SCALE_SLOT_KEYS},
@@ -666,7 +684,7 @@ def get_gluon_config_uncached(
             # bench_out/gluon_scale_hint_20260923. Re-measured 2026-10-18 on the
             # current pins: +2.2% +2.4% -11.1% -2.5% -0.3% (T=16..4096),
             # bench_out/gluon_moe_regression/harness/cold_a8w8{nocg,cg}. The two
-            # MXFP8 exceptions -- shuffled scales (the T>=256 tiles) and BLOCK_K 128
+            # MXFP8 exceptions -- preshuffled scales (the T>=256 tiles) and BLOCK_K 128
             # through LDS -- are applied in _default_launch_config.
             "expert_scale_cache_modifier": _env_cache_modifier(
                 "EXPERT_SCALE_CACHE_MODIFIER",
@@ -690,8 +708,8 @@ def get_gluon_config_uncached(
             # Read the token scales from the moe_sort_scales pre-pass output instead of
             # the raw (M, K/32) tensor. Host-gated: _sorted_shuffle_a_scales() only
             # returns a buffer when the layout matches, so this stays False otherwise.
-            "A_SCALE_SORTED_SHUFFLED": False,
-            "B_SCALE_SHUFFLED": False,
+            "A_SCALE_SORTED_PRESHUFFLED": False,
+            "B_SCALE_PRESHUFFLED": False,
             "B_PRESHUFFLED": False,
             "OUT_PAYLOAD_SORTED_PRESHUFFLED": False,
             "A_PAYLOAD_SORTED_PRESHUFFLED": False,
@@ -748,7 +766,7 @@ def get_gluon_config_uncached(
     # Which axis to give up first when the tile does not fit.
     #
     # With microscaled operands, keep the payload K tile wide when possible. The
-    # shuffled scale slot independently defaults to max(256, BLOCK_K) payload K, so a
+    # preshuffled scale slot independently defaults to max(256, BLOCK_K) payload K, so a
     # narrower payload stage retains and reuses a coalesced wider scale load. Narrow N
     # first and accept the loss of arithmetic intensity before shortening that payload
     # stream.
@@ -954,7 +972,8 @@ def _family_entry(family, block_m, name) -> dict:
     """The ``family`` entry ``bm<block_m>_<name>``, empty when the family has none. A
     copy, with JSON lists as the tuples the config uses."""
     table = get_moe_dispatch(family, get_arch(), "gluon")
-    return {k: _hashable(v) for k, v in table.get(f"bm{block_m}_{name}", {}).items()}
+    entry = _canonical_preshuffle_keys(table.get(f"bm{block_m}_{name}", {}))
+    return {k: _hashable(v) for k, v in entry.items()}
 
 
 def _family_tuned(family, names: tuple) -> dict:
@@ -963,7 +982,7 @@ def _family_tuned(family, names: tuple) -> dict:
     table = get_moe_dispatch(family, get_arch(), "gluon")
     entry = {}
     for name in names:
-        entry.update(table.get(name, {}))
+        entry.update(_canonical_preshuffle_keys(table.get(name, {})))
     return {k: _hashable(v) for k, v in entry.items()}
 
 
@@ -1029,11 +1048,11 @@ def _family_launch_config(
     if (
         "ALLOW_B_SCALE_VIA_LDS" not in env_keys
         and not new["ALLOW_B_SCALE_VIA_LDS"]
-        and new["B_SCALE_SHUFFLED"]
+        and new["B_SCALE_PRESHUFFLED"]
         and not (HAS_MFMA_SCALED_PACKED.value or HAS_BUFFER_LOAD_CONTIGUITY.value)
     ):
         # Tuned register B scales assume coalesced 32-bit loads (packed i32
-        # scales or buffer_load contiguity); without either, shuffled scales
+        # scales or buffer_load contiguity); without either, preshuffled scales
         # fall back to 4x buffer_load_ubyte and via-LDS is faster.
         new["ALLOW_B_SCALE_VIA_LDS"] = True
     # The entries were measured with N and K multiples of 256 only, and an entry that
@@ -1049,7 +1068,7 @@ def _family_launch_config(
     key = _cfg_key(new)
     # The launch drops a shuffle it cannot prepare, so check that too:
     # gluon_supported must judge the config that runs.
-    if (new["B_SCALE_SHUFFLED"] and not _b_scale_shuffle_fits(new)) or _launch_error(
+    if (new["B_SCALE_PRESHUFFLED"] and not _b_scale_shuffle_fits(new)) or _launch_error(
         key, dq_a, dq_b, N, K
     ):
         return base_items
@@ -1091,7 +1110,7 @@ def _gemm2_half_m_config(
             small_grid,
             False,
             multi_block=multi_block,
-            b_cdna4=bool(cfg.get("B_SCALE_SHUFFLED", False)),
+            b_cdna4=bool(cfg.get("B_SCALE_PRESHUFFLED", False)),
         ),
         HALF_M_TILE=False,
     )
@@ -1101,7 +1120,7 @@ def _gemm2_half_m_config(
     # The half tile reads the launch's A-scale and A-payload buffers, so it takes
     # their layouts: sorted buffers are addressed in the launch's block space
     # (2 * pid_m).
-    half["A_SCALE_SORTED_SHUFFLED"] = bool(cfg.get("A_SCALE_SORTED_SHUFFLED", False))
+    half["A_SCALE_SORTED_PRESHUFFLED"] = bool(cfg.get("A_SCALE_SORTED_PRESHUFFLED", False))
     half["A_PAYLOAD_SORTED_PRESHUFFLED"] = bool(
         cfg.get("A_PAYLOAD_SORTED_PRESHUFFLED", False)
     )
@@ -1109,14 +1128,14 @@ def _gemm2_half_m_config(
         cfg.get("OUT_PAYLOAD_SORTED_PRESHUFFLED", False)
     )
     # The half tile reads the launch's weight scales, so it takes their layout too.
-    half["B_SCALE_SHUFFLED"] = bool(cfg.get("B_SCALE_SHUFFLED", False))
+    half["B_SCALE_PRESHUFFLED"] = bool(cfg.get("B_SCALE_PRESHUFFLED", False))
     shared = (
         "warps_per_cta",
         "WAVES_PER_EU",
         "A_PAYLOAD_SORTED_PRESHUFFLED",
-        "A_SCALE_SORTED_SHUFFLED",
+        "A_SCALE_SORTED_PRESHUFFLED",
         "OUT_PAYLOAD_SORTED_PRESHUFFLED",
-        "B_SCALE_SHUFFLED",
+        "B_SCALE_PRESHUFFLED",
         "B_PRESHUFFLED",
     )
     if half["BLOCK_N"] % cfg["BLOCK_N"] or any(
@@ -1221,8 +1240,8 @@ def _default_launch_config(
                 "AITER_TRITON_MOE_GLUON_WAIT_COMMIT_SCHEME",
                 int(WaitCommitScheme.PER_STAGE_WHOLE),
             ),
-            A_SCALE_SORTED_SHUFFLED=True,
-            B_SCALE_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
             B_PRESHUFFLED=False,
         )
     if (
@@ -1254,19 +1273,19 @@ def _default_launch_config(
         # (four waves) per CU: 126 KB of LDS and 296 registers for a8w8, 155 KB and
         # 336 for a8w4 at BLOCK_K 512. FlyDSL keeps two or more. BLOCK_N 64 at
         # BLOCK_K 256 fits two a8w8 CTAs (76 KB, 188 registers) and three a8w4 ones
-        # (51 KB, 140 registers). Shuffled B scales make each scale fetch a contiguous
+        # (51 KB, 140 registers). Preshuffled B scales make each scale fetch a contiguous
         # 256 B run that streams under `.cg`; the unshuffled MXFP8 rows lost with it.
         # In-process cold A/B against FlyDSL, each arm the mean of four weight
         # placements, us:
         #
         #                                      a8w8 T=16  T=64   a8w4 T=16  T=64
         #   BLOCK_N 128 (was)                  224.8  233.6      140.4  144.6
-        #   + shuffled B scale (.cg on both)   200.2  203.6      127.9  126.2
+        #   + preshuffled B scale (.cg on both)   200.2  203.6      127.9  126.2
         #   + BLOCK_N 64, BLOCK_K 256          181.1  183.8       99.2  104.8
         #   FlyDSL                             211.0  217.8      130.9  125.1
         #
         # A deeper ring loses: two a8w4 stages at BLOCK_K 512 (164 us), four at
-        # BLOCK_K 256 (396 registers, one CTA). BLOCK_K 128 cannot read shuffled
+        # BLOCK_K 256 (396 registers, one CTA). BLOCK_K 128 cannot read preshuffled
         # scales. bench_out/gluon_moe_regression/a8small/ab/{var4,w4v1,w4v2}_{16,64}.
         c = dict(
             c,
@@ -1280,7 +1299,7 @@ def _default_launch_config(
             NUM_LDS_BUFFER=3,
             K_UNROLL=3,
             VGPR_PREFETCH_K=256,
-            B_SCALE_SHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
         )
     if (
         apply_swiglu
@@ -1305,8 +1324,8 @@ def _default_launch_config(
             NUM_LDS_BUFFER=3,
             K_UNROLL=6,
             VGPR_PREFETCH_K=128,
-            A_SCALE_SORTED_SHUFFLED=True,
-            B_SCALE_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
         )
     if (
         apply_swiglu
@@ -1369,8 +1388,8 @@ def _default_launch_config(
                 "AITER_TRITON_MOE_GLUON_SCHED_MODE", int(SchedMode.MFMA_8)
             ),
             DS_READ_A_PAYLOAD_IN_MFMA=True,
-            A_SCALE_SORTED_SHUFFLED=True,
-            B_SCALE_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
             B_PRESHUFFLED=True,
             ALLOW_B_VIA_LDS=False,
         )
@@ -1410,8 +1429,8 @@ def _default_launch_config(
             VGPR_PREFETCH_K=256,
             WAVES_PER_EU=1,
             WAIT_COMMIT_SCHEME=int(WaitCommitScheme.PER_STAGE_WHOLE),
-            A_SCALE_SORTED_SHUFFLED=True,
-            B_SCALE_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
         )
     if (
         apply_swiglu
@@ -1486,7 +1505,7 @@ def _default_launch_config(
         # whose experts average at most half an M block.
         c.update(_gemm1_tuned(block_m, dq_a, dq_b, half_block))
     if dq_b == DtypeQuant.MXFP8 and (
-        # Not for GEMM2: its shuffled scales at block_m 32 are 1.3-2.5% slower with
+        # Not for GEMM2: its preshuffled scales at block_m 32 are 1.3-2.5% slower with
         # the hint, and block_m 16 is flat.
         (b_cdna4 and apply_swiglu)
         or (
@@ -1499,7 +1518,7 @@ def _default_launch_config(
     ):
         # The MXFP8 weight-scale exceptions to get_gluon_config's empty hint.
         #
-        # Shuffled scales: every cell that gains reads CDNA4_SCALE scales; both
+        # Preshuffled scales: every cell that gains reads CDNA4_SCALE scales; both
         # cells that lose read unshuffled scales at BLOCK_K 256. Cold a8w8 pins on
         # H7168-I2048-E33-k8, `.cg` vs none:
         #
@@ -1509,7 +1528,7 @@ def _default_launch_config(
         # and with the hint gains (see that override).
         #
         # The hint follows the layout of the input, not the tuned flag: the launch
-        # reads CDNA4_SCALE input shuffled and raw input raw.
+        # reads CDNA4_SCALE input preshuffled and raw input raw.
         #
         # BLOCK_K 128 through LDS: an unshuffled scale row is 4 bytes, and its LDS
         # copy has every warp fetch the same rows (all but one warp's writes are
@@ -1544,10 +1563,10 @@ def _default_launch_config(
 #: and the cache policies of the result and its scales, which both tiles write.
 _HALF_M_LAUNCH_KEYS = (
     "A_PAYLOAD_SORTED_PRESHUFFLED",
-    "A_SCALE_SORTED_SHUFFLED",
+    "A_SCALE_SORTED_PRESHUFFLED",
     "OUT_PAYLOAD_SORTED_PRESHUFFLED",
-    "OUT_SCALE_SORTED_SHUFFLED",
-    "B_SCALE_SHUFFLED",
+    "OUT_SCALE_SORTED_PRESHUFFLED",
+    "B_SCALE_PRESHUFFLED",
     "B_PRESHUFFLED",
     "result_cache_modifier",
     "result_scale_cache_modifier",
@@ -1581,7 +1600,7 @@ def _gemm1_half_m_config(
             small_grid,
             True,
             direct_b=direct_b,
-            b_cdna4=bool(cfg.get("B_SCALE_SHUFFLED", False)),
+            b_cdna4=bool(cfg.get("B_SCALE_PRESHUFFLED", False)),
         ),
         **({} if direct_b else _gemm1_half_tile(block_m, dq_a, dq_b)),
         "HALF_M_TILE": False,
@@ -1592,15 +1611,15 @@ def _gemm1_half_m_config(
     }
     if any(half[k] != cfg[k] for k in ("BLOCK_N", "warps_per_cta", "WAVES_PER_EU")):
         return None
-    # Both tile heights write into the launch's shuffled output-scale buffer.
-    if half["OUT_SCALE_SORTED_SHUFFLED"]:
+    # Both tile heights write into the launch's preshuffled output-scale buffer.
+    if half["OUT_SCALE_SORTED_PRESHUFFLED"]:
         half["OUT_SCALE_BLOCK_M"] = block_m
     # The copies must be ones the tile can read.
-    if half["A_SCALE_SORTED_SHUFFLED"] and (
+    if half["A_SCALE_SORTED_PRESHUFFLED"] and (
         not _scale_shuffle_supported(half, 0) or int(half["SLOT_M"]) % 32
     ):
         return None
-    if half["B_SCALE_SHUFFLED"] and not _b_scale_shuffle_fits(half):
+    if half["B_SCALE_PRESHUFFLED"] and not _b_scale_shuffle_fits(half):
         return None
     if not half["ALLOW_B_VIA_LDS"] and not half["B_PRESHUFFLED"]:
         return None
@@ -1639,7 +1658,7 @@ def _stream_mxfp8_gemm1_expert_payload(
 
 
 def _scale_shuffle_supported(cfg, operand):
-    """Whether this operand can consume its shuffled scale unit."""
+    """Whether this operand can consume its preshuffled scale unit."""
     block_k = int(cfg["BLOCK_K"])
     configured_scale_k = cfg.get("SCALE_SLOT_K", 0)
     if "scale_slot_k" in cfg:
@@ -1677,7 +1696,7 @@ _TUNING_KEYS = TuningSpec._fields
 
 def _tuning_args(c: dict) -> tuple:
     """Keep older config dictionaries valid when optional tuning fields are added."""
-    c = _canonical_slot_keys(c)
+    c = _canonical_preshuffle_keys(_canonical_slot_keys(c))
     aliases = {
         "token_mod": "token_cache_modifier",
         "token_scale_mod": "token_scale_cache_modifier",

@@ -68,7 +68,7 @@ def test_mxfp8_gemm1_default_uses_paired_k128_scales(split):
     assert cfg["mfma_instr_shape"] == (16, 16, 128)
     assert cfg["warps_per_cta"] == (1, 4)
     assert cfg["tiles_per_warp"] == (2, 2)
-    assert cfg["A_SCALE_SORTED_SHUFFLED"] and cfg["B_SCALE_SHUFFLED"]
+    assert cfg["A_SCALE_SORTED_PRESHUFFLED"] and cfg["B_SCALE_PRESHUFFLED"]
     assert not cfg["B_PRESHUFFLED"]
     assert conf._cval(spec[1][0]).weight_gu_hbm_layout == (
         WeightGuHbmLayout.SPLIT if split else WeightGuHbmLayout.INTERLEAVED
@@ -87,7 +87,7 @@ def test_other_launches_keep_the_existing_tuning_ladder(overrides):
     if overrides == {"act": None}:
         # GEMM2 has its own measured tile (test_moe_gemm_gluon_config.py::
         # test_gemm2_large_block_m_tile), not the ladder and not GEMM1's tile.
-        assert (cfg["GROUP_M"], cfg["A_SCALE_SORTED_SHUFFLED"]) == (8, False)
+        assert (cfg["GROUP_M"], cfg["A_SCALE_SORTED_PRESHUFFLED"]) == (8, False)
         return
     if overrides == {"block_m": 64}:
         # The A8W8-GEMM1 family sets the block_m 64 tile (the block_m 128 geometry).
@@ -119,7 +119,7 @@ def test_a4_defaults_are_unchanged(block_m, small_grid):
     cfg = _spec(block_m=block_m, N=4096, K=7168, small_grid=small_grid,
                 dq_a=DtypeQuant.MXFP4, dq_b=DtypeQuant.MXFP4)[4]
     assert cfg == expected
-    assert not cfg["A_SCALE_SORTED_SHUFFLED"] and not cfg["B_SCALE_SHUFFLED"]
+    assert not cfg["A_SCALE_SORTED_PRESHUFFLED"] and not cfg["B_SCALE_PRESHUFFLED"]
 
 
 @pytest.mark.parametrize("k", [1280, 2560, 7168])
@@ -234,7 +234,7 @@ def test_block_m_mismatch_is_rejected_before_preparation(
 ):
     case = _inputs()
     case.routing_data.block_m = routing_block_m
-    cfg = dict(_config(), BLOCK_M=config_block_m, B_SCALE_SHUFFLED=False)
+    cfg = dict(_config(), BLOCK_M=config_block_m, B_SCALE_PRESHUFFLED=False)
 
     def unexpected_work(*_):
         pytest.fail("incompatible routing must be rejected before preparation")
@@ -252,7 +252,7 @@ def test_block_m_mismatch_is_rejected_before_preparation(
 @pytest.mark.parametrize("k", [0, 256, 640, 768])
 def test_short_strips_are_rejected_before_launch(k, monkeypatch):
     case = _inputs(k=k)
-    cfg = dict(_config(), B_SCALE_SHUFFLED=False)
+    cfg = dict(_config(), B_SCALE_PRESHUFFLED=False)
 
     def unexpected_launch(*_):
         pytest.fail("an invalid pipeline must be rejected before launch")
@@ -273,9 +273,9 @@ def test_short_strips_are_rejected_before_launch(k, monkeypatch):
 def test_minimum_uses_resolved_scale_storage_after_preparation(cdna4, monkeypatch):
     case = _inputs(k=768)
     cfg = dict(_config(), K_UNROLL=1, A_SCALE_NUM_BUFFER=4, B_SCALE_NUM_BUFFER=4,
-               A_SCALE_SORTED_SHUFFLED=False, B_SCALE_SHUFFLED=cdna4)
+               A_SCALE_SORTED_PRESHUFFLED=False, B_SCALE_PRESHUFFLED=cdna4)
     raw_tc = conf._probe_tuning_config(
-        dict(cfg, A_SCALE_SORTED_SHUFFLED=False, B_SCALE_SHUFFLED=False),
+        dict(cfg, A_SCALE_SORTED_PRESHUFFLED=False, B_SCALE_PRESHUFFLED=False),
         DtypeQuant.MXFP8, DtypeQuant.MXFP8,
     )
     raw = compute_schedule(raw_tc, compute_kernel_layout(raw_tc), case.k)
@@ -284,7 +284,7 @@ def test_minimum_uses_resolved_scale_storage_after_preparation(cdna4, monkeypatc
         == 9
     )
     packed_tc = conf._probe_tuning_config(
-        dict(cfg, A_SCALE_SORTED_SHUFFLED=True, B_SCALE_SHUFFLED=True),
+        dict(cfg, A_SCALE_SORTED_PRESHUFFLED=True, B_SCALE_PRESHUFFLED=True),
         DtypeQuant.MXFP8, DtypeQuant.MXFP8,
     )
     packed = compute_schedule(packed_tc, compute_kernel_layout(packed_tc), case.k)
@@ -303,7 +303,7 @@ def test_minimum_uses_resolved_scale_storage_after_preparation(cdna4, monkeypatc
     if cdna4:
         args = _capture_launch(case, cfg, True, monkeypatch, cdna4=True)
         assert args["NUM_K"] == 6
-        assert conf._cval(args["CFG_TUNING"]).A_SCALE_SORTED_SHUFFLED
+        assert conf._cval(args["CFG_TUNING"]).A_SCALE_SORTED_PRESHUFFLED
     else:
         with pytest.raises(AssertionError, match="NUM_K.*UNROLL \\(4\\)"):
             _capture_launch(case, cfg, True, monkeypatch)
@@ -334,8 +334,8 @@ def test_b_scale_layout_follows_the_input_and_a_sort_is_prepared_or_restored(
     block_k, split, cdna4, requested, available, monkeypatch
 ):
     case = _inputs()
-    cfg = dict(_config(block_k), A_SCALE_SORTED_SHUFFLED=requested,
-               B_SCALE_SHUFFLED=cdna4)
+    cfg = dict(_config(block_k), A_SCALE_SORTED_PRESHUFFLED=requested,
+               B_SCALE_PRESHUFFLED=cdna4)
     prepared_a = torch.empty(2 * 128 * case.k // 32, dtype=torch.uint8)
     seen = []
 
@@ -349,19 +349,19 @@ def test_b_scale_layout_follows_the_input_and_a_sort_is_prepared_or_restored(
     # Each scale operand follows its own layout: the B input does not change the
     # A sort.
     assert seen == ([0] if requested else [])
-    a_shuffled = requested and available
+    a_preshuffled = requested and available
     tuning = conf._cval(args["CFG_TUNING"])
-    assert (tuning.A_SCALE_SORTED_SHUFFLED, tuning.B_SCALE_SHUFFLED) == (
-        a_shuffled, cdna4
+    assert (tuning.A_SCALE_SORTED_PRESHUFFLED, tuning.B_SCALE_PRESHUFFLED) == (
+        a_preshuffled, cdna4
     )
-    assert args["a_scale_ptr"] is (prepared_a if a_shuffled else case.xs)
+    assert args["a_scale_ptr"] is (prepared_a if a_preshuffled else case.xs)
     if cdna4:
         # The kernel reads the caller's tile as given, as an (E, N/32, K) view.
         assert args["b_scale_ptr"].data_ptr() == case.ws_cdna4.data_ptr()
     else:
         assert args["b_scale_ptr"] is case.ws
-    assert args["a_scale_stride_m"] == (0 if a_shuffled else case.xs.stride(0))
-    assert args["A_SCALE_STRIDE_K"] == (32 if a_shuffled else case.xs.stride(1))
+    assert args["a_scale_stride_m"] == (0 if a_preshuffled else case.xs.stride(0))
+    assert args["A_SCALE_STRIDE_K"] == (32 if a_preshuffled else case.xs.stride(1))
     assert args["B_SCALE_STRIDE_K"] == (32 if cdna4 else case.ws.stride(1))
 
 
@@ -372,8 +372,8 @@ def test_legacy_sorted_scales_switch_still_prepares_raw_a_scales(
     block_k, cdna4, monkeypatch
 ):
     case = _inputs()
-    cfg = dict(_config(block_k), A_SCALE_SORTED_SHUFFLED=False,
-               B_SCALE_SHUFFLED=cdna4)
+    cfg = dict(_config(block_k), A_SCALE_SORTED_PRESHUFFLED=False,
+               B_SCALE_PRESHUFFLED=cdna4)
     monkeypatch.setenv("AITER_TRITON_MOE_GLUON_SORTED_SCALES", "1")
     # This switch does not prepare B scales: the B layout is the input's.
     packed_a = torch.empty(2 * 128 * case.k // 32, dtype=torch.uint8)
@@ -470,12 +470,12 @@ def test_bm16_launch_uses_packed_a_stripe_stride(monkeypatch):
         tiles_per_warp=(1, 1),
         K_UNROLL=4,
         NUM_LDS_BUFFER=2,
-        A_SCALE_SORTED_SHUFFLED=True,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=True,
+        B_SCALE_PRESHUFFLED=False,
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     args = _capture_launch(case, config, True, monkeypatch)
-    assert conf._cval(args["CFG_TUNING"]).A_SCALE_SORTED_SHUFFLED
+    assert conf._cval(args["CFG_TUNING"]).A_SCALE_SORTED_PRESHUFFLED
     assert args["a_scale_stride_m"] == 0
     assert args["A_SCALE_STRIDE_K"] == 16
     assert args["B_SCALE_STRIDE_K"] == 1

@@ -48,9 +48,10 @@ import torch
 import bench_common as bc
 from case_config import load_cases
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
+from aiter.ops.triton.moe.moe_op_gemm_gluon_config import _canonical_preshuffle_keys
 
 case_name, tokens = sys.argv[1], int(sys.argv[2])
-tuning = load_cases(tokens)[case_name]["tuning"]
+tuning = _canonical_preshuffle_keys(load_cases(tokens)[case_name]["tuning"])
 # Routing block_m is the case's, not the router default: several cells pin a
 # larger BLOCK_M than max(16, min(next_pow2(M // E), 128)) would pick.
 bc.configure(7168, tuning["BLOCK_M"], tokens=tokens)
@@ -64,7 +65,7 @@ w = data["w"].transpose(-1, -2)
 ws, swizzle = None, None
 if data["ws"] is not None:
     ws = data["ws"].transpose(-1, -2)
-    if tuning.get("B_SCALE_SHUFFLED", False):
+    if tuning.get("B_SCALE_PRESHUFFLED", False):
         # The config reads the CDNA4_SCALE tile, so the caller hands it over.
         # Same as tests/harness/legacy_dense_common.py::weight_scale_input.
         from aiter.ops.triton.utils.shuffle import shuffle_scale_moe

@@ -8,7 +8,7 @@ Priority: high. Target: per dtype, geomean Gluon/FlyDSL <= 1.00 over the 72-cell
 (a4w4, a8w4, a8w8 x dsv4-flash, dsv4-pro, glm52-base, minimax-m3 x T 1..16384), no cell
 above 1.10, bit-identical output.
 
-Done 2026-11-02: GEMM2 has its own launch config (`_gemm2_launch_config`): shuffled B
+Done 2026-11-02: GEMM2 has its own launch config (`_gemm2_launch_config`): preshuffled B
 scales at block_m 16/32, and the BLOCK_N 256 16x16x128 tile at block_m 64/128. Kernel
 time on HIP 7, median of 4 back-to-back pairs, new/old geomean 0.82 (a4w4), 0.87
 (a8w4), 0.85 (a8w8). Gluon/FlyDSL geomean is now 1.06, 1.12 and 1.04 (was 1.29, 1.29
@@ -292,7 +292,7 @@ Priority: high. Target: a8w4 dsv4-flash T=1024 (256 experts x 24 rows, block_m 3
 Gluon/FlyDSL <= 1.00 with the same BF16 output, warm, on HIP 3.
 
 Done 2026-11-04: the `A8W4-GEMM1` config family
-(`configs/gfx950/gluon/moe/a8w4_gemm1/`), entry `bm32_any`: B in registers, shuffled
+(`configs/gfx950/gluon/moe/a8w4_gemm1/`), entry `bm32_any`: B in registers, preshuffled
 B scales without `.cg`, BLOCK_N 256, WAVES_PER_EU 2. The cause was the config: no
 override matched, and the ladder tile read 1.26x the ideal HBM bytes (unshuffled B
 scales with `.cg`) and held one CTA per CU. dsv4-flash T=1024: 617.9 ->
@@ -375,7 +375,7 @@ Remaining:
   `MXFP4_MOE_SUPPORTED_SHAPES` (`aiter/ops/moe_mxfp4_aux.py` lists H 6144 only for NE 257).
   The host guard in `_sorted_shuffle_a_scales` checks that table, so the 9 block_m 64 and
   128 GEMM1 launches of glm52-base ask for sorted A scales but read the raw ones: the
-  launched config has `A_SCALE_SORTED_SHUFFLED=False` and the trace has no sort kernel.
+  launched config has `A_SCALE_SORTED_PRESHUFFLED=False` and the trace has no sort kernel.
   The generated aux module already has the sort instances for this shape
   (`gen_instances.py` lists (256, 6144, 2048, 8); the linked `module_moe_mxfp4_aux.so` has
   `sort_scales_kernel_impl` for BM 32, 64 and 128 at NE 256, H 6144). Two of the five
@@ -460,7 +460,7 @@ Done 2026-11-04: the block_m 64 launches at a mean of 32 rows (glm52-base and
 minimax-m3 T=1024) take the tile for all three dtype pairs (`bm64_any`, `bm64_half`
 `.cs`, `bm64_half_tile`: the block_m 64 tile at 32 rows, B through LDS). a8w8 block_m 64
 first takes the block_m 128 geometry (`A8W8-GEMM1` `bm64_any`: BLOCK_N 256, BLOCK_K 128,
-16x16x128, 1x4 warps, sorted A and shuffled B scales; alone -8%), which a half-height
+16x16x128, 1x4 warps, sorted A and preshuffled B scales; alone -8%), which a half-height
 tile can share; its block_m 128 launches then need no `bm128_half_tile`. 4
 fresh-process pairs, median head / base, even (HIP 1) / random (HIP 5): a4w4
 glm52-base 0.934 / 0.956, minimax-m3 0.987 / 0.962; a8w4 0.840 / 0.939, 0.889 /
@@ -578,7 +578,7 @@ Precondition). The constexpr `K` (`CFG_K`) still reaches the live kernel in four
    at least `depth + peeled + unroll`. `num_k` reaches the code only modulo `R`
    (`final_register_index`, the drain's and final MFMA's `PHASE` and `K_PHASE`), and
    `validate` makes `num_k % R == 0`.
-3. HBM offsets: `K` determines the stripe stride of a shuffled scale
+3. HBM offsets: `K` determines the stripe stride of a preshuffled scale
    (`_scale_stripe_offsets`) and of preshuffled B (`K_STORAGE` in
    `_payload_slot_offsets_preshuffled`). They are computed once per
    tile, so a runtime multiply is cheap; expect asm changes outside the K loop only.

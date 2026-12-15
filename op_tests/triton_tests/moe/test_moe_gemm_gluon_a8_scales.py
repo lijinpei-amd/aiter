@@ -87,8 +87,8 @@ def case():
             NUM_LDS_BUFFER=3,
             K_UNROLL=6,
             VGPR_PREFETCH_K=128,
-            A_SCALE_SORTED_SHUFFLED=True,
-            B_SCALE_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
+            B_SCALE_PRESHUFFLED=True,
         )
         yield SimpleNamespace(
             n=n,
@@ -115,13 +115,13 @@ def _check(case, monkeypatch, *, config=None, split=True, packed=True, public=Fa
     def capture(kernel, grid, args, *metadata):
         named = dict(zip(kernel.arg_names, args))
         tuning = conf._cval(named["CFG_TUNING"])
-        shuffled = packed if isinstance(packed, tuple) else (packed, packed)
-        assert (tuning.A_SCALE_SORTED_SHUFFLED, tuning.B_SCALE_SHUFFLED) == shuffled
+        preshuffled = packed if isinstance(packed, tuple) else (packed, packed)
+        assert (tuning.A_SCALE_SORTED_PRESHUFFLED, tuning.B_SCALE_PRESHUFFLED) == preshuffled
         assert tuning.BLOCK_K == (config or case.config)["BLOCK_K"]
         assert tuning.K_UNROLL == (config or case.config)["K_UNROLL"]
         assert named["a_ptr"] is case.x and named["b_ptr"] is case.w
-        assert (named["a_scale_ptr"] is case.xs) == (not shuffled[0])
-        if shuffled[1]:
+        assert (named["a_scale_ptr"] is case.xs) == (not preshuffled[0])
+        if preshuffled[1]:
             # The kernel reads the caller's CDNA4_SCALE tile as given.
             assert named["b_scale_ptr"].data_ptr() == case.ws_cdna4.data_ptr()
         else:
@@ -131,9 +131,9 @@ def _check(case, monkeypatch, *, config=None, split=True, packed=True, public=Fa
 
     monkeypatch.setattr(host, "_fast_launch", capture)
     monkeypatch.setenv("AITER_TRITON_MOE_GLUON_GU_SPLIT", str(int(split)))
-    b_shuffled = packed[1] if isinstance(packed, tuple) else packed
-    w_scales = case.ws_cdna4 if b_shuffled else case.ws
-    swizzle = "CDNA4_SCALE" if b_shuffled else None
+    b_preshuffled = packed[1] if isinstance(packed, tuple) else packed
+    w_scales = case.ws_cdna4 if b_preshuffled else case.ws
+    swizzle = "CDNA4_SCALE" if b_preshuffled else None
     first = None
     for _ in range(8):
         output.fill_(float("nan"))
@@ -230,7 +230,7 @@ def test_public_mxfp8_gemm1_reads_each_scale_in_its_own_layout(
 
 @pytest.mark.parametrize("scheme", list(WaitCommitScheme), ids=lambda mode: mode.name)
 @pytest.mark.parametrize(
-    "scale_shape,shuffled,registers,depths,split,soff",
+    "scale_shape,preshuffled,registers,depths,split,soff",
     [
         ((128, 256, 8), (True, True), False, (3, 3, 3, 3), True, False),
         ((128, 256, 16), (True, True), False, (2, 3, 2, 3), False, True),
@@ -242,7 +242,7 @@ def test_public_mxfp8_gemm1_reads_each_scale_in_its_own_layout(
     ids=["mn", "mnk", "register-k1024", "a-only", "b-only", "raw-ignores"],
 )
 def test_independent_scale_slots(
-    case, monkeypatch, scheme, scale_shape, shuffled, registers, depths, split, soff
+    case, monkeypatch, scheme, scale_shape, preshuffled, registers, depths, split, soff
 ):
     """Cover scale cadence, shared M/N tiles, skipped reads, and raw-scale isolation."""
     config = dict(
@@ -250,8 +250,8 @@ def test_independent_scale_slots(
         SCALE_SLOT_M=scale_shape[0],
         SCALE_SLOT_N=scale_shape[1],
         SCALE_SLOT_K=scale_shape[2],
-        A_SCALE_SORTED_SHUFFLED=shuffled[0],
-        B_SCALE_SHUFFLED=shuffled[1],
+        A_SCALE_SORTED_PRESHUFFLED=preshuffled[0],
+        B_SCALE_PRESHUFFLED=preshuffled[1],
         ALLOW_A_SCALE_VIA_LDS=not registers,
         ALLOW_B_SCALE_VIA_LDS=not registers,
         A_NUM_BUFFER=depths[0],
@@ -261,4 +261,4 @@ def test_independent_scale_slots(
         WAIT_COMMIT_SCHEME=int(scheme),
         SOFF_UNROLL=soff,
     )
-    _check(case, monkeypatch, config=config, packed=shuffled, split=split)
+    _check(case, monkeypatch, config=config, packed=preshuffled, split=split)

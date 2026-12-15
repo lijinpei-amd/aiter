@@ -57,7 +57,7 @@ BASE = dict(
     expert_cache_modifier="", expert_scale_cache_modifier="",
     result_cache_modifier="", result_scale_cache_modifier="",
     WARP_PIPELINE=1, VGPR_PREFETCH_K=256,
-    A_SCALE_SORTED_SHUFFLED=True, B_SCALE_SHUFFLED=True, B_PRESHUFFLED=False,
+    A_SCALE_SORTED_PRESHUFFLED=True, B_SCALE_PRESHUFFLED=True, B_PRESHUFFLED=False,
     SCALE_SLOT_M=128, SCALE_FILL_MID=True,
     WAIT_COMMIT_SCHEME=int(WaitCommitScheme.PER_OP),
 )

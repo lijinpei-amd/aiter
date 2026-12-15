@@ -224,7 +224,7 @@ def _moe_gemm_body(
         gl.static_assert(half_cfg.BLOCK_N % tuning_cfg.BLOCK_N == 0)
         if M_e - block_id * tuning_cfg.BLOCK_M <= half_cfg.BLOCK_M:
             # M block 2 * block_id of half_cfg.BLOCK_M rows holds the same rows.
-            # Sorted-shuffled A scales and preshuffled A/output payloads in BLOCK_M
+            # Sorted-preshuffled A scales and preshuffled A/output payloads in BLOCK_M
             # blocks are addressed by pid_m * BLOCK_M.
             _moe_gemm_tile(
                 a,
@@ -458,8 +458,8 @@ def _moe_gemm_tile(
         y_hbm_ptr = res.ptr
     else:
         y_hbm_ptr = res.ptr + start_m.to(gl.int64) * res.stride_m
-    if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_SHUFFLED):
-        # Sorted-shuffled output scales are addressed by the padded block pid_m, not
+    if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_PRESHUFFLED):
+        # Sorted-preshuffled output scales are addressed by the padded block pid_m, not
         # by the expert's raw row offset.
         ys_hbm_ptr = res.scale_ptr
     elif require_constexpr(func_cfg.output_quant is not None):

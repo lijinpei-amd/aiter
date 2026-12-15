@@ -5,8 +5,8 @@
 
 GEMM1 quantizes its swiglu output to MXFP8 in the epilogue
 (``moe_gemm1_a8w4_mxfp8_out``), optionally writing the E8M0 scales in the
-sorted-shuffled layout GEMM2 reads (``scale_layout="sorted_shuffled"``), and GEMM2
-takes that buffer as is (``moe_gemm_a8w4(..., x_scales_sorted_shuffled=True)``).
+sorted-preshuffled layout GEMM2 reads (``scale_layout="sorted_preshuffled"``), and GEMM2
+takes that buffer as is (``moe_gemm_a8w4(..., x_scales_sorted_preshuffled=True)``).
 """
 
 import pytest
@@ -24,7 +24,7 @@ from op_tests.triton_tests.moe.test_moe_gemm_a4w4 import (
 # (E, topk) = (33, 8) makes the routing pick BLOCK_M 128, the block the GEMM1 split
 # layout and the GEMM2 half-height tile need (see test_moe_gemm_a4w4).
 SHAPES = [(512, 4096, 4096, 33, 8), (1024, 6144, 7168, 33, 8)]
-SHUFFLED_SHAPES = [*SHAPES, (16, 4096, 4096, 33, 8)]
+PRESHUFFLED_SHAPES = [*SHAPES, (16, 4096, 4096, 33, 8)]
 
 
 def _skip_unless_gfx950():
@@ -140,9 +140,9 @@ def test_gemm1_fused_mxfp8_out(m, n, k, n_expts_tot, n_expts_act, act, device="c
     assert torch.equal(s8_s, s8)
 
 
-@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHUFFLED_SHAPES)
-def test_gemm1_sorted_shuffled_scales(m, n, k, n_expts_tot, n_expts_act, device="cuda"):
-    """scale_layout="sorted_shuffled" writes the raw scales' bytes in
+@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", PRESHUFFLED_SHAPES)
+def test_gemm1_sorted_preshuffled_scales(m, n, k, n_expts_tot, n_expts_act, device="cuda"):
+    """scale_layout="sorted_preshuffled" writes the raw scales' bytes in
     moe_sort_scales.cuh's layout and leaves the payload alone."""
     _skip_unless_gfx950()
     act = ACT_RECIPES[0]
@@ -152,7 +152,7 @@ def test_gemm1_sorted_shuffled_scales(m, n, k, n_expts_tot, n_expts_act, device=
     w, ws, bias = _split(w, ws, bias)
     args = (x, w, xs, ws, bias, rdata, gindx)
     y_raw, s_raw = _fused(args, act, gate_up_split=True)
-    y_shf, s_shf = _fused(args, act, gate_up_split=True, scale_layout="sorted_shuffled")
+    y_shf, s_shf = _fused(args, act, gate_up_split=True, scale_layout="sorted_preshuffled")
     assert torch.equal(y_shf.view(torch.uint8), y_raw.view(torch.uint8))
     ref, live = _shuffle_reference(s_raw, rdata)
     got = s_shf.reshape(-1)
@@ -161,12 +161,12 @@ def test_gemm1_sorted_shuffled_scales(m, n, k, n_expts_tot, n_expts_act, device=
     assert torch.equal(got[live], ref[live])
 
 
-@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHUFFLED_SHAPES)
-def test_gemm2_reads_sorted_shuffled_scales(
+@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", PRESHUFFLED_SHAPES)
+def test_gemm2_reads_sorted_preshuffled_scales(
     m, n, k, n_expts_tot, n_expts_act, device="cuda"
 ):
     """GEMM2 on GEMM1's fp8 output gives the same bf16 result whether it reads the
-    raw scales or the sorted-shuffled buffer GEMM1 wrote."""
+    raw scales or the sorted-preshuffled buffer GEMM1 wrote."""
     _skip_unless_gfx950()
     act = ACT_RECIPES[0]
     rdata, gindx, sindx, x, xs, w, ws, bias = _gemm1_inputs(
@@ -175,7 +175,7 @@ def test_gemm2_reads_sorted_shuffled_scales(
     w, ws, bias = _split(w, ws, bias)
     args = (x, w, xs, ws, bias, rdata, gindx)
     y8, s_raw = _fused(args, act, gate_up_split=True)
-    _, s_shf = _fused(args, act, gate_up_split=True, scale_layout="sorted_shuffled")
+    _, s_shf = _fused(args, act, gate_up_split=True, scale_layout="sorted_preshuffled")
 
     # GEMM2: (E, n/2 -> k), the same routing, rows already sorted.
     torch.manual_seed(1)
@@ -187,12 +187,12 @@ def test_gemm2_reads_sorted_shuffled_scales(
         -5, 0, (gindx.shape[0],), device=device, dtype=torch.float32
     )
 
-    def gemm2(scales, shuffled):
+    def gemm2(scales, preshuffled):
         return moe_gemm_a8w4(
             y8, w2, scales, w2_scale, None, None, b2, rdata,
             gather_indx=None, scatter_indx=sindx, gammas=gammas,
             out_dtype=torch.bfloat16, apply_swiglu=False,
-            x_scales_sorted_shuffled=shuffled,
+            x_scales_sorted_preshuffled=preshuffled,
         )
 
     ref = gemm2(s_raw, False)

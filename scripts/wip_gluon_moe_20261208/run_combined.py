@@ -331,21 +331,21 @@ def main():
     )
     gu_split = is_g1 and (cfg["BLOCK_N"] // cfg["SLOT_N"]) >= 2
 
-    # Pre-prepare sorted-shuffled A scales and preshuffled B weights ONCE outside
+    # Pre-prepare sorted-preshuffled A scales and preshuffled B weights ONCE outside
     # timing so S0..S4 (non-persistent) and S5/S5b (OptA1 persistent) execute the
     # exact same kernel config and zero auxiliary kernels run inside the timed window.
-    a_scales, a_shuffled = xs, False
+    a_scales, a_preshuffled = xs, False
     a_scale_stride_m, a_scale_stride_k = xs.stride(0), xs.stride(1)
     if _a_sort_requested(cfg, is_g1, g_indx):
-        shuffled_a = _sorted_shuffle_a_scales(xs, rdata, g_indx, K, cfg)
-        if shuffled_a is not None:
-            a_scales, a_shuffled = shuffled_a, True
+        preshuffled_a = _sorted_shuffle_a_scales(xs, rdata, g_indx, K, cfg)
+        if preshuffled_a is not None:
+            a_scales, a_preshuffled = preshuffled_a, True
             a_scale_stride_m, a_scale_stride_k = 0, 32
 
     cfg_eff = dict(
         cfg,
-        A_SCALE_SORTED_SHUFFLED=a_shuffled,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=a_preshuffled,
+        B_SCALE_PRESHUFFLED=True,
         HALF_M_TILE=False,
     )
     w_payload = w

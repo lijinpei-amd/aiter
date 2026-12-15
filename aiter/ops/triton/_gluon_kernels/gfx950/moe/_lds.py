@@ -109,7 +109,7 @@ def _buffer_load(
 
 @gluon.jit
 def _scale_fragments(scale, layout, operand: gl.constexpr):
-    """Split one shuffled scale load in registers, retaining whole packed words."""
+    """Split one preshuffled scale load in registers, retaining whole packed words."""
     sk: gl.constexpr = layout.component_slot_extents[2 * operand + 1][1]
     bk: gl.constexpr = layout.component_block_k_storage[2 * operand + 1]
     unit_nonk: gl.constexpr = layout.component_hbm_unit_shape[2 * operand + 1][0]

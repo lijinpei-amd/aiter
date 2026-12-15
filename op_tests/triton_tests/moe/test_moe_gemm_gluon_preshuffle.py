@@ -51,10 +51,10 @@ def test_host_preshuffle_matches_shuffle_weight(dtype):
     w = torch.randint(0, 255, (experts, k // pack, n), dtype=torch.uint8)
     if storage == torch.bfloat16:
         w = torch.randn((experts, k, n)).bfloat16()
-    shuffled = host._preshuffled_b(w, {"BLOCK_K": 128}, n, k, quant)
+    preshuffled = host._preshuffled_b(w, {"BLOCK_K": 128}, n, k, quant)
     expected = shuffle_weight(w.transpose(-1, -2).contiguous(), (16, 16))
     assert torch.equal(
-        shuffled.contiguous().view(torch.uint8).flatten(),
+        preshuffled.contiguous().view(torch.uint8).flatten(),
         expected.contiguous().view(torch.uint8).flatten(),
     )
 
@@ -115,7 +115,7 @@ def test_preshuffled_a_lds_keeps_hbm_order_and_reads_conflict_free(
         mfma_instr_shape=instr,
         warps_per_cta=warps,
         tiles_per_warp=tiles,
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(config, quant, quant)
@@ -151,7 +151,7 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(1, 4),
         tiles_per_warp=(1, 1),
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
@@ -189,7 +189,7 @@ def test_payload_hbm_offsets_preshuffled_a_matches_16x16_order(
         mfma_instr_shape=(16, 16, 32) if dtype == "bf16" else (16, 16, 128),
         warps_per_cta=(1, 4),
         tiles_per_warp=(1, 1),
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(config, quant, quant)

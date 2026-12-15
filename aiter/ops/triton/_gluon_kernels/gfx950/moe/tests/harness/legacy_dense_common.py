@@ -99,13 +99,13 @@ def make_inputs(precision):
 def weight_scale_input(data, config):
     """Return the B scales and ``swizzle_mx_scale`` that match ``config``.
 
-    A config with ``B_SCALE_SHUFFLED`` gets the CDNA4_SCALE tile, built once per
+    A config with ``B_SCALE_PRESHUFFLED`` gets the CDNA4_SCALE tile, built once per
     input set and kept in ``data``. Any other config gets the raw scales.
     """
     if data["ws"] is None:
         return None, None
     raw = data["ws"].transpose(-1, -2)
-    if not config.get("B_SCALE_SHUFFLED", False):
+    if not config.get("B_SCALE_PRESHUFFLED", False):
         return raw, None
     if "ws_cdna4" not in data:
         from aiter.ops.triton.utils.shuffle import shuffle_scale_moe

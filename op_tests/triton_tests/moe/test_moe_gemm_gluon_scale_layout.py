@@ -73,8 +73,8 @@ def _config(dtype=DtypeQuant.MXFP8, fused=True, **overrides):
         "result_scale_cache_modifier": "",
         "WARP_PIPELINE": 0,
         "VGPR_PREFETCH_K": 128,
-        "A_SCALE_SORTED_SHUFFLED": True,
-        "B_SCALE_SHUFFLED": True,
+        "A_SCALE_SORTED_PRESHUFFLED": True,
+        "B_SCALE_PRESHUFFLED": True,
     }
     args.update(overrides)
     return KernelTuningConfig(fc, **args)
@@ -632,8 +632,8 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         ALLOW_B_VIA_LDS=False,
         B_PRESHUFFLED=True,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=True,
     )
     assert validate(tc_warp16, 4096, 7168)
     layout = compute_kernel_layout(tc_warp16)
@@ -668,8 +668,8 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         ALLOW_B_VIA_LDS=False,
         B_PRESHUFFLED=True,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=True,
     )
     assert validate(tc_both, 4096, 7168)
     layout_both = compute_kernel_layout(tc_both)
@@ -684,8 +684,8 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         BLOCK_K=128,
         VGPR_PREFETCH_K=128,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
     )
     assert compute_kernel_layout(tc_two).scale_reg_load_contiguity(1) == 2
 
@@ -715,8 +715,8 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         ALLOW_B_VIA_LDS=False,
         B_PRESHUFFLED=True,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=True,
     )
     layout_k128 = compute_kernel_layout(tc_k128)
     assert not layout_k128.scale_reg_needs_convert(1)

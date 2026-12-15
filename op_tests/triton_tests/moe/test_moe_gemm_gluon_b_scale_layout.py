@@ -190,7 +190,7 @@ def _mx8_tile():
     return shuffle_scale_moe(raw, arch="gfx950")
 
 
-def _mx8_config(block_k, a_shuffled, b_shuffled):
+def _mx8_config(block_k, a_preshuffled, b_preshuffled):
     cfg = dict(
         host._launch_spec(
             128,
@@ -212,7 +212,7 @@ def _mx8_config(block_k, a_shuffled, b_shuffled):
     )
     if block_k == 256:
         cfg.update(BLOCK_N=128, SLOT_N=64, NUM_LDS_BUFFER=2, warps_per_cta=(2, 2))
-    cfg.update(A_SCALE_SORTED_SHUFFLED=a_shuffled, B_SCALE_SHUFFLED=b_shuffled)
+    cfg.update(A_SCALE_SORTED_PRESHUFFLED=a_preshuffled, B_SCALE_PRESHUFFLED=b_preshuffled)
     return cfg
 
 
@@ -266,7 +266,7 @@ def _a_sorter(available, monkeypatch):
 
 def _assert_b_scales(args, ws, cdna4):
     tuning = conf._cval(args["CFG_TUNING"])
-    assert tuning.B_SCALE_SHUFFLED is cdna4
+    assert tuning.B_SCALE_PRESHUFFLED is cdna4
     if cdna4:
         tile = ws.transpose(-1, -2)
         assert args["b_scale_ptr"].data_ptr() == ws.data_ptr()
@@ -278,32 +278,44 @@ def _assert_b_scales(args, ws, cdna4):
         assert args["B_SCALE_STRIDE_K"] == ws.stride(1)
 
 
-@pytest.mark.parametrize("a_shuffled", [False, True])
+@pytest.mark.parametrize("a_preshuffled", [False, True])
 @pytest.mark.parametrize("tuned_flag", [True, False])
-def test_cdna4_input_is_read_zero_copy(tuned_flag, a_shuffled, monkeypatch):
+def test_cdna4_input_is_read_zero_copy(tuned_flag, a_preshuffled, monkeypatch):
     case = _mx8_inputs()
     tile = _mx8_tile()
     _a_sorter(True, monkeypatch)
-    cfg = _mx8_config(256, a_shuffled, tuned_flag)
+    cfg = _mx8_config(256, a_preshuffled, tuned_flag)
     if not tuned_flag:
         _no_launch(monkeypatch)
-        with pytest.raises(ValueError, match="B_SCALE_SHUFFLED"):
+        with pytest.raises(ValueError, match="B_SCALE_PRESHUFFLED"):
             _capture(case, tile, "CDNA4_SCALE", cfg, monkeypatch)
         return
     args = _capture(case, tile, "CDNA4_SCALE", cfg, monkeypatch)
     _assert_b_scales(args, tile, cdna4=True)
     tuning = conf._cval(args["CFG_TUNING"])
-    assert tuning.A_SCALE_SORTED_SHUFFLED is a_shuffled
+    assert tuning.A_SCALE_SORTED_PRESHUFFLED is a_preshuffled
 
 
-def test_raw_input_with_shuffled_explicit_config_raises(monkeypatch):
+def test_raw_input_with_preshuffled_explicit_config_raises(monkeypatch):
     case = _mx8_inputs()
     _no_launch(monkeypatch)
-    with pytest.raises(ValueError, match="B_SCALE_SHUFFLED"):
+    with pytest.raises(ValueError, match="B_SCALE_PRESHUFFLED"):
         _capture(case, case.ws, None, _mx8_config(256, False, True), monkeypatch)
 
 
-def test_tuned_shuffled_entry_with_raw_input_reads_raw(monkeypatch):
+def test_legacy_scale_config_reads_cdna4_input(monkeypatch):
+    case = _mx8_inputs()
+    tile = _mx8_tile()
+    config = _mx8_config(256, False, True)
+    config["B_SCALE_SHUFFLED"] = config.pop("B_SCALE_PRESHUFFLED")
+
+    args = _capture(case, tile, "CDNA4_SCALE", config, monkeypatch)
+
+    _assert_b_scales(args, tile, cdna4=True)
+    assert conf._cval(args["CFG_TUNING"]).B_SCALE_PRESHUFFLED
+
+
+def test_tuned_preshuffled_entry_with_raw_input_reads_raw(monkeypatch):
     case = _mx8_inputs()
     entry = _mx8_config(256, False, True)
     monkeypatch.setattr(host, "_default_launch_config", lambda *_: dict(entry))
@@ -329,7 +341,7 @@ def test_k128_cdna4_runs_with_raw_or_sorted_a(a_available, monkeypatch):
         case, tile, "CDNA4_SCALE", _mx8_config(128, True, True), monkeypatch
     )
     _assert_b_scales(args, tile, cdna4=True)
-    assert _tuning(args).A_SCALE_SORTED_SHUFFLED is a_available
+    assert _tuning(args).A_SCALE_SORTED_PRESHUFFLED is a_available
     assert args["a_scale_ptr"] is (packed_a if a_available else case.xs)
 
 
@@ -385,7 +397,7 @@ def test_gluon_supported_refuses_cdna4_that_the_config_cannot_read(monkeypatch):
     assert not ok and "cannot read" in why
 
 
-def test_gluon_supported_accepts_k128_cdna4_without_shuffled_a(monkeypatch):
+def test_gluon_supported_accepts_k128_cdna4_without_preshuffled_a(monkeypatch):
     from aiter.ops import moe_mxfp4_aux
 
     # No aux instance for this shape: the launch cannot sort the A scales.
@@ -397,7 +409,7 @@ def test_gluon_supported_accepts_k128_cdna4_without_shuffled_a(monkeypatch):
     assert ok, why
 
 
-def test_try_gluon_runs_k128_cdna4_without_shuffled_a(monkeypatch):
+def test_try_gluon_runs_k128_cdna4_without_preshuffled_a(monkeypatch):
     from aiter.ops import moe_mxfp4_aux
 
     monkeypatch.setattr(moe_mxfp4_aux, "MXFP4_MOE_SUPPORTED_SHAPES", set())
@@ -435,7 +447,7 @@ def test_try_gluon_runs_k128_cdna4_without_shuffled_a(monkeypatch):
         swizzle_mx_scale="CDNA4_SCALE",
     )
     _assert_b_scales(captured, tile, cdna4=True)
-    assert _tuning(captured).A_SCALE_SORTED_SHUFFLED is False
+    assert _tuning(captured).A_SCALE_SORTED_PRESHUFFLED is False
     assert captured["a_scale_ptr"] is case.xs
 
 
@@ -555,11 +567,14 @@ def test_k128_scale_layouts_are_independent(a_available, cdna4, monkeypatch):
     args = _capture(case, ws, "CDNA4_SCALE" if cdna4 else None, cfg, monkeypatch)
     _assert_b_scales(args, ws, cdna4=cdna4)
     tuning = conf._cval(args["CFG_TUNING"])
-    assert tuning.A_SCALE_SORTED_SHUFFLED is a_available
+    assert tuning.A_SCALE_SORTED_PRESHUFFLED is a_available
     assert args["a_scale_ptr"] is (packed_a if a_available else case.xs)
 
 
-def test_k128_caller_shuffled_a_with_raw_b_runs(monkeypatch):
+@pytest.mark.parametrize(
+    "scale_option", ["x_scales_sorted_preshuffled", "x_scales_sorted_shuffled"]
+)
+def test_k128_caller_preshuffled_a_with_raw_b_runs(scale_option, monkeypatch):
     case = _mx8_inputs()
     case.gather = None
     captured = {}
@@ -587,9 +602,9 @@ def test_k128_caller_shuffled_a_with_raw_b_runs(monkeypatch):
         None,
         False,
         config=_mx8_config(128, True, False),
-        x_scales_sorted_shuffled=True,
+        **{scale_option: True},
     )
-    assert conf._cval(captured["CFG_TUNING"]).A_SCALE_SORTED_SHUFFLED is True
+    assert conf._cval(captured["CFG_TUNING"]).A_SCALE_SORTED_PRESHUFFLED is True
     _assert_b_scales(captured, case.ws, cdna4=False)
     monkeypatch.setattr(host, "get_arch", lambda: "gfx950")
     entry = _mx8_config(128, True, False)
@@ -624,11 +639,11 @@ _NARROW_B = {
 }
 
 
-def _validate_b_shuffled(**overrides):
+def _validate_b_preshuffled(**overrides):
     from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
     from op_tests.triton_tests.moe.test_moe_gemm_gluon_scale_layout import _config
 
-    tc = _config(fused=False, B_SCALE_SHUFFLED=True, **overrides)
+    tc = _config(fused=False, B_SCALE_PRESHUFFLED=True, **overrides)
     return validate(tc, 4096, 7168)
 
 
@@ -647,23 +662,23 @@ def _validate_b_shuffled(**overrides):
 def test_validate_layout_rejects_short_b_scale_slot(overrides):
     # The layout build already refuses these, with its own message.
     with pytest.raises(AssertionError, match="SLOT_N"):
-        _validate_b_shuffled(**overrides)
+        _validate_b_preshuffled(**overrides)
 
 
 def test_validate_layout_accepts_k128_and_k256_b_scale_tiles():
-    assert _validate_b_shuffled(
+    assert _validate_b_preshuffled(
         **{**_NARROW_B, "warps_per_cta": (1, 2), "tiles_per_warp": (2, 2)}
     )
-    assert _validate_b_shuffled(**_NARROW_B, BLOCK_K=256, VGPR_PREFETCH_K=256)
+    assert _validate_b_preshuffled(**_NARROW_B, BLOCK_K=256, VGPR_PREFETCH_K=256)
 
 
 def test_validate_layout_rejects_k128_b_scale_without_paired_tiles():
     with pytest.raises(AssertionError, match="B scale slot"):
-        _validate_b_shuffled(**_NARROW_B)
+        _validate_b_preshuffled(**_NARROW_B)
 
 
 def test_validate_layout_accepts_k512_b_scale_tiles():
-    assert _validate_b_shuffled(
+    assert _validate_b_preshuffled(
         **_NARROW_B, BLOCK_K=512, VGPR_PREFETCH_K=512, NUM_LDS_BUFFER=2
     )
 
@@ -693,8 +708,8 @@ def _k512_entry():
         tiles_per_warp=(2, 1),
         NUM_LDS_BUFFER=2,
         K_UNROLL=1,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
     )
     return cfg
 
@@ -725,7 +740,7 @@ def test_default_k512_keeps_k512_for_both_layouts(cdna4, monkeypatch):
 def test_explicit_k512_config_with_cdna4_input_reads_the_tile(monkeypatch):
     case = _k512_inputs()
     tile = _mx8_tile()
-    cfg = dict(_k512_entry(), B_SCALE_SHUFFLED=True)
+    cfg = dict(_k512_entry(), B_SCALE_PRESHUFFLED=True)
     args = _capture(case, tile, "CDNA4_SCALE", cfg, monkeypatch)
     assert _tuning(args).BLOCK_K == 512
     _assert_b_scales(args, tile, cdna4=True)
@@ -736,26 +751,26 @@ def test_gemm1_half_tile_reads_cdna4_at_k512(monkeypatch):
     monkeypatch.setattr(conf, "_default_launch_config", lambda *_, **__: dict(half))
     monkeypatch.setattr(conf, "_gemm1_half_tile", lambda *_: {})
     conf._gemm1_half_m_config.cache_clear()
-    launch = dict(half, BLOCK_M=64, HALF_M_TILE=True, B_SCALE_SHUFFLED=True)
+    launch = dict(half, BLOCK_M=64, HALF_M_TILE=True, B_SCALE_PRESHUFFLED=True)
     items = conf._gemm1_half_m_config(
         conf._cfg_key(launch), 64, _N, _K, DtypeQuant.MXFP8, DtypeQuant.MXFP8, False
     )
     conf._gemm1_half_m_config.cache_clear()
     assert items is not None
     assert dict(items)["BLOCK_K"] == 512
-    assert dict(items)["B_SCALE_SHUFFLED"] is True
+    assert dict(items)["B_SCALE_PRESHUFFLED"] is True
 
 
 @pytest.mark.parametrize("tuned_flag", [True, False])
 def test_gluon_supported_checks_the_launch_with_the_input_layout(
     tuned_flag, monkeypatch
 ):
-    # A raw-only launch error must refuse raw input only on an entry tuned shuffled.
+    # A raw-only launch error must refuse raw input only on an entry tuned preshuffled.
     case = _mx8_inputs()
     real = host._launch_error
 
     def launch_error(cfg_items, *rest):
-        if not dict(cfg_items)["B_SCALE_SHUFFLED"]:
+        if not dict(cfg_items)["B_SCALE_PRESHUFFLED"]:
             return "no raw launch"
         return real(cfg_items, *rest)
 
@@ -774,16 +789,16 @@ def test_gemm2_half_tile_takes_the_launch_b_layout(monkeypatch):
     dq = DtypeQuant.MXFP8
     half = dict(
         conf._default_launch_config(64, _N, _K, dq, dq, False, False),
-        B_SCALE_SHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
     )
     monkeypatch.setattr(conf, "_default_launch_config", lambda *_, **__: dict(half))
     monkeypatch.setattr(conf, "_family_entry", lambda *_: {})
     conf._gemm2_half_m_config.cache_clear()
     # Raw input: the launch reads raw weight scales, so the half tile must too.
-    launch = dict(half, BLOCK_M=128, HALF_M_TILE=True, B_SCALE_SHUFFLED=False)
+    launch = dict(half, BLOCK_M=128, HALF_M_TILE=True, B_SCALE_PRESHUFFLED=False)
     items = conf._gemm2_half_m_config(
         conf._cfg_key(launch), 128, _N, _K, dq, dq, False, False
     )
     conf._gemm2_half_m_config.cache_clear()
     assert items is not None
-    assert dict(items)["B_SCALE_SHUFFLED"] is False
+    assert dict(items)["B_SCALE_PRESHUFFLED"] is False

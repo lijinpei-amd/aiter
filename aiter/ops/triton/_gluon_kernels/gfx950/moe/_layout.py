@@ -81,7 +81,7 @@ PAYLOAD_UNIT_K_BYTES = 16
 
 @gluon.constexpr_function
 def scale_shuffle_unit_shape(block_m, operand):
-    """Return the shuffled scale unit in (non-K rows, scale columns)."""
+    """Return the preshuffled scale unit in (non-K rows, scale columns)."""
     if operand == 0 and block_m == 16:
         return (16, 16)
     return (SCALE_UNIT_NONK, SCALE_UNIT_K)

@@ -32,7 +32,7 @@ from op_tests.triton_tests.moe.test_moe_gemm_gluon_read_placement import _config
 
 def _register_config(dtype):
     config = _config()
-    config.update(A_SCALE_SORTED_SHUFFLED=True, B_SCALE_SHUFFLED=True)
+    config.update(A_SCALE_SORTED_PRESHUFFLED=True, B_SCALE_PRESHUFFLED=True)
     if dtype == "mxfp8":
         config.update(
             BLOCK_K=128,
@@ -47,8 +47,8 @@ def _register_config(dtype):
             warps_per_cta=(2, 4),
             tiles_per_warp=(1, 1),
             SCALE_FILL_MID=False,
-            A_SCALE_SORTED_SHUFFLED=False,
-            B_SCALE_SHUFFLED=False,
+            A_SCALE_SORTED_PRESHUFFLED=False,
+            B_SCALE_PRESHUFFLED=False,
         )
     return config
 
@@ -102,8 +102,8 @@ def _build_register_case(dtype, m=513, n=512, k=None, experts=33, topk=8):
 
 
 def _weight_scales(case, config):
-    """The B scales and ``swizzle_mx_scale`` that match ``B_SCALE_SHUFFLED``."""
-    if not config.get("B_SCALE_SHUFFLED", False):
+    """The B scales and ``swizzle_mx_scale`` that match ``B_SCALE_PRESHUFFLED``."""
+    if not config.get("B_SCALE_PRESHUFFLED", False):
         return case.ws, None
     if getattr(case, "ws_cdna4", None) is None:
         case.ws_cdna4 = shuffle_scale_moe(case.ws, arch="gfx950")
@@ -223,8 +223,8 @@ def test_register_scales_without_payload_shuffle(register_case, mask, monkeypatc
     monkeypatch.setenv("AITER_TRITON_MOE_GLUON_B_PRESHUFFLED", "0")
     config = _register_config(register_case.dtype)
     config.update(
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         ALLOW_A_SCALE_VIA_LDS=not (mask & 2),
         ALLOW_B_SCALE_VIA_LDS=not (mask & 4),
     )
@@ -410,8 +410,8 @@ def test_unquantized_gate_up_split_allows_small_warp_extent(register_case):
         SLOT_N=64,
         tiles_per_warp=(2, 1),
         ALLOW_B_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
     )
     _assert_register_case(register_case, config)
 
@@ -436,7 +436,7 @@ def test_k128_register_scale_phase(register_case):
 
 
 @pytest.mark.parametrize(
-    "block_k,scale_k,shuffled",
+    "block_k,scale_k,preshuffled",
     [
         (256, 8, (False, False)),
         (256, 0, (True, False)),
@@ -457,7 +457,7 @@ def test_k128_register_scale_phase(register_case):
     ],
 )
 def test_scale_and_payload_k_load_units_are_independent(
-    register_case, block_k, scale_k, shuffled
+    register_case, block_k, scale_k, preshuffled
 ):
     if register_case.dtype == "bf16":
         pytest.skip("This case exercises microscaled operands.")
@@ -471,8 +471,8 @@ def test_scale_and_payload_k_load_units_are_independent(
         NUM_LDS_BUFFER=2,
         K_UNROLL=2,
         ALLOW_B_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=shuffled[0],
-        B_SCALE_SHUFFLED=shuffled[1],
+        A_SCALE_SORTED_PRESHUFFLED=preshuffled[0],
+        B_SCALE_PRESHUFFLED=preshuffled[1],
     )
     _assert_register_case(register_case, config)
 
@@ -518,8 +518,8 @@ def test_register_pipeline_without_fused_tail(register_case, swiglu):
         B_SCALE_NUM_BUFFER=2,
     )
     if not swiglu and case.dtype == "mxfp8":
-        # GEMM2 does not sort the A scales. The B scales are read shuffled.
-        config.update(A_SCALE_SORTED_SHUFFLED=False)
+        # GEMM2 does not sort the A scales. The B scales are read preshuffled.
+        config.update(A_SCALE_SORTED_PRESHUFFLED=False)
     first = None
     for repeat in range(8):
         case.output.fill_(float("nan"))
@@ -588,8 +588,8 @@ def test_single_buffer_is_rejected_before_launch(dtype, field, monkeypatch):
         pytest.skip("Absent BF16 scales have no active buffer requirement.")
     config = _register_config(dtype)
     config.update(
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         ALLOW_B_VIA_LDS=False,
         ALLOW_A_SCALE_VIA_LDS=False,
         ALLOW_B_SCALE_VIA_LDS=False,
@@ -646,8 +646,8 @@ def test_minimum_k_and_every_reachable_unroll_remainder(dtype, schedule, monkeyp
         NUM_LDS_BUFFER=2,
         K_UNROLL=3,
         warps_per_cta=(1, 4),
-        A_SCALE_SORTED_SHUFFLED=packed,
-        B_SCALE_SHUFFLED=packed,
+        A_SCALE_SORTED_PRESHUFFLED=packed,
+        B_SCALE_PRESHUFFLED=packed,
     )
     if schedule != "shared_depth2":
         config.update(
@@ -785,7 +785,7 @@ def test_unequal_buffers_overlap_epilogue_inputs(register_case, split, epilogue)
 
 
 def test_unpacked_register_b_scale_gemm1_block_m32(monkeypatch):
-    """Unpacked shuffled B scales in registers match LDS when [16, 0] is a warp basis."""
+    """Unpacked preshuffled B scales in registers match LDS when [16, 0] is a warp basis."""
     _clean_register_environment(monkeypatch)
     case = _build_register_case("mxfp4", m=48, n=512, k=3072, experts=16, topk=8)
     assert case.route.block_m == 32
@@ -804,8 +804,8 @@ def test_unpacked_register_b_scale_gemm1_block_m32(monkeypatch):
         WAVES_PER_EU=2,
         ALLOW_B_VIA_LDS=False,
         B_PRESHUFFLED=True,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=True,
     )
     reg_cfg = dict(config, ALLOW_B_SCALE_VIA_LDS=False)
     layout = compute_kernel_layout(

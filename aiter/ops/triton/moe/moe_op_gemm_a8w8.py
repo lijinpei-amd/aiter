@@ -194,8 +194,10 @@ def moe_gemm_a8w8(
     unpadded_K=None,
     x_token_scale=None,
     w_expt_scale=None,
-    x_scales_sorted_shuffled=False,
+    x_scales_sorted_preshuffled=None,
     x_payload_sorted_preshuffled=False,
+    *,
+    x_scales_sorted_shuffled=False,
 ):
     """
     Y[:, :] = 0.
@@ -212,6 +214,8 @@ def moe_gemm_a8w8(
     in-place write to an inference tensor), call
     ``moe_op_gemm_gluon.drop_weight_copies(w, w_scales)``.
     """
+    if x_scales_sorted_preshuffled is None:
+        x_scales_sorted_preshuffled = x_scales_sorted_shuffled
     if x_token_scale is not None:
         assert (
             x_token_scale.dtype == torch.float32
@@ -272,7 +276,7 @@ def moe_gemm_a8w8(
             x_scales=x_scales,
             routing_data=routing_data,
             x_payload_sorted_preshuffled=True,
-            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
         )
     else:
         M = x.shape[-2] if gather_indx is None else gather_indx.shape[0]
@@ -360,7 +364,7 @@ def moe_gemm_a8w8(
             quant_static_scale=quant_static_scale,
             swizzle_mx_scale=swizzle_mx_scale,
             w_static_scale=w_static_scale,
-            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
             x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
         )
     ):
@@ -381,9 +385,9 @@ def moe_gemm_a8w8(
             swiglu_add_residual=swiglu_add_residual,
         )
 
-    if x_scales_sorted_shuffled:
+    if x_scales_sorted_preshuffled:
         raise ValueError(
-            "x_scales_sorted_shuffled needs the gfx950 Gluon kernel, which declined "
+            "x_scales_sorted_preshuffled needs the gfx950 Gluon kernel, which declined "
             "this call; the Triton kernel reads raw (M, K/32) scales only"
         )
     if x_payload_sorted_preshuffled:

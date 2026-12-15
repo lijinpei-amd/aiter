@@ -380,10 +380,10 @@ def moe_gemm_a8w4(
     # expert parallelism, where the other slots belong to another rank and are
     # never written, so the reduce must not sum them.
     gate_valid=None,
-    # x_scales is already in the sorted-shuffled layout gemm2 reads (from
-    # moe_gemm1_a8w4_mxfp8_out(..., scale_layout="sorted_shuffled")): sorted rows,
+    # x_scales is already in the sorted-preshuffled layout gemm2 reads (from
+    # moe_gemm1_a8w4_mxfp8_out(..., scale_layout="sorted_preshuffled")): sorted rows,
     # gather_indx=None. Only the gfx950 Gluon kernel reads that layout.
-    x_scales_sorted_shuffled=False,
+    x_scales_sorted_preshuffled=None,
     # x is already in the 16x16 B sorted-preshuffled layout in padded block_m space
     # (from moe_gemm1_a8w4_mxfp8_out(..., payload_layout="sorted_preshuffled")):
     # sorted rows, gather_indx=None. Only the gfx950 Gluon kernel reads that layout.
@@ -400,6 +400,8 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    *,
+    x_scales_sorted_shuffled=False,
 ):
     """
     Y[:, :] = 0.
@@ -412,6 +414,8 @@ def moe_gemm_a8w4(
     in-place write to an inference tensor), call
     ``moe_op_gemm_gluon.drop_weight_copies(w, w_scales)``.
     """
+    if x_scales_sorted_preshuffled is None:
+        x_scales_sorted_preshuffled = x_scales_sorted_shuffled
     if backend is None:
         backend = "gluon" if get_arch() == "gfx1250" else "triton"
     assert backend in ("triton", "gluon"), f"Invalid backend: {backend}"
@@ -449,7 +453,7 @@ def moe_gemm_a8w4(
             x_scales=x_scales,
             routing_data=routing_data,
             x_payload_sorted_preshuffled=True,
-            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
         )
     else:
         M = num_tokens if gather_indx is None else gather_indx.shape[0]
@@ -623,7 +627,7 @@ def moe_gemm_a8w4(
             x_static_scale=x_static_scale,
             quant_static_scale=quant_static_scale,
             swizzle_mx_scale=swizzle_mx_scale,
-            x_scales_sorted_shuffled=x_scales_sorted_shuffled,
+            x_scales_sorted_preshuffled=x_scales_sorted_preshuffled,
             x_payload_sorted_preshuffled=x_payload_sorted_preshuffled,
         )
     ):
@@ -650,9 +654,9 @@ def moe_gemm_a8w4(
             ),
         )
 
-    if x_scales_sorted_shuffled:
+    if x_scales_sorted_preshuffled:
         raise ValueError(
-            "x_scales_sorted_shuffled needs the gfx950 Gluon kernel, which declined "
+            "x_scales_sorted_preshuffled needs the gfx950 Gluon kernel, which declined "
             "this call; the Triton kernel reads raw (M, K/32) scales only"
         )
     if x_payload_sorted_preshuffled:

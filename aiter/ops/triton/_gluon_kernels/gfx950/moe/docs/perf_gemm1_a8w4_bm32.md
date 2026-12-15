@@ -35,7 +35,7 @@ That tile has two problems:
 
 1. **Excess HBM reads from unshuffled B scales with `.cg`.** The tile reads
    2.93 GB from HBM per call, 1.26x the ideal 2.33 GB. Each of two changes removes
-   the excess: shuffled B scales (still with `.cg`), or the same unshuffled scales
+   the excess: preshuffled B scales (still with `.cg`), or the same unshuffled scales
    without `.cg`. So the excess needs both the unshuffled layout and the `.cg`
    policy. On CDNA4, `.cg` on a load sets SC0 and NT. The counters show the excess
    bytes but not the mechanism in L2. One explanation that fits, not verified: a K
@@ -50,7 +50,7 @@ PMC counters, HIP 3:
 |---|--:|--:|--:|--:|
 | F0, ladder tile (below) | 2.931 GB | 1.258x | 31.8% | 33.4 M |
 | F0 without `.cg` on the B scales | 2.309 GB | 0.991x | 46.1% | 33.4 M |
-| F1, shuffled B scales with `.cg` | 2.307 GB | 0.990x | 31.0% | 26.0 M |
+| F1, preshuffled B scales with `.cg` | 2.307 GB | 0.990x | 31.0% | 26.0 M |
 | F6, new tile | 2.310 GB | 0.991x | 20.6% | 22.6 M |
 | FlyDSL stage 1, BF16 out | 2.428 GB | 1.042x | 24.7% | 25.0 M |
 
@@ -63,10 +63,10 @@ in each step:
 | step | change | µs | delta |
 |---|---|--:|--:|
 | F0 | ladder tile (production before this change) | 613.8 | |
-| F1 | shuffled B scales | 515.5 | -16.0% |
+| F1 | preshuffled B scales | 515.5 | -16.0% |
 | F2 | BLOCK_K 256: 78 KiB of LDS, two CTAs per CU | 481.1 | -6.7% |
 | F3 | B in registers (preshuffled weights) | 462.4 | -3.9% |
-| F4 | no `.cg` on the shuffled B scales | 450.1 | -2.7% |
+| F4 | no `.cg` on the preshuffled B scales | 450.1 | -2.7% |
 | F5 | BLOCK_N 256, two N slots of 128 (260 VGPRs: one CTA per CU) | 452.1 | +0.4% |
 | F6 | WAVES_PER_EU 2 (190 VGPRs: two CTAs per CU) | 430.2 | -4.8% |
 

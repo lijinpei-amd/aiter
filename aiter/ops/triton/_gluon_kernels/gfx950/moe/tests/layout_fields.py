@@ -239,8 +239,8 @@ def _scale_config(dtype=DQ.MXFP8, fused=True, **overrides):
         "result_scale_cache_modifier": "",
         "WARP_PIPELINE": 0,
         "VGPR_PREFETCH_K": 128,
-        "A_SCALE_SORTED_SHUFFLED": True,
-        "B_SCALE_SHUFFLED": True,
+        "A_SCALE_SORTED_PRESHUFFLED": True,
+        "B_SCALE_PRESHUFFLED": True,
     }
     args.update(overrides)
     return KernelTuningConfig(fc, **args)
@@ -278,7 +278,7 @@ def _register_config(dtype):
         DS_READ_B_SCALE_IN_MFMA=False,
         SCALE_FILL_MID=True,
     )._asdict()
-    config.update(A_SCALE_SORTED_SHUFFLED=True, B_SCALE_SHUFFLED=True)
+    config.update(A_SCALE_SORTED_PRESHUFFLED=True, B_SCALE_PRESHUFFLED=True)
     if dtype == "mxfp8":
         config.update(BLOCK_K=128, VGPR_PREFETCH_K=128, K_UNROLL=6)
     elif dtype == "bf16":
@@ -289,8 +289,8 @@ def _register_config(dtype):
             warps_per_cta=(2, 4),
             tiles_per_warp=(1, 1),
             SCALE_FILL_MID=False,
-            A_SCALE_SORTED_SHUFFLED=False,
-            B_SCALE_SHUFFLED=False,
+            A_SCALE_SORTED_PRESHUFFLED=False,
+            B_SCALE_PRESHUFFLED=False,
         )
     return config
 
@@ -397,7 +397,7 @@ def _effective_cfg(cfg, dq_a, dq_b, N, K, swiglu):
     c = dict(cfg)
     scaled = (DQ.MXFP4, DQ.MXFP8)
     a_sh = (
-        bool(c.get("A_SCALE_SORTED_SHUFFLED", False))
+        bool(c.get("A_SCALE_SORTED_PRESHUFFLED", False))
         and swiglu
         and dq_a in scaled
         and conf._scale_shuffle_supported(c, 0)
@@ -406,14 +406,14 @@ def _effective_cfg(cfg, dq_a, dq_b, N, K, swiglu):
         and K % 256 == 0
     )
     b_sh = (
-        bool(c.get("B_SCALE_SHUFFLED", False))
+        bool(c.get("B_SCALE_PRESHUFFLED", False))
         and dq_b in scaled
         and conf._scale_shuffle_supported(c, 1)
         and int(c["SLOT_N"]) % 32 == 0
         and N % 32 == 0
         and (K // 32) % 8 == 0
     )
-    c.update(A_SCALE_SORTED_SHUFFLED=a_sh, B_SCALE_SHUFFLED=b_sh)
+    c.update(A_SCALE_SORTED_PRESHUFFLED=a_sh, B_SCALE_PRESHUFFLED=b_sh)
     if not c.get("ALLOW_B_VIA_LDS", True):
         kb = K // dq_pack_divisor(int(dq_b))
         if int(c["BLOCK_K"]) % 32 == 0 and N % 16 == 0 and K % 32 == 0 and kb % 16 == 0:
@@ -501,14 +501,14 @@ def sched_cases():
         # tensor: the 16-row byte-unit LDS order.
         ("bpre-lds", DQ.MXFP4, DQ.MXFP4, {"B_PRESHUFFLED": True}),
         ("bpre-lds-a8w8", DQ.MXFP8, DQ.MXFP8, {"B_PRESHUFFLED": True}),
-        # Raw (unshuffled) scales on the base geometry.
+        # Raw scales on the base geometry.
         (
             "raw-scales",
             DQ.MXFP4,
             DQ.MXFP4,
-            {"A_SCALE_SORTED_SHUFFLED": False, "B_SCALE_SHUFFLED": False},
+            {"A_SCALE_SORTED_PRESHUFFLED": False, "B_SCALE_PRESHUFFLED": False},
         ),
-        # Shuffled B scale in registers on a wave split that keeps the non-K +16 step
+        # Preshuffled B scale in registers on a wave split that keeps the non-K +16 step
         # across waves: the unpacked, base-swapped register load.
         (
             "bscale-reg-unpacked",
@@ -549,7 +549,7 @@ def sched_cases():
             "a16w4",
             DQ.BF16,
             DQ.MXFP4,
-            {"A_SCALE_SORTED_SHUFFLED": False, "B_SCALE_SHUFFLED": False},
+            {"A_SCALE_SORTED_PRESHUFFLED": False, "B_SCALE_PRESHUFFLED": False},
         ),
         ("fp8w4", DQ.FP8_E4M3, DQ.MXFP4, {}),
         # Unsound lattice: BLOCK_K not a multiple of the MFMA K.
@@ -646,8 +646,8 @@ def config_test_cases():
                 "tiles_per_warp": (2, 1),
                 "B_PRESHUFFLED": True,
                 "ALLOW_B_VIA_LDS": False,
-                "A_SCALE_SORTED_SHUFFLED": False,
-                "B_SCALE_SHUFFLED": False,
+                "A_SCALE_SORTED_PRESHUFFLED": False,
+                "B_SCALE_PRESHUFFLED": False,
             },
             _config_func_spec()._replace(output_quant=oq),
         )
@@ -658,7 +658,7 @@ def config_test_cases():
         dict(
             counts,
             SCALE_FILL_MID=True,
-            A_SCALE_SORTED_SHUFFLED=True,
+            A_SCALE_SORTED_PRESHUFFLED=True,
             SCALE_SLOT_M=128,
         ),
     )
@@ -685,7 +685,7 @@ def config_test_cases():
 def scale_layout_test_cases():
     """test_moe_gemm_gluon_scale_layout.py and test_moe_gemm_gluon_scale_slots.py.
 
-    Both build through _scale_config (MXFP8, BLOCK_K 128, both scales shuffled,
+    Both build through _scale_config (MXFP8, BLOCK_K 128, both scales preshuffled,
     gate/up split by default).
     """
     out = []
@@ -741,29 +741,29 @@ def scale_layout_test_cases():
         ALLOW_A_SCALE_VIA_LDS=False,
         ALLOW_B_SCALE_VIA_LDS=False,
     )
-    # test_scale_slots_only_change_the_shuffled_operand
+    # test_scale_slots_only_change_the_preshuffled_operand
     for sa, sb in ((False, False), (True, False), (False, True), (True, True)):
         add(
-            f"scale-slot-shuffled{int(sa)}{int(sb)}",
-            A_SCALE_SORTED_SHUFFLED=sa,
-            B_SCALE_SHUFFLED=sb,
+            f"scale-slot-preshuffled{int(sa)}{int(sb)}",
+            A_SCALE_SORTED_PRESHUFFLED=sa,
+            B_SCALE_PRESHUFFLED=sb,
             SCALE_SLOT_M=128,
             SCALE_SLOT_N=128,
             SCALE_SLOT_K=16,
         )
-    # test_shuffled_scale_k_defaults_to_at_least_k256
+    # test_preshuffled_scale_k_defaults_to_at_least_k256
     for bk in (128, 256, 512):
         add(f"default-sk-bk{bk}", BLOCK_K=bk, VGPR_PREFETCH_K=bk)
     # test_invalid_unused_scale_slots_are_ignored
     add(
         "unused-scale-slots",
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         SCALE_SLOT_M=-1,
         SCALE_SLOT_N=3,
         SCALE_SLOT_K=1,
     )
-    # test_invalid_shuffled_scale_slots_are_rejected (32 is narrower than the slot)
+    # test_invalid_preshuffled_scale_slots_are_rejected (32 is narrower than the slot)
     for field, value in (
         ("SCALE_SLOT_M", 32),
         ("SCALE_SLOT_M", 256),
@@ -773,7 +773,7 @@ def scale_layout_test_cases():
         ("SCALE_SLOT_K", 12),
     ):
         add(f"invalid-{field}-{value}", **{field: value})
-    # test_shuffled_scale_k_cannot_be_narrower_than_payload_k
+    # test_preshuffled_scale_k_cannot_be_narrower_than_payload_k
     add("sk-narrower-than-bk", BLOCK_K=512, SCALE_SLOT_K=8, VGPR_PREFETCH_K=512)
     return out
 
@@ -870,8 +870,8 @@ def register_test_cases():
                     "NUM_LDS_BUFFER": 2,
                     "K_UNROLL": 2,
                     "ALLOW_B_VIA_LDS": False,
-                    "A_SCALE_SORTED_SHUFFLED": sh[0],
-                    "B_SCALE_SHUFFLED": sh[1],
+                    "A_SCALE_SORTED_PRESHUFFLED": sh[0],
+                    "B_SCALE_PRESHUFFLED": sh[1],
                 },
             )
     # test_minimum_k_and_every_reachable_unroll_remainder
@@ -885,8 +885,8 @@ def register_test_cases():
             "NUM_LDS_BUFFER": 2,
             "K_UNROLL": 3,
             "warps_per_cta": (1, 4),
-            "A_SCALE_SORTED_SHUFFLED": packed,
-            "B_SCALE_SHUFFLED": packed,
+            "A_SCALE_SORTED_PRESHUFFLED": packed,
+            "B_SCALE_PRESHUFFLED": packed,
             "A_NUM_BUFFER": 2,
             "B_NUM_BUFFER": 3,
             "A_SCALE_NUM_BUFFER": 4,
@@ -913,8 +913,8 @@ def register_test_cases():
                 "B_PRESHUFFLED": True,
                 "ALLOW_A_SCALE_VIA_LDS": False,
                 "ALLOW_B_SCALE_VIA_LDS": False,
-                "A_SCALE_SORTED_SHUFFLED": False,
-                "B_SCALE_SHUFFLED": False,
+                "A_SCALE_SORTED_PRESHUFFLED": False,
+                "B_SCALE_PRESHUFFLED": False,
             },
         )
     return out

@@ -60,7 +60,7 @@ def clean_env(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """(HALF_M_TILE, half-height BLOCK_M or None, A_SCALE_SORTED_SHUFFLED) of every launch."""
+    """(HALF_M_TILE, half-height BLOCK_M or None, A_SCALE_SORTED_PRESHUFFLED) of every launch."""
     seen = []
     original = host._fast_launch
 
@@ -72,7 +72,7 @@ def launches(monkeypatch):
             (
                 tuning.HALF_M_TILE,
                 None if half is None else half.BLOCK_M,
-                tuning.A_SCALE_SORTED_SHUFFLED,
+                tuning.A_SCALE_SORTED_PRESHUFFLED,
             )
         )
         return original(kernel, grid, args, *metadata)

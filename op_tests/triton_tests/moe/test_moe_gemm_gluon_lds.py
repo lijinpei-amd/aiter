@@ -51,8 +51,8 @@ def test_register_load_does_not_stage_through_lds(operand, scale, block_k):
         B_PRESHUFFLED=True,
         ALLOW_A_SCALE_VIA_LDS=False,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     layout = compute_kernel_layout(tc)

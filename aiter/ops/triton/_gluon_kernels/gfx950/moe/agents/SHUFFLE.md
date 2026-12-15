@@ -14,9 +14,9 @@ for gated activations (`WeightGuHbmLayout`):
 | `B_PRESHUFFLED` | Read B payload | 16x16 B payload (256 B) | Per expert `(E, N/16 * KB * 16)` |
 | `OUT_PAYLOAD_SORTED_PRESHUFFLED` | Write GEMM1 output | 16x16 B payload (256 B) | Padded `pid_m * BLOCK_M` (`n_blocks * BLOCK_M` rows) |
 | `A_PAYLOAD_SORTED_PRESHUFFLED` | Read A payload (GEMM2) | 16x16 B payload (256 B) | Padded `pid_m * BLOCK_M`, sorted (`has_gather=False`) |
-| `B_SCALE_SHUFFLED` | Read B scale | CDNA4 MX-scale 32x8 (256 B) | Per expert `(E, N/32, K)` contiguous |
-| `OUT_SCALE_SORTED_SHUFFLED` | Write GEMM1 MXFP8 scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M`, MXFP8 only |
-| `A_SCALE_SORTED_SHUFFLED` | Read A scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M` (routing order) |
+| `B_SCALE_PRESHUFFLED` | Read B scale | CDNA4 MX-scale 32x8 (256 B) | Per expert `(E, N/32, K)` contiguous |
+| `OUT_SCALE_SORTED_PRESHUFFLED` | Write GEMM1 MXFP8 scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M`, MXFP8 only |
+| `A_SCALE_SORTED_PRESHUFFLED` | Read A scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M` (routing order) |
 | `WeightGuHbmLayout` (`SPLIT`) | Read B / B scale / bias (GEMM1) | N-axis `[gate \| up]` halves | Per expert `[0, N/2)` + `[N/2, N)` |
 
 ---
@@ -170,7 +170,7 @@ consecutive lanes `stride(-2)` apart (2.8x L1 accesses, ~42% slower), which is w
 
 ### Byte order and unit anatomy
 
-Every shuffled E8M0 scale (MX group 32 along K, 1 byte per scale) packs contiguous
+Every preshuffled E8M0 scale (MX group 32 along K, 1 byte per scale) packs contiguous
 **256 B units** of **32 non-K rows by 8 scale columns (payload K256)**
 (`_packed_scale.UNIT_NONK = 32`, `UNIT_K = 8`), ordered along K units and then along
 32-row stripes.
@@ -252,17 +252,17 @@ A producer or caller supplies complete K512 units in padded routing-block space.
     and divides `K // 32` (`K % 256 == 0`).
   - At `BLOCK_K == 128`: `tiles_per_warp[operand] >= 2`, keeping both 16-row halves of a
     32-row stripe inside one wave.
-  - `A_SCALE_SORTED_SHUFFLED`: `BLOCK_M % 32 == 0`, `SLOT_M % 32 == 0`.
-  - `B_SCALE_SHUFFLED`: `N % 32 == 0`, `SLOT_N % 32 == 0`, `K % 256 == 0`,
+  - `A_SCALE_SORTED_PRESHUFFLED`: `BLOCK_M % 32 == 0`, `SLOT_M % 32 == 0`.
+  - `B_SCALE_PRESHUFFLED`: `N % 32 == 0`, `SLOT_N % 32 == 0`, `K % 256 == 0`,
     `(E, K, N // 32)` with `w_scales.transpose(-1, -2).is_contiguous()`.
   - `UNROLL_EPILOGUE=False` requires `R == 1` (`component_slot_span[2 * idx + 1][1] == 1`).
-- At BM16, shuffled A scales require a `16x16x128` MFMA, `SLOT_M = SCALE_SLOT_M = 16`, and a
+- At BM16, preshuffled A scales require a `16x16x128` MFMA, `SLOT_M = SCALE_SLOT_M = 16`, and a
   `SCALE_SLOT_K` of at least `max(16, BLOCK_K // 32)` that divides `K // 32`.
   The packed selection steps through four phases at `BLOCK_K=128` and two
-  phases at `BLOCK_K=256`. A half-height tile can consume shuffled A scales
-  when it supports the launch's format. It inherits the launch's shuffled
+  phases at `BLOCK_K=256`. A half-height tile can consume preshuffled A scales
+  when it supports the launch's format. It inherits the launch's preshuffled
   output format through `OUT_SCALE_BLOCK_M`.
-- `OUT_SCALE_SORTED_SHUFFLED` requires fused MXFP8 output. The output width must
+- `OUT_SCALE_SORTED_PRESHUFFLED` requires fused MXFP8 output. The output width must
   contain complete K512 units at BM16 and complete K256 units at larger M blocks.
 
 ---
@@ -335,14 +335,14 @@ With `HALF_NN = num_n_slots // 2` and `HALF_BN = BLOCK_N // 2`:
   staging bias into LDS) to `pid_n * HALF_BN + (i // HALF_BN) * (N // 2) + i % HALF_BN`.
 - **With `B_PRESHUFFLED`**: each N slot calls `n_start`; `SLOT_N % 16 == 0` and
   `N % BLOCK_N == 0` keep both halves on 16-row tile boundaries.
-- **With `B_SCALE_SHUFFLED`**: `B_SCALE_SHUFFLED` already requires `SLOT_N % 32 == 0`
+- **With `B_SCALE_PRESHUFFLED`**: `B_SCALE_PRESHUFFLED` already requires `SLOT_N % 32 == 0`
   (whole 32-row stripes per slot, so `HALF_BN % 32 == 0`). When `SCALE_SLOT_N <= HALF_BN`,
   each scale slot stays inside one half with no split remap; when `SCALE_SLOT_N > HALF_BN`
   (`SCALE_SLOT_N == BLOCK_N`), `scale_slot_offsets_preshuffled` sets
   `split_extent = HALF_BN` and `split_stride = N // 2`, remapping local row
   `r -> (r // HALF_BN) * (N // 2) + (r % HALF_BN)` so the first `HALF_BN // 32` stripes
   read from `[0, N/2)` and the rest from `[N/2, N)`.
-- **With `OUT_PAYLOAD_SORTED_PRESHUFFLED` / `OUT_SCALE_SORTED_SHUFFLED`**: applied after
+- **With `OUT_PAYLOAD_SORTED_PRESHUFFLED` / `OUT_SCALE_SORTED_PRESHUFFLED`**: applied after
   gated activation over `OUT_N = N // 2`, so output bytes are identical to `INTERLEAVED`.
 
 ### `SPLIT` preconditions (`_validate.py`, `moe_op_gemm_gluon.py`)

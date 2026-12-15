@@ -95,13 +95,13 @@ def case():
 
 @pytest.fixture
 def launches(monkeypatch):
-    """The (B_PRESHUFFLED, B_SCALE_SHUFFLED) flags of every Gluon launch."""
+    """The (B_PRESHUFFLED, B_SCALE_PRESHUFFLED) flags of every Gluon launch."""
     seen = []
     original = host._fast_launch
 
     def capture(kernel, grid, args, *metadata):
         tuning = conf._cval(dict(zip(kernel.arg_names, args))["CFG_TUNING"])
-        seen.append((bool(tuning.B_PRESHUFFLED), bool(tuning.B_SCALE_SHUFFLED)))
+        seen.append((bool(tuning.B_PRESHUFFLED), bool(tuning.B_SCALE_PRESHUFFLED)))
         return original(kernel, grid, args, *metadata)
 
     monkeypatch.setattr(host, "_fast_launch", capture)

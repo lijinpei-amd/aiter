@@ -291,7 +291,7 @@ class KernelTuningConfig:
     # Each pipeline step carries one whole BLOCK_K payload K fragment, and register
     # prefetch retains that complete fragment for the following step.
     VGPR_PREFETCH_K: gl.constexpr
-    # Shuffled-scale K load extent in logical payload elements. Zero means
+    # Preshuffled-scale K load extent in logical payload elements. Zero means
     # max(256, BLOCK_K); an explicit value is at least that wide and divisible by BLOCK_K.
     SCALE_SLOT_K: gl.constexpr
     # tiling of BLOCK_M / BLOCK_N for the final streaming write of results
@@ -398,7 +398,7 @@ for k in range(..., ..., 1):            # remainder (0 .. K_UNROLL-1 iterations)
 epilogue                                # NUM_LDS_BUFFER-1 mma-only iterations, no fill
 ```
 
-Shuffled scales retain an independent, possibly wider K extent. Let
+Preshuffled scales retain an independent, possibly wider K extent. Let
 `SCALE_K = SCALE_SLOT_K or max(256, BLOCK_K)`. Validation requires
 `SCALE_K >= max(256, BLOCK_K)`, a power-of-two `SCALE_K`, `SCALE_K % BLOCK_K == 0`, and
 `K % SCALE_K == 0`; one scale load is retained for `SCALE_K / BLOCK_K` payload steps, and
@@ -524,7 +524,7 @@ failing** — a silent fall back from 128-bit to 32-bit direct-to-LDS, or an ins
   `python/test/gluon/test_core.py:1622-1655`.
 
 You may need the syntax of Tuples — the fixed-length array of values — to hold the one-`BLOCK_K`
-payload fragment and any wider shuffled-scale fragments retained across payload steps.
+payload fragment and any wider preshuffled-scale fragments retained across payload steps.
 
 ### LDS Management
 

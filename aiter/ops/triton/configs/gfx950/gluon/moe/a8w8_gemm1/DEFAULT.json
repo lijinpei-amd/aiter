@@ -20,7 +20,7 @@
         "NUM_LDS_BUFFER": 3,
         "K_UNROLL": 3,
         "VGPR_PREFETCH_K": 256,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
         "WAVES_PER_EU": 1
@@ -47,7 +47,7 @@
         "NUM_LDS_BUFFER": 3,
         "K_UNROLL": 3,
         "VGPR_PREFETCH_K": 256,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false
     },
@@ -74,7 +74,7 @@
         "K_UNROLL": 3,
         "VGPR_PREFETCH_K": 256,
         "WAVES_PER_EU": 1,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
         "HALF_M_TILE": true
@@ -103,7 +103,7 @@
         "NUM_LDS_BUFFER": 3,
         "K_UNROLL": 3,
         "VGPR_PREFETCH_K": 256,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
         "WAVES_PER_EU": 1,
@@ -130,8 +130,8 @@
         "NUM_LDS_BUFFER": 3,
         "K_UNROLL": 6,
         "VGPR_PREFETCH_K": 128,
-        "A_SCALE_SORTED_SHUFFLED": true,
-        "B_SCALE_SHUFFLED": true,
+        "A_SCALE_SORTED_PRESHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "HALF_M_TILE": true,
         "ALLOW_B_VIA_LDS": false,
         "B_PRESHUFFLED": true

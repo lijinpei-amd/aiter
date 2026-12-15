@@ -641,7 +641,7 @@ def build_fly(
             inline_quant=False,
             b_nt=2 if use_nt else 0,
             native_m_block_upper_bound=native_grid // (n // tile_n),
-            scale_layout="native shuffled; logical payload/scale accessor excludes padding",
+            scale_layout="native preshuffled; logical payload/scale accessor excludes padding",
         )
     return FlyCase(
         call,

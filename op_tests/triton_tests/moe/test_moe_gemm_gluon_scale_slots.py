@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Host contracts for independent shuffled-scale load geometry."""
+"""Host contracts for independent preshuffled-scale load geometry."""
 
 import math
 
@@ -44,12 +44,12 @@ def test_scale_slot_config_and_environment_aliases(monkeypatch, axis, value):
 
 
 @pytest.mark.parametrize(
-    "shuffled", [(False, False), (True, False), (False, True), (True, True)]
+    "preshuffled", [(False, False), (True, False), (False, True), (True, True)]
 )
-def test_scale_slots_only_change_the_shuffled_operand(shuffled):
+def test_scale_slots_only_change_the_preshuffled_operand(preshuffled):
     tc = _config(
-        A_SCALE_SORTED_SHUFFLED=shuffled[0],
-        B_SCALE_SHUFFLED=shuffled[1],
+        A_SCALE_SORTED_PRESHUFFLED=preshuffled[0],
+        B_SCALE_PRESHUFFLED=preshuffled[1],
         SCALE_SLOT_M=128,
         SCALE_SLOT_N=128,
         SCALE_SLOT_K=16,
@@ -57,14 +57,14 @@ def test_scale_slots_only_change_the_shuffled_operand(shuffled):
     layout = compute_kernel_layout(tc)
     for operand in range(2):
         assert layout.component_slot_extents.value[2 * operand + 1][0] == (
-            128 if shuffled[operand] else 64
+            128 if preshuffled[operand] else 64
         )
-        assert layout.component_slot_extents.value[2 * operand + 1][1] == (16 if shuffled[operand] else 4)
+        assert layout.component_slot_extents.value[2 * operand + 1][1] == (16 if preshuffled[operand] else 4)
     assert validate(tc, 4096, 7168)
 
 
 @pytest.mark.parametrize("block_k", [128, 256, 512])
-def test_shuffled_scale_k_defaults_to_at_least_k256(block_k):
+def test_preshuffled_scale_k_defaults_to_at_least_k256(block_k):
     tc = _config(BLOCK_K=block_k, VGPR_PREFETCH_K=block_k)
     layout = compute_kernel_layout(tc)
     expected = max(8, block_k // 32)
@@ -73,8 +73,8 @@ def test_shuffled_scale_k_defaults_to_at_least_k256(block_k):
 
 def test_invalid_unused_scale_slots_are_ignored():
     tc = _config(
-        A_SCALE_SORTED_SHUFFLED=False,
-        B_SCALE_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         SCALE_SLOT_M=-1,
         SCALE_SLOT_N=3,
         SCALE_SLOT_K=1,
@@ -96,13 +96,13 @@ def test_invalid_unused_scale_slots_are_ignored():
         ("SCALE_SLOT_K", 12),
     ],
 )
-def test_invalid_shuffled_scale_slots_are_rejected(field, value):
+def test_invalid_preshuffled_scale_slots_are_rejected(field, value):
     with pytest.raises(AssertionError):
         validate(_config(**{field: value}), 4096, 7168)
 
 
 @pytest.mark.parametrize("K", [7168 + 128, 3584 + 128, 1792 + 128])
-def test_shuffled_scale_k_must_divide_total_k(K):
+def test_preshuffled_scale_k_must_divide_total_k(K):
     """One scale load has to cover whole payload K steps *and* tile K exactly.
 
     The other three `S_K` rules (at least `max(8, BLOCK_K / 32)`, a power of two, a
@@ -121,7 +121,7 @@ def test_shuffled_scale_k_must_divide_total_k(K):
     validate(tc, 4096, K + 256 - (K % 256))
 
 
-def test_shuffled_scale_k_cannot_be_narrower_than_payload_k():
+def test_preshuffled_scale_k_cannot_be_narrower_than_payload_k():
     tc = _config(
         BLOCK_K=512,
         SCALE_SLOT_K=8,

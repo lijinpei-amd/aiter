@@ -90,7 +90,7 @@ def _compile(
     """Launch the Gluon MoE GEMM once and return (compiled kernel, routing data).
 
     ``out_tag`` ("mxfp4" or "mxfp8") fuses that output quant. ``epilogue_inputs`` passes
-    a bias and gammas. ``cdna4_scales`` passes the shuffled weight-scale tile.
+    a bias and gammas. ``cdna4_scales`` passes the preshuffled weight-scale tile.
     ``launch`` goes to ``moe_gemm_gluon``.
     """
     if get_arch() != "gfx950":
@@ -253,7 +253,7 @@ def test_fused_output_quant_stores_take_the_result_cache_modifiers(
 def test_gemm1_mxfp8_mxfp4_block_m128_tile_does_not_spill(clean_env, device="cuda"):
     """The a8w4 GEMM1 tile at block_m 128 holds B in registers at one CTA per CU.
     A VGPR spill puts scratch reloads and full ``vmcnt(0)`` drains into its K loop.
-    The launch is the one of the cold benchmark: gate/up split weights, shuffled
+    The launch is the one of the cold benchmark: gate/up split weights, preshuffled
     weight scales and no bias."""
     pgm, rdata = _compile(
         4096,

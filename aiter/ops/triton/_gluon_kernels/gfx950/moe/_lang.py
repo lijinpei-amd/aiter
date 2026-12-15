@@ -169,7 +169,7 @@ def _takes(fn, name):
 # Builtins that only a patched Triton provides. Each is True when the running Triton has
 # it; when it is False the kernel takes a path that plain upstream Triton can compile,
 # trading some performance: unpacked scales (one v_perm_b32 per scale word), scalar
-# loads of shuffled register scales, and no scheduling-group hints.
+# loads of preshuffled register scales, and no scheduling-group hints.
 HAS_MFMA_SCALED_PACKED = gl.constexpr(hasattr(gl.amd.cdna4, "mfma_scaled_packed"))
 HAS_BUFFER_LOAD_CONTIGUITY = gl.constexpr(
     _takes(gl.amd.cdna4.buffer_load, "contiguity")

@@ -56,7 +56,7 @@ def test_small_block_m_mxfp8_mxfp4_gemm1_reads_b_from_registers(block_m, N, K):
         "warps_per_cta": (1, 4),
         "tiles_per_warp": (2, 2) if wide else (1, 1),
         "WAVES_PER_EU": 2 if wide else ladder["WAVES_PER_EU"],
-        "B_SCALE_SHUFFLED": True,
+        "B_SCALE_PRESHUFFLED": True,
         "B_PRESHUFFLED": True,
         "ALLOW_B_VIA_LDS": False,
         "expert_scale_cache_modifier": "",
@@ -122,7 +122,7 @@ def test_small_block_m_gemm1_families_read_b_from_registers(dq_a, dq_b, block_m)
     # The A4W4-GEMM1 and A8W8-GEMM1 tiles at block_m 16/32 (dsv4-flash T=8..1024).
     config = conf._default_launch_config(block_m, 4096, 4096, dq_a, dq_b, False, True)
     assert not config["ALLOW_B_VIA_LDS"] and config["B_PRESHUFFLED"]
-    assert config["B_SCALE_SHUFFLED"] and config["BLOCK_K"] == 256
+    assert config["B_SCALE_PRESHUFFLED"] and config["BLOCK_K"] == 256
     assert config["BLOCK_N"] == (128 if block_m == 16 else 256)
 
 

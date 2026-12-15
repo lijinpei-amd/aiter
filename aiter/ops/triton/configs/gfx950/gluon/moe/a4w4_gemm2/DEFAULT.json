@@ -1,6 +1,6 @@
 {
     "bm16_any": {
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false
     },
@@ -8,7 +8,7 @@
         "BLOCK_N": 128
     },
     "bm32_any": {
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
         "result_cache_modifier": ".cs",
@@ -38,7 +38,7 @@
         "WAVES_PER_EU": 1,
         "WAIT_COMMIT_SCHEME": 3,
         "GROUP_M": 8,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false
     },
@@ -81,7 +81,7 @@
         "WAVES_PER_EU": 1,
         "WAIT_COMMIT_SCHEME": 3,
         "GROUP_M": 8,
-        "B_SCALE_SHUFFLED": true,
+        "B_SCALE_PRESHUFFLED": true,
         "B_PRESHUFFLED": true,
         "ALLOW_B_VIA_LDS": false,
         "SOFF_UNROLL": true,

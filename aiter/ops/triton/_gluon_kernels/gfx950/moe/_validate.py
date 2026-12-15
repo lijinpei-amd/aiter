@@ -371,7 +371,7 @@ def validate_layout(tc, layout, N, K):
 
     validate_tile_extents(tc, N=N, K=K)
 
-    # -- shuffled scale K extent --
+    # -- preshuffled scale K extent --
     for idx in (0, 1):
         if tc.preshuffled(idx, True):
             check(
@@ -379,50 +379,50 @@ def validate_layout(tc, layout, N, K):
                 "K must contain complete SCALE_SLOT_K tiles",
             )
 
-    # -- shuffled A scale tile: whole stripes and MFMA 16x16x128 --
+    # -- preshuffled A scale tile: whole stripes and MFMA 16x16x128 --
     if tc.preshuffled(0, True):
         unit_nonk, _ = scale_shuffle_unit_shape(tc.BLOCK_M.value, 0)
         nonk = layout.component_slot_extents.value[1][0]
         check(
             nonk > 0 and nonk % unit_nonk == 0,
-            f"A_SCALE_SORTED_SHUFFLED needs the A scale slot M extent ({nonk}) to be a "
+            f"A_SCALE_SORTED_PRESHUFFLED needs the A scale slot M extent ({nonk}) to be a "
             f"positive multiple of {unit_nonk}",
         )
         check(
             list(instr) == [16, 16, 128]
             and tc.BLOCK_M.value % unit_nonk == 0
             and tc.SLOT_M.value % unit_nonk == 0,
-            "A_SCALE_SORTED_SHUFFLED requires MFMA 16x16x128 "
+            "A_SCALE_SORTED_PRESHUFFLED requires MFMA 16x16x128 "
             f"and whole {unit_nonk}-row A stripes",
         )
         check(
             unit_nonk == 16 or BK != 128 or tiles[0] >= 2,
-            "A_SCALE_SORTED_SHUFFLED with BLOCK_K 128 needs tiles_per_warp M >= 2 for "
+            "A_SCALE_SORTED_PRESHUFFLED with BLOCK_K 128 needs tiles_per_warp M >= 2 for "
             f"the A scale slot (got {tiles[0]})",
         )
 
-    # -- shuffled B scale tile: whole 32-row stripes --
+    # -- preshuffled B scale tile: whole 32-row stripes --
     if tc.preshuffled(1, True):
         nonk = layout.component_slot_extents.value[3][0]
         check(
             nonk > 0 and nonk % 32 == 0,
-            f"B_SCALE_SHUFFLED needs the B scale slot N extent ({nonk}) to be a "
+            f"B_SCALE_PRESHUFFLED needs the B scale slot N extent ({nonk}) to be a "
             "positive multiple of 32",
         )
         check(
             tc.SLOT_N.value % 32 == 0,
-            f"B_SCALE_SHUFFLED needs SLOT_N ({tc.SLOT_N.value}) to be a "
+            f"B_SCALE_PRESHUFFLED needs SLOT_N ({tc.SLOT_N.value}) to be a "
             "multiple of 32 (whole 32-row scale stripes)",
         )
         check(
             instr[2] == 128,
-            f"B_SCALE_SHUFFLED needs MFMA K 128 for the B scale slot (got {instr[2]})",
+            f"B_SCALE_PRESHUFFLED needs MFMA K 128 for the B scale slot (got {instr[2]})",
         )
         # K128 needs both 16-row halves of a 32-row stripe in one wave
         # (tiles_per_warp N >= 2).
         check(
             BK != 128 or tiles[1] >= 2,
-            "B_SCALE_SHUFFLED with BLOCK_K 128 needs tiles_per_warp N >= 2 for "
+            "B_SCALE_PRESHUFFLED with BLOCK_K 128 needs tiles_per_warp N >= 2 for "
             f"the B scale slot (got {tiles[1]})",
         )
 
@@ -488,11 +488,11 @@ def validate_layout(tc, layout, N, K):
             f"SLOT_N ({tc.SLOT_N.value}) must be a multiple of {MX_GROUP * arn}",
         )
 
-    # -- sorted-shuffled output scales: only the MXFP8 store writes them --
-    if tc.OUT_SCALE_SORTED_SHUFFLED.value:
+    # -- sorted-preshuffled output scales: only the MXFP8 store writes them --
+    if tc.OUT_SCALE_SORTED_PRESHUFFLED.value:
         check(
             fc.output_quant.value == DtypeQuant.MXFP8,
-            "OUT_SCALE_SORTED_SHUFFLED needs the fused MXFP8 output quant, got "
+            "OUT_SCALE_SORTED_PRESHUFFLED needs the fused MXFP8 output quant, got "
             f"output_quant {fc.output_quant.value}",
         )
         out_n = N // fc.activation_reduction_n()
@@ -501,7 +501,7 @@ def validate_layout(tc, layout, N, K):
         unit_k *= MX_GROUP
         check(
             out_block_m % unit_nonk == 0 and out_n % unit_k == 0,
-            f"OUT_SCALE_SORTED_SHUFFLED writes whole K{unit_k} runs of {unit_nonk} rows: "
+            f"OUT_SCALE_SORTED_PRESHUFFLED writes whole K{unit_k} runs of {unit_nonk} rows: "
             f"the output width {out_n} must be a multiple of {unit_k}",
         )
 

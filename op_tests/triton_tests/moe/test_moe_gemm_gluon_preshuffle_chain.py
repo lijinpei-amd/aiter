@@ -251,10 +251,10 @@ def test_gemm1_sorted_preshuffled_payload_matches_host_reference(
                 BLOCK_K=256,
                 VGPR_PREFETCH_K=256,
                 tiles_per_warp=(default["tiles_per_warp"][0], tn),
-                B_SCALE_SHUFFLED=False,
+                B_SCALE_PRESHUFFLED=False,
             )
         elif default["BLOCK_N"] // default["SLOT_N"] != 2:
-            cfg = dict(default, SLOT_N=default["BLOCK_N"] // 2, B_SCALE_SHUFFLED=False)
+            cfg = dict(default, SLOT_N=default["BLOCK_N"] // 2, B_SCALE_PRESHUFFLED=False)
 
     m_routed = gindx.shape[0]
     padded_rows = rdata.n_blocks(m_routed, block_m) * block_m
@@ -271,7 +271,7 @@ def test_gemm1_sorted_preshuffled_payload_matches_host_reference(
             gate_up_split=gate_up_split,
             config=cfg,
         )
-        scale_layout = "sorted_shuffled" if block_m >= 32 else "raw"
+        scale_layout = "sorted_preshuffled" if block_m >= 32 else "raw"
         y_pre, s_pre = host.moe_gemm1_a8w4_mxfp8_out(
             x,
             w,
@@ -286,7 +286,7 @@ def test_gemm1_sorted_preshuffled_payload_matches_host_reference(
             scale_layout=scale_layout,
         )
         assert y_pre.shape == (padded_rows, n // 2)
-        if scale_layout == "sorted_shuffled":
+        if scale_layout == "sorted_preshuffled":
             s_ref, s_live = _scale_shuffle_reference(s_raw, rdata)
             assert torch.equal(s_pre.reshape(-1)[s_live], s_ref[s_live])
         else:
@@ -394,7 +394,7 @@ def test_gemm1_preshuffled_output_half_m_tile_matches_full_tile(
                 rdata,
                 gindx,
                 payload_layout="sorted_preshuffled",
-                scale_layout="sorted_shuffled",
+                scale_layout="sorted_preshuffled",
             )
         return host.moe_gemm1_a4w4_mxfp4_out(
             x,
@@ -434,7 +434,7 @@ def test_gemm1_preshuffled_output_half_m_tile_matches_full_tile(
 def test_gemm1_to_gemm2_preshuffled_chain_bit_exact(
     block_m, chain, clean_env, device="cuda"
 ):
-    """Full GEMM1 -> GEMM2 chain with sorted-preshuffled payload (and sorted-shuffled
+    """Full GEMM1 -> GEMM2 chain with sorted-preshuffled payload (and sorted-preshuffled
     scales for MXFP8 at block_m >= 32) matches the unshuffled chain bit-for-bit."""
     n1, k1 = 4096, 4096
     k2, n2 = n1 // 2, k1
@@ -462,7 +462,7 @@ def test_gemm1_to_gemm2_preshuffled_chain_bit_exact(
             rdata,
             gindx,
             payload_layout="sorted_preshuffled",
-            scale_layout="sorted_shuffled" if use_shuf_scales else "raw",
+            scale_layout="sorted_preshuffled" if use_shuf_scales else "raw",
         )
         # Confirm y1_pre is genuinely padded (larger than routed M).
         assert y1_pre.shape[0] > m_routed
@@ -492,7 +492,7 @@ def test_gemm1_to_gemm2_preshuffled_chain_bit_exact(
             gammas=gammas,
             out_dtype=torch.bfloat16,
             apply_swiglu=False,
-            x_scales_sorted_shuffled=use_shuf_scales,
+            x_scales_sorted_preshuffled=use_shuf_scales,
             x_payload_sorted_preshuffled=True,
         )
         assert got.shape == ref.shape == (n_tokens, n2)
@@ -593,7 +593,7 @@ def test_gemm2_preshuffled_a_register_path_bm16_mxfp4(clean_env, device="cuda"):
         mfma_instr_shape=(16, 16, 128),
         warps_per_cta=(1, 4),
         tiles_per_warp=(1, 1),
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(cfg, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
@@ -695,7 +695,7 @@ def test_gemm2_preshuffled_a_lds_isa(block_m, chain, clean_env, device="cuda"):
         1.0,
         None,
         False,
-        x_scales_sorted_shuffled=xs_shuf,
+        x_scales_sorted_preshuffled=xs_shuf,
         x_payload_sorted_preshuffled=True,
     )
     amdgcn = pgm.asm["amdgcn"]
@@ -745,7 +745,7 @@ def test_gemm1_preshuffled_output_vectorized_store_isa(fmt, clean_env, device="c
         False,
         y_scales=ys,
         gate_up_split=True,
-        out_scale_sorted_shuffled=(fmt == "mxfp8"),
+        out_scale_sorted_preshuffled=(fmt == "mxfp8"),
         out_payload_sorted_preshuffled=True,
     )
     assert re.search(r"buffer_store_dwordx4", pgm.asm["amdgcn"]), (

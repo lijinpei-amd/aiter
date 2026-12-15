@@ -375,7 +375,7 @@ class TuningSpec(NamedTuple):
     BLOCK_N: int
     BLOCK_K: int
     #: Requested unroll factor. The effective factor is its LCM with every active
-    #: LDS/register buffer period and shuffled-scale K cadence.
+    #: LDS/register buffer period and preshuffled-scale K cadence.
     K_UNROLL: int
     SLOT_M: int
     SLOT_N: int
@@ -399,10 +399,10 @@ class TuningSpec(NamedTuple):
     VGPR_PREFETCH_K: int
     #: read operand A's scales from the moe_sort_scales pre-pass output (already in
     #: routing order and MFMA fragment order) rather than the raw (M, K/32) tensor
-    A_SCALE_SORTED_SHUFFLED: bool = False
+    A_SCALE_SORTED_PRESHUFFLED: bool = False
     #: read operand B's scales from a CDNA4_SCALE-preshuffled tensor. The weights are
     #: static, so unlike the A-side shuffle this costs nothing at run time.
-    B_SCALE_SHUFFLED: bool = False
+    B_SCALE_PRESHUFFLED: bool = False
     #: read operand B from a 16-column-blocked weight tensor -- aiter's
     #: aiter/ops/shuffle.py::shuffle_weight(w, (16, 16)), 16 x 16 B tiles for every
     #: dtype. The LDS tile takes the matching permutation, which drops the staging
@@ -442,13 +442,13 @@ class TuningSpec(NamedTuple):
     B_NUM_BUFFER: int = 0
     A_SCALE_NUM_BUFFER: int = 0
     B_SCALE_NUM_BUFFER: int = 0
-    #: Scale slot extents (agents/CONCEPTS.md): the shuffled-scale load extents,
+    #: Scale slot extents (agents/CONCEPTS.md): the preshuffled-scale load extents,
     #: independent of the payload slot. K counts scale columns, one E8M0 byte per
     #: MX group of 32 payload K. Zero follows the payload slot extent, with K at least
     #: one shuffle unit. A configured K extent must be a power-of-two
     #: multiple of BLOCK_K / 32 that divides total K / 32, so one physical scale load
     #: covers complete payload K steps.
-    #: These fields are ignored for operands whose scales are not shuffled.
+    #: These fields are ignored for operands whose scales are not preshuffled.
     SCALE_SLOT_M: int = 0
     SCALE_SLOT_N: int = 0
     SCALE_SLOT_K: int = 0
@@ -457,11 +457,11 @@ class TuningSpec(NamedTuple):
     #: An M block that holds at most BLOCK_M / 2 rows runs a second tile, BLOCK_M / 2
     #: rows high, from its own config (the half-height tile, agents/CONCEPTS.md).
     HALF_M_TILE: bool = False
-    #: Fused MX output quant: write the output's E8M0 scales in the sorted-shuffled
-    #: layout GEMM2 reads with A_SCALE_SORTED_SHUFFLED, in padded routing order.
+    #: Fused MX output quant: write the output's E8M0 scales in the sorted-preshuffled
+    #: layout GEMM2 reads with A_SCALE_SORTED_PRESHUFFLED, in padded routing order.
     #: The payload stays in sorted, unpadded rows unless
     #: OUT_PAYLOAD_SORTED_PRESHUFFLED is also set.
-    OUT_SCALE_SORTED_SHUFFLED: bool = False
+    OUT_SCALE_SORTED_PRESHUFFLED: bool = False
     #: Write the output payload in the 16x16 B preshuffled order in padded
     #: ``pid_m * BLOCK_M`` block space so gemm2 can read it directly with
     #: ``A_PAYLOAD_SORTED_PRESHUFFLED``.
@@ -471,7 +471,7 @@ class TuningSpec(NamedTuple):
     A_PAYLOAD_SORTED_PRESHUFFLED: bool = False
     #: Tiles assigned to each XCD per remap cycle. Zero remaps the whole grid.
     XCD_CHUNK_SIZE: int = 0
-    #: The half-height tile can inherit the launch's M block for shuffled output scales.
+    #: The half-height tile can inherit the launch's M block for preshuffled output scales.
     #: Zero uses the tile's BLOCK_M.
     OUT_SCALE_BLOCK_M: int = 0
 

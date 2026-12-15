@@ -27,7 +27,7 @@ scale layout can use the payload's MFMA fragment layout in the same pass.
 - `component_slot_extents` gives the non-K and K extents of a full slot, with K
   in storage elements.
 - `component_slot_span` gives the number of payload slots and K steps it covers.
-- `component_slot_lds_view_layout` gives the reinterpretation layout for a shuffled
+- `component_slot_lds_view_layout` gives the reinterpretation layout for a preshuffled
   scale slot staged in LDS.
 - `component_slot_fragment_layout` is the register layout for a full slot.
 - `component_fragment_shape` and `component_fragment_layout` describe one pane's
@@ -40,7 +40,7 @@ position of each unit in its HBM stripe and the scheme's in-unit byte order.
 register load. The LDS layout specifies the destination order independently of
 the HBM layout, including padding for eligible raw payloads.
 
-The raw and preshuffled payload LDS layouts and the unpacked shuffled scale LDS
+The raw and preshuffled payload LDS layouts and the unpacked preshuffled scale LDS
 view use `_slot_offset_bases` to extend their in-unit order across a slot. It
 appends the K-unit bases followed by the non-K stripe bases. The raw payload
 uses its LDS unit geometry for this calculation.
@@ -151,8 +151,8 @@ Both are defined in bytes and converted to storage elements via
 The scale entry in `component_slot_extents` gives `(scale_slot_nonk, scale_slot_k)`.
 The scale entry in `component_block_k_storage` gives
 `scale_block_k_storage = BLOCK_K // 32`. The scale entry in
-`component_hbm_unit_shape` is `(16, 16)` for BM16 shuffled A scales, `(32, 8)`
-for other shuffled scales, and `(1, 1)` for raw scales. The slot span is
+`component_hbm_unit_shape` is `(16, 16)` for BM16 preshuffled A scales, `(32, 8)`
+for other preshuffled scales, and `(1, 1)` for raw scales. The slot span is
 `component_slot_span[component.index()] = (Q, R) = (scale_slot_nonk // slot_nonk, scale_slot_k // scale_block_k_storage)`:
 
 | Representation | Shape | Dtype | Used by |
@@ -168,18 +168,18 @@ for other shuffled scales, and `(1, 1)` for raw scales. The slot span is
 
 1. **Allocation** uses `uint8` and `BLOCK_M/N // scale_slot_nonk` slots per tile.
    Its entry in `component_lds_layout` is a row-major `SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])`.
-   In LDS, consecutive 32-row shuffled stripes sit `32 * scale_slot_k` bytes apart (vs `K`
+   In LDS, consecutive 32-row preshuffled stripes sit `32 * scale_slot_k` bytes apart (vs `K`
    bytes in HBM).
 2. The scale entry in `component_hbm_offset_layout` for a **direct-to-LDS copy** is
    `BlockedLayout(size_per_thread=[1, 4], threads_per_warp=[WARP_SIZE // lanes_k, lanes_k], warps_per_cta=[num_warps, 1], order=[1, 0])`,
-   with `lanes_k = 64` when shuffled (one wave copies `64 * 4 B = 256 B` = one whole K256
+   with `lanes_k = 64` when preshuffled (one wave copies `64 * 4 B = 256 B` = one whole K256
    unit per `buffer_load_dword ... lds`) and `lanes_k = scale_block_k_storage // 4` when raw.
 3. **DS read (`_lds.py::ds_read_component`)**:
    The reader indexes the allocation with
    `buffer_idx * (num_slots // Q) + slot // Q`. Payload and raw scales use
    `Q = R = 1` and load directly into the layout consumed by MFMA.
    - **Raw scale** uses `get_mfma_scale_layout(payload_frag, [slot_nonk, scale_block_k_storage], 32)`.
-   - **Shuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], component_slot_lds_view_layout).load(component_slot_fragment_layout)`.
+   - **Preshuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], component_slot_lds_view_layout).load(component_slot_fragment_layout)`.
      `component_slot_lds_view_layout` is `gl.SharedLinearLayout` with `offset_bases`:
      ```python
      [[16, 0], [0, 4],
@@ -189,7 +189,7 @@ for other shuffled scales, and `(1, 1)` for raw scales. The slot span is
       *[[v, 0] for v in ramp(32, scale_slot_nonk)]]
      ```
      matching the CDNA4 bit table in `SHUFFLE.md` bit-for-bit.
-   - **Shuffled, packed `i32`**: `scale_ptr.reinterpret(int32, [scale_slot_nonk // 32, 8 * scale_slot_k], packed_scale_lds_view_layout).load(packed_scale_layout)`.
+   - **Preshuffled, packed `i32`**: `scale_ptr.reinterpret(int32, [scale_slot_nonk // 32, 8 * scale_slot_k], packed_scale_lds_view_layout).load(packed_scale_layout)`.
      `packed_scale_lds_view_layout` is a plain row-major `i32` `SharedLinearLayout` over
      `packed_scale_shape` (power-of-two `[stripes, dwords]`), reading dwords with zero
      unpacking.
@@ -200,9 +200,9 @@ For a scale placed in registers, `_lds.py::buffer_load_scale` loads directly
 using its entry in `component_hbm_offset_layout`.
 
 - **Raw** uses the scale entry in `component_fragment_layout` (`uint8`).
-- **Shuffled, packed `i32`**: `packed_scale_layout` (`hbm_ptr.to(int32*)` at `offs // 4`,
+- **Preshuffled, packed `i32`**: `packed_scale_layout` (`hbm_ptr.to(int32*)` at `offs // 4`,
   64 contiguous dwords = 256 B per wave load).
-- **Shuffled, unpacked `u8`**: `_layout.py` copies `component_slot_fragment_layout` and hoists
+- **Preshuffled, unpacked `u8`**: `_layout.py` copies `component_slot_fragment_layout` and hoists
   `[16, 0]` and `[0, 4]` (whichever are present in `reg_bases`) to `reg_bases[:2]` so
   intra-dword bytes coalesce into vector loads. Fragments keep the hoisted order
   (`scale_reg_fragment_layout`) through `_scale_fragments` and the register ring
@@ -220,7 +220,7 @@ using its entry in `component_hbm_offset_layout`.
 
 ### Packed `i32` scales and byte selectors (`_packed_scale.py`)
 
-When `scale_is_packed(operand)` holds, shuffled scales remain `i32` dwords from HBM/LDS
+When `scale_is_packed(operand)` holds, preshuffled scales remain `i32` dwords from HBM/LDS
 straight into `gl.amd.cdna4.mfma_scaled_packed`. At BM16, the two byte bases
 for A are `[0, 4]` and `[0, 8]`. With `BLOCK_K=128`, the A dword supplies four
 phases with selectors `[0]`, `[1]`, `[2]`, and `[3]`. With `BLOCK_K=256`, it

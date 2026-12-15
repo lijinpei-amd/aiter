@@ -112,7 +112,7 @@ class _EpilogueOutputs:
     """Where the epilogue stores: the result and, with an MX output quant, its scales.
 
     The pointers are at the first row of the expert, except for sorted-preshuffled
-    payloads and sorted-shuffled scales, which are addressed in the padded block space
+    payloads and sorted-preshuffled scales, which are addressed in the padded block space
     of the launch.
     """
 
@@ -507,7 +507,7 @@ def _epilogue_pane(
         S8_COLS: gl.constexpr = OUT_SLOT_N // MX_GROUP
         SL8: gl.constexpr = layout.result_store_layout(SLOT_M, S8_COLS, 8)
         sv = gl.convert_layout(bs, SL8, assert_trivial=False)
-        if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_SHUFFLED):
+        if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_PRESHUFFLED):
             UNIT: gl.constexpr = scale_shuffle_unit_shape(
                 tuning_cfg.OUT_SCALE_BLOCK_M or BM, 0
             )

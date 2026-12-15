@@ -25,7 +25,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   E8M0 scales fetched by one copy (`SCALE_SLOT_M/N`, `SCALE_SLOT_K`). Each byte scales
   32 payload elements along K at one non-K position. The scale entry in
   `component_block_k_storage` gives `scale_block_k_storage = BLOCK_K / 32` scale
-  columns per step. A shuffled scale slot can cover `Q = scale_slot_nonk / SLOT_{M,N}`
+  columns per step. A preshuffled scale slot can cover `Q = scale_slot_nonk / SLOT_{M,N}`
   payload slots along the non-K axis and `R = scale_slot_k / scale_block_k_storage`
   K-loop steps. `KernelLayout.component_slot_span` records `(Q, R)` per component.
   Payload slots and raw scale slots have span `(1, 1)`. One copy serves all `Q * R`
@@ -33,7 +33,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   * **logical vs storage shape**: logical is `[scale_slot_nonk, scale_slot_k]` (`uint8`);
     the scale entry in `component_storage_shape_slot` is
     `[scale_slot_nonk / U, U * scale_slot_k]`
-    (`U = 32` for shuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
+    (`U = 32` for preshuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
     `LAYOUT.md` for scale shapes/views and `SHUFFLE.md` for the 32x8 byte order.
 * A **pane** is the `SLOT_M x SLOT_N` slice `Pane(m_index, n_index)` (`(mi, ni)`) whose
   accumulator combines A payload slot `mi` and B payload slot `ni` at each K-loop
@@ -76,8 +76,8 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     `OUT_PAYLOAD_SORTED_PRESHUFFLED`): 256 B tiles of 16 non-K rows x 16 B of K,
     matching `shuffle_weight(w, (16, 16))` and kept as-is in LDS under
     the preshuffled unit of `payload_unit_lds_layout` (`SHUFFLE.md`, `LAYOUT.md`).
-  * **CDNA4 MX-scale order** (`B_SCALE_SHUFFLED`, `A_SCALE_SORTED_SHUFFLED`,
-    `OUT_SCALE_SORTED_SHUFFLED`): 256 B tiles of 32 non-K rows x 8 scale columns (K256),
+  * **CDNA4 MX-scale order** (`B_SCALE_PRESHUFFLED`, `A_SCALE_SORTED_PRESHUFFLED`,
+    `OUT_SCALE_SORTED_PRESHUFFLED`): 256 B tiles of 32 non-K rows x 8 scale columns (K256),
     one 32-bit lane dword holding 2 row-halves x 2 K128 steps. BM16 A scales use
     16 rows x 16 scale columns (K512), with four K128 steps of one row in the dword
     (`SHUFFLE.md`, `LAYOUT.md`).
@@ -98,7 +98,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
 * **LDS view**: a `SharedLinearLayout` reinterpreting a flat LDS allocation in fragment
   order on `ds_read`, such as `component_slot_lds_view_layout` or
   `packed_scale_lds_view_layout` (`LAYOUT.md`).
-* **packed scale**: a shuffled scale kept as `int32` dwords (`[nonk // 32, 8 * k]`,
+* **packed scale**: a preshuffled scale kept as `int32` dwords (`[nonk // 32, 8 * k]`,
   `_packed_scale.py`) from HBM/LDS straight into `gl.amd.cdna4.mfma_scaled_packed` using
   byte selectors `scale_packed_sel` when `KernelLayout.scale_is_packed(operand)` holds.
   Unpacked scales are read as `uint8` (`LAYOUT.md`).

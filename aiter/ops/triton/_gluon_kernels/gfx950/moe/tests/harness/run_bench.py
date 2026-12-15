@@ -603,8 +603,8 @@ def flag_text(value):
     tuning = value["effective_tuning"]
     if value["backend"] == "gluon":
         keys = (
-            ("A_SCALE_SORTED_SHUFFLED", "A-scale-shuffle"),
-            ("B_SCALE_SHUFFLED", "B-scale-shuffle"),
+            ("A_SCALE_SORTED_PRESHUFFLED", "A-scale-shuffle"),
+            ("B_SCALE_PRESHUFFLED", "B-scale-shuffle"),
             ("B_PRESHUFFLED", "B-preshuffle"),
         )
         flags = [label for key, label in keys if tuning.get(key)]

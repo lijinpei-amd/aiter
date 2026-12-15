@@ -187,8 +187,8 @@ print("OK_UNDER_O")
     assert "OK_UNDER_O" in proc.stdout
 
 
-def test_shuffled_register_scale_tiles_per_warp_one_no_duplicate_basis():
-    """Unpacked shuffled register scales with tiles_per_warp == 1 keep valid bases and contiguity 1."""
+def test_preshuffled_register_scale_tiles_per_warp_one_no_duplicate_basis():
+    """Unpacked preshuffled register scales with tiles_per_warp == 1 keep valid bases and contiguity 1."""
     cfg = _base_cfg(32, 1024, 2048)
     cfg.update(
         BLOCK_M=32,
@@ -200,9 +200,9 @@ def test_shuffled_register_scale_tiles_per_warp_one_no_duplicate_basis():
         tiles_per_warp=(2, 1),
         B_PRESHUFFLED=True,
         ALLOW_B_VIA_LDS=False,
-        B_SCALE_SHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         ALLOW_B_SCALE_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
     )
     tc = _make_tc(cfg)
     layout = compute_kernel_layout(tc)
@@ -253,7 +253,7 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
     ):
         bad = dict(cfg, **{key: val})
         if key == "SCALE_SLOT_N":
-            bad["B_SCALE_SHUFFLED"] = True
+            bad["B_SCALE_PRESHUFFLED"] = True
         with pytest.raises(AssertionError):
             validate_kernel_config(_make_tc(bad))
 
@@ -295,7 +295,7 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         with pytest.raises(AssertionError, match="GROUP_M"):
             validate(_make_tc(dict(cfg, TILE_SCHED=int(sched), GROUP_M=-1)), 1024, 2048)
 
-    # A_SCALE_SORTED_SHUFFLED with SLOT_M == 16 rejected cleanly.
+    # A_SCALE_SORTED_PRESHUFFLED with SLOT_M == 16 rejected cleanly.
     bad_a_slot = dict(
         cfg,
         BLOCK_M=32,
@@ -303,13 +303,13 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         SCALE_SLOT_M=32,
         warps_per_cta=(1, 4),
         tiles_per_warp=(1, 2),
-        A_SCALE_SORTED_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=True,
         ALLOW_A_SCALE_VIA_LDS=False,
     )
-    with pytest.raises(AssertionError, match="A_SCALE_SORTED_SHUFFLED"):
+    with pytest.raises(AssertionError, match="A_SCALE_SORTED_PRESHUFFLED"):
         validate(_make_tc(bad_a_slot), 1024, 2048)
 
-    # A_SCALE_SORTED_SHUFFLED with BLOCK_K == 128 and tiles_per_warp M == 1 rejected.
+    # A_SCALE_SORTED_PRESHUFFLED with BLOCK_K == 128 and tiles_per_warp M == 1 rejected.
     bad_a_k128 = dict(
         cfg,
         BLOCK_M=64,
@@ -318,12 +318,12 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         VGPR_PREFETCH_K=128,
         warps_per_cta=(2, 2),
         tiles_per_warp=(1, 2),
-        A_SCALE_SORTED_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=True,
     )
-    with pytest.raises(AssertionError, match="A_SCALE_SORTED_SHUFFLED"):
+    with pytest.raises(AssertionError, match="A_SCALE_SORTED_PRESHUFFLED"):
         validate(_make_tc(bad_a_k128), 1024, 2048)
 
-    # SPLIT with B_SCALE_SHUFFLED and SLOT_N == 16 rejected.
+    # SPLIT with B_SCALE_PRESHUFFLED and SLOT_N == 16 rejected.
     bad_split_b = dict(
         cfg,
         BLOCK_M=64,
@@ -333,14 +333,14 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         SCALE_SLOT_N=32,
         warps_per_cta=(4, 1),
         tiles_per_warp=(1, 1),
-        B_SCALE_SHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         B_PRESHUFFLED=False,
         ALLOW_B_VIA_LDS=True,
     )
     with pytest.raises(AssertionError, match="SLOT_N"):
         validate(_make_tc(bad_split_b), 1024, 2048)
 
-    # B_SCALE_SHUFFLED with SLOT_N == 16 is rejected even under INTERLEAVED.
+    # B_SCALE_PRESHUFFLED with SLOT_N == 16 is rejected even under INTERLEAVED.
     with pytest.raises(AssertionError, match="SLOT_N"):
         validate(
             _make_tc(
@@ -426,10 +426,10 @@ def test_validate_split_accepts_even_num_n_slots_and_rejects_single_slot():
         VGPR_PREFETCH_K=256,
         warps_per_cta=(2, 2),
         tiles_per_warp=(2, 2),
-        B_SCALE_SHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         B_PRESHUFFLED=True,
         ALLOW_B_VIA_LDS=False,
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
     )
     for scale_n in (64, 128, 256):
         for oq in (None, DtypeQuant.MXFP8, DtypeQuant.MXFP4):
@@ -478,8 +478,8 @@ def test_validate_resources_checks_padded_lds_against_hardware_cap():
         B_SCALE_NUM_BUFFER=2,
         B_PRESHUFFLED=False,
         ALLOW_B_VIA_LDS=True,
-        A_SCALE_SORTED_SHUFFLED=True,
-        B_SCALE_SHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         ALLOW_A_SCALE_VIA_LDS=True,
         ALLOW_B_SCALE_VIA_LDS=True,
         warps_per_cta=(2, 2),
@@ -553,7 +553,7 @@ def _require_gfx950():
         pytest.skip("Gluon MoE kernels are gfx950 only.")
 
 
-def test_gpu_shuffled_b_scale_in_registers_tiles_per_warp_one():
+def test_gpu_preshuffled_b_scale_in_registers_tiles_per_warp_one():
     """GEMM1 a8w4 block_m=32, SLOT_N=64, tiles=(2,1), B scales in registers matches LDS."""
     _require_gfx950()
     torch.manual_seed(42)
@@ -579,8 +579,8 @@ def test_gpu_shuffled_b_scale_in_registers_tiles_per_warp_one():
         tiles_per_warp=(2, 1),
         B_PRESHUFFLED=True,
         ALLOW_B_VIA_LDS=False,
-        B_SCALE_SHUFFLED=True,
-        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_PRESHUFFLED=True,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         HALF_M_TILE=False,
     )
     lds_cfg = dict(base_cfg, ALLOW_B_SCALE_VIA_LDS=True)
@@ -657,7 +657,7 @@ def test_gpu_4x2_per_op_loop_wait_asyncmark_emits_vmcnt():
         SLOT_N=128,
         WAIT_COMMIT_SCHEME=int(WaitCommitScheme.PER_OP),
         WARP_PIPELINE=int(WarpPipeline.NONE),
-        B_SCALE_SHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
         HALF_M_TILE=False,
     )
     kernel = host.moe_gemm_gluon(
@@ -840,7 +840,7 @@ def test_gpu_n_passes_gt_1_emits_cross_pass_barrier():
     )
     assert cfg_half.get("HALF_M_TILE") is True
     cfg_full = dict(cfg_half, HALF_M_TILE=False)
-    swizzle = "CDNA4_SCALE" if cfg_half.get("B_SCALE_SHUFFLED", False) else None
+    swizzle = "CDNA4_SCALE" if cfg_half.get("B_SCALE_PRESHUFFLED", False) else None
     ws_in = ws_shuf if swizzle else ws
 
     host.moe_gemm_gluon(
@@ -907,8 +907,8 @@ def test_gpu_soff_unroll_and_fused_split_bias_match_reference():
     cfg_base = _base_cfg(route.block_m, N, K, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     cfg_base.update(
         SOFF_UNROLL=False,
-        B_SCALE_SHUFFLED=False,
-        A_SCALE_SORTED_SHUFFLED=False,
+        B_SCALE_PRESHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         HALF_M_TILE=False,
     )
     cfg_soff = dict(cfg_base, SOFF_UNROLL=True)
@@ -1021,11 +1021,11 @@ def test_gpu_split_four_n_slots_matches_interleaved(
         SCALE_SLOT_N=scale_slot_n,
         warps_per_cta=warps,
         tiles_per_warp=(tiles_m, 2),
-        B_SCALE_SHUFFLED=True,
+        B_SCALE_PRESHUFFLED=True,
         B_PRESHUFFLED=True,
         ALLOW_B_VIA_LDS=False,
         ALLOW_B_SCALE_VIA_LDS=b_scale_via_lds,
-        A_SCALE_SORTED_SHUFFLED=False,
+        A_SCALE_SORTED_PRESHUFFLED=False,
         HALF_M_TILE=False,
     )
 
@@ -1082,12 +1082,12 @@ def test_gpu_split_four_n_slots_matches_interleaved(
             SLOT_N=128,
             SCALE_SLOT_N=128,
             OUT_PAYLOAD_SORTED_PRESHUFFLED=True,
-            OUT_SCALE_SORTED_SHUFFLED=True,
+            OUT_SCALE_SORTED_PRESHUFFLED=True,
         )
         cfg_split = dict(
             cfg,
             OUT_PAYLOAD_SORTED_PRESHUFFLED=True,
-            OUT_SCALE_SORTED_SHUFFLED=True,
+            OUT_SCALE_SORTED_PRESHUFFLED=True,
         )
         n_blocks = route.n_blocks(T * topk, route.block_m)
         padded_m = n_blocks * route.block_m
@@ -1121,7 +1121,7 @@ def test_gpu_split_four_n_slots_matches_interleaved(
             y_scales=s_ref,
             config=cfg_ref,
             gate_up_split=True,
-            out_scale_sorted_shuffled=True,
+            out_scale_sorted_preshuffled=True,
             out_payload_sorted_preshuffled=True,
             swizzle_mx_scale="CDNA4_SCALE",
         )
@@ -1145,7 +1145,7 @@ def test_gpu_split_four_n_slots_matches_interleaved(
             y_scales=s_split,
             config=cfg_split,
             gate_up_split=True,
-            out_scale_sorted_shuffled=True,
+            out_scale_sorted_preshuffled=True,
             out_payload_sorted_preshuffled=True,
             swizzle_mx_scale="CDNA4_SCALE",
         )
