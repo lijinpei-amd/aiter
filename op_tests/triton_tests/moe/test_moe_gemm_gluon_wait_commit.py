@@ -12,6 +12,7 @@ import pytest
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _lds
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as buffered
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import CopyUnit
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
@@ -98,8 +99,9 @@ class _ScheduleConfig:
         return self.BLOCK_K // 32
 
     @property
-    def component_hbm_unit_shape(self):
-        return ((1, 1),) * len(COMPONENTS)
+    def component_copy_unit(self):
+        raw = CopyUnit((1, 1), (1, 8), None, 1, (8, ((0, 1), (0, 2), (0, 4))))
+        return (raw,) * len(COMPONENTS)
 
     @property
     def component_block_k_storage(self):

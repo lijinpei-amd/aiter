@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import pytest
+
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     CopyUnit,
     MfmaUnit,
@@ -11,9 +12,17 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     _project_bit_bases,
     _project_bit_shape,
     _tile_bit_bases,
+    compute_kernel_layout,
     hbm_stripe_rows,
     payload_unit_lds_layout,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
+    _payload_k_advance,
+    _scale_k_phase,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._types import COMPONENTS, DtypeQuant
+from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate_kernel_config
+from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
 
 
 def _assert_conserves_bits(unit, elem_bits):
@@ -78,9 +87,12 @@ def test_preshuffled_payload_copy_unit_below_64_bytes_k32():
     assert hbm_stripe_rows(u) == 16
     lds = payload_unit_lds_layout([16, 64], 1, 16, preshuffled=True)
     assert lds is not None
-    # Verify no duplicate bases in projected offset_bases
-    bases = [tuple(b) for b in lds.offset_bases]
-    assert len(bases) == len(set(bases)) == 10
+    tiled = _tile_bit_bases((64, 256), u.lds_storage_shape, u.layout[1])
+    assert _project_bit_bases(tiled, k_dim=0, storage_bits=16) == [
+        [1, 0], [2, 0], [4, 0],
+        [0, 1], [0, 2], [0, 4], [0, 8],
+        [8, 0], [0, 16], [0, 32],
+    ] == lds.offset_bases
 
 
 @pytest.mark.parametrize("elem_bits,storage_bits", [(4, 8), (8, 8), (16, 16)])
@@ -177,3 +189,163 @@ def test_raw_scale_copy_unit_via_lds_and_reg(k_bits, expected_shape):
     assert u_reg.lds_storage_shape is None
     assert u_reg.num_instrs == 1
     assert hbm_stripe_rows(u_reg) == 1
+
+
+def _layout(
+    block_m=64,
+    preshuffled=False,
+    dq_a=DtypeQuant.MXFP4,
+    dq_b=DtypeQuant.MXFP4,
+    via_lds=True,
+    **overrides,
+):
+    instr = (16, 16, 32 if dq_a == DtypeQuant.BF16 else 128)
+    cfg = conf._default_launch_config(
+        block_m, 4096, 7168, dq_a, dq_b, False, False, preshuffled
+    )
+    cfg.update(
+        BLOCK_M=block_m,
+        BLOCK_N=64,
+        SLOT_M=block_m,
+        SLOT_N=64,
+        BLOCK_K=256,
+        VGPR_PREFETCH_K=256,
+        SCALE_SLOT_M=None,
+        SCALE_SLOT_N=None,
+        SCALE_SLOT_K=None,
+        mfma_instr_shape=instr,
+        warps_per_cta=(1, 2),
+        tiles_per_warp=(min(block_m // 16, 2), 2),
+        A_PAYLOAD_SORTED_PRESHUFFLED=preshuffled,
+        B_PRESHUFFLED=preshuffled,
+        A_SCALE_SORTED_PRESHUFFLED=preshuffled,
+        B_SCALE_PRESHUFFLED=preshuffled,
+        ALLOW_A_VIA_LDS=via_lds,
+        ALLOW_B_VIA_LDS=via_lds or not preshuffled,
+        ALLOW_A_SCALE_VIA_LDS=via_lds,
+        ALLOW_B_SCALE_VIA_LDS=via_lds,
+    )
+    cfg.update(overrides)
+    tc = conf._probe_tuning_config(cfg, dq_a, dq_b)
+    validate_kernel_config(tc)
+    return compute_kernel_layout(tc)
+
+
+def test_kernel_layout_exposes_component_units():
+    layout = _layout()
+    assert len(layout.component_copy_unit.value) == len(COMPONENTS)
+    assert len(layout.component_read_unit.value) == len(COMPONENTS)
+    assert len(layout.component_mfma_unit.value) == len(COMPONENTS)
+    assert len(layout.component_slot_lds_read_layout.value) == len(COMPONENTS)
+
+
+@pytest.mark.parametrize("block_m", [16, 32, 64, 128])
+@pytest.mark.parametrize("preshuffled", [False, True])
+@pytest.mark.parametrize("via_lds", [False, True])
+@pytest.mark.parametrize(
+    "dq_a,dq_b",
+    [
+        (DtypeQuant.MXFP4, DtypeQuant.MXFP4),
+        (DtypeQuant.MXFP8, DtypeQuant.MXFP4),
+        (DtypeQuant.MXFP8, DtypeQuant.MXFP8),
+        (DtypeQuant.FP8_E4M3, DtypeQuant.FP8_E4M3),
+        (DtypeQuant.BF16, DtypeQuant.BF16),
+    ],
+)
+def test_component_units_conserve_bits(block_m, preshuffled, via_lds, dq_a, dq_b):
+    layout = _layout(block_m, preshuffled, dq_a, dq_b, via_lds)
+    for comp in range(len(COMPONENTS)):
+        copy = layout.component_copy_unit.value[comp]
+        read = layout.component_read_unit.value[comp]
+        mfma = layout.component_mfma_unit.value[comp]
+        dq = (dq_a, dq_b)[comp // 2]
+        if comp % 2 and dq in (DtypeQuant.BF16, DtypeQuant.FP8_E4M3):
+            assert copy is read is mfma is None
+            continue
+        assert isinstance(copy, CopyUnit)
+        assert isinstance(mfma, MfmaUnit)
+        elem_bits = (
+            8
+            if comp % 2
+            else {
+                DtypeQuant.MXFP4: 4,
+                DtypeQuant.MXFP8: 8,
+                DtypeQuant.FP8_E4M3: 8,
+                DtypeQuant.BF16: 16,
+            }[dq]
+        )
+        _assert_conserves_bits(copy, elem_bits)
+        _assert_conserves_bits(mfma, elem_bits)
+        assert mfma.layout[1] == layout.component_fragment_layout.value[comp]
+        if layout.component_via_lds.value[comp]:
+            assert isinstance(read, ReadUnit)
+            _assert_conserves_bits(read, elem_bits)
+            assert read.layout[1] == layout.component_slot_fragment_layout.value[comp]
+        else:
+            assert read is None
+
+
+@pytest.mark.parametrize(
+    "dtype,instr_k", [(DtypeQuant.MXFP4, 64), (DtypeQuant.BF16, 16)]
+)
+def test_32_wide_mfma_units(dtype, instr_k):
+    layout = _layout(
+        dq_a=dtype,
+        dq_b=dtype,
+        mfma_instr_shape=(32, 32, instr_k),
+        tiles_per_warp=(1, 1),
+    )
+    assert layout.component_mfma_unit.value[0].logical_shape == (32, instr_k)
+    assert layout.component_read_unit.value[0].reg_storage_shape == (32, 256)
+    if dtype == DtypeQuant.MXFP4:
+        assert layout.component_mfma_unit.value[3].logical_shape == (32, 2)
+        assert layout.component_read_unit.value[3].num_instrs == 1
+
+
+def test_raw_register_scale_contiguity():
+    layout = _layout(BLOCK_K=128, VGPR_PREFETCH_K=128, ALLOW_B_SCALE_VIA_LDS=False)
+    unit = layout.component_copy_unit.value[3]
+    assert unit.logical_shape == (16, 4)
+    assert hbm_stripe_rows(unit) == 1
+    assert layout.scale_reg_load_contiguity(1) == 2
+
+
+def test_preshuffled_register_scale_keeps_whole_stripe():
+    layout = _layout(16, preshuffled=True, via_lds=False, tiles_per_warp=(1, 1))
+    unit = layout.component_copy_unit.value[3]
+    assert unit.logical_shape == (32, 8)
+    assert unit.hbm_storage_shape == (1, 2048)
+    assert hbm_stripe_rows(unit) == 32
+    assert (unit.num_instrs, unit.layout[0]) == (4, 8)
+    assert layout.component_storage_shape_slot.value[3] == [2, 256]
+    assert layout.scale_reg_load_contiguity(1) == 1
+
+
+@pytest.mark.parametrize("preshuffled,stripe_rows", [(False, 1), (True, 16)])
+def test_payload_k_advance(preshuffled, stripe_rows):
+    layout = _layout(preshuffled=preshuffled)
+    unit = layout.component_copy_unit.value[2]
+    if not preshuffled:
+        assert unit.logical_shape[0] == 32
+    assert hbm_stripe_rows(unit) == stripe_rows
+    assert _payload_k_advance(layout, 1) == stripe_rows * 128
+
+
+def test_raw_scale_phase_at_k512():
+    layout = _layout(BLOCK_K=512, VGPR_PREFETCH_K=512)
+    unit = layout.component_copy_unit.value[1]
+    assert unit.logical_shape == (16, 16)
+    assert hbm_stripe_rows(unit) == 1
+    # This also checks that the phase helper uses the stripe, even when the
+    # raw scale has the same shape as a BM16 preshuffled A scale.
+    assert _scale_k_phase(layout, 128, 3) == 1
+    assert _scale_k_phase(layout, 512, 3) == 0
+
+
+@pytest.mark.parametrize("block_k,phases", [(128, [0, 1, 2, 3]), (256, [0, 1, 0, 1])])
+def test_bm16_preshuffled_scale_phases(block_k, phases):
+    layout = _layout(16, preshuffled=True, BLOCK_K=block_k, VGPR_PREFETCH_K=block_k)
+    unit = layout.component_copy_unit.value[1]
+    assert unit.logical_shape == (16, 16)
+    assert hbm_stripe_rows(unit) == 16
+    assert [_scale_k_phase(layout, block_k, step) for step in range(4)] == phases

@@ -14,14 +14,17 @@ from types import SimpleNamespace
 import pytest
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe import _mfma
+from aiter.ops.triton._gluon_kernels.gfx950.moe import _layout, _mfma
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as buffered
 from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    compute_kernel_layout,
+    hbm_stripe_rows,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_PAYLOAD,
@@ -34,6 +37,12 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate,
     validate_pipeline,
 )
+
+
+@pytest.fixture
+def packed_scale_support(monkeypatch):
+    # These CPU tests check the packed coordinate mapping. No test launches an MFMA.
+    monkeypatch.setattr(_layout, "HAS_MFMA_SCALED_PACKED", gl.constexpr(True))
 
 
 def _config(dtype=DtypeQuant.MXFP8, fused=True, **overrides):
@@ -134,7 +143,7 @@ def _producer_byte_coordinates(nonk):
 )
 @pytest.mark.parametrize("operand", [0, 1], ids=["A", "B"])
 def test_packed_words_and_selectors_match_producer(
-    block_k, dtype, warps, slot_m, slot_n, operand
+    packed_scale_support, block_k, dtype, warps, slot_m, slot_n, operand
 ):
     tc = _config(
         dtype,
@@ -149,6 +158,16 @@ def test_packed_words_and_selectors_match_producer(
     assert validate(tc, 4096, 7168)
     layout = compute_kernel_layout(tc)
     assert layout.scale_is_packed(operand)
+    comp = 2 * operand + 1
+    read = layout.component_read_unit.value[comp]
+    mfma = layout.component_mfma_unit.value[comp]
+    assert read.logical_shape == (32, 8)
+    assert read.reg_storage_shape == (1, 2048)
+    assert (read.num_instrs, read.layout[0]) == (1, 32)
+    assert mfma.logical_shape == (32, 8)
+    assert mfma.reg_storage_shape == (32, 64)
+    assert (mfma.num_instrs, mfma.layout[0]) == (4, 32)
+    assert mfma.layout[2] == tuple(map(tuple, layout.scale_packed_sel.value[operand]))
     byte_layout = _byte_fragment_layout(
         layout,
         operand,
@@ -162,13 +181,15 @@ def test_packed_words_and_selectors_match_producer(
     producer = _producer_byte_coordinates((slot_m, slot_n)[operand])
     assert word_shape[0] * word_shape[1] * 4 == len(producer)
 
-    # Invert the actual LDS view layout to find each fragment word's physical
+    # Invert the LDS read layout to find each fragment word's physical
     # address. The read views a whole scale slot, which by default is this one
     # fragment, as [stripe, dword]; the fragment is its row-major reshape to the
     # dot's shape.
     view_shape = layout.component_slot_fragment_layout.value[2 * operand + 1].shape
     assert view_shape[0] * view_shape[1] == word_shape[0] * word_shape[1]
-    read_bases = layout.component_slot_lds_view_layout.value[2 * operand + 1].offset_bases
+    read_bases = layout.component_slot_lds_read_layout.value[
+        2 * operand + 1
+    ].offset_bases
     physical_word = {
         tuple(_coordinate(read_bases, offset)): offset
         for offset in range(len(producer) // 4)
@@ -211,7 +232,7 @@ def test_packed_words_and_selectors_match_producer(
 @pytest.mark.parametrize("scale_k", [8, 16, 32])
 @pytest.mark.parametrize("operand", [0, 1], ids=["A", "B"])
 def test_wide_packed_scale_slot_fragment_layout_matches_producer(
-    scale_k, operand
+    packed_scale_support, scale_k, operand
 ):
     tc = _config(
         BLOCK_N=256,
@@ -233,7 +254,9 @@ def test_wide_packed_scale_slot_fragment_layout_matches_producer(
         for half_row in range(2)
     ]
     assert layout.scale_is_packed(operand)
-    word_bases = layout.component_slot_lds_view_layout.value[2 * operand + 1].offset_bases
+    word_bases = layout.component_slot_lds_read_layout.value[
+        2 * operand + 1
+    ].offset_bases
     physical_word = {
         tuple(_coordinate(word_bases, offset)): offset
         for offset in range(len(producer) // 4)
@@ -285,7 +308,9 @@ class _HostView:
     "block_k,dtype", [(128, DtypeQuant.MXFP8), (256, DtypeQuant.MXFP4)]
 )
 @pytest.mark.parametrize("phase", [0, 1])
-def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
+def test_dot_helpers_forward_scale_phase(
+    monkeypatch, packed_scale_support, block_k, dtype, phase
+):
     tc = _HostView(
         _config(
             dtype,
@@ -306,7 +331,7 @@ def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
         return operands["acc"] + 1
 
     monkeypatch.setattr(gl, "static_range", range)
-    monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma)
+    monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma, raising=False)
     monkeypatch.setattr(_mfma, "_dot", _mfma._dot.fn)
     args = (("A", "A-scale"), ("B", "B-scale"), 13, fc, tc, layout)
     assert _mfma._maybe_block_dot.fn((), (), 13, fc, tc, layout, False, phase) == 13
@@ -317,7 +342,9 @@ def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
 
 @pytest.mark.parametrize("block_k", [128, 256, 512])
 @pytest.mark.parametrize("via_lds", [False, True])
-def test_bm16_a_scales_select_k512_bytes(monkeypatch, block_k, via_lds):
+def test_bm16_a_scales_select_k512_bytes(
+    monkeypatch, packed_scale_support, block_k, via_lds
+):
     tc = _config(
         BLOCK_M=16, SLOT_M=16, BLOCK_N=256, SLOT_N=128,
         BLOCK_K=block_k, VGPR_PREFETCH_K=block_k,
@@ -328,8 +355,12 @@ def test_bm16_a_scales_select_k512_bytes(monkeypatch, block_k, via_lds):
     assert validate(tc, 4096, 7168, layout)
     sched = compute_schedule(tc, layout, 7168)
     validate_pipeline(tc, layout, 7168, sched)
-    assert layout.component_hbm_unit_shape.value[1] == (16, 16)
-    assert layout.component_hbm_unit_shape.value[3] == (32, 8)
+    a_copy = layout.component_copy_unit.value[1]
+    b_copy = layout.component_copy_unit.value[3]
+    assert a_copy.logical_shape == (16, 16)
+    assert b_copy.logical_shape == (32, 8)
+    assert hbm_stripe_rows(a_copy) == 16
+    assert hbm_stripe_rows(b_copy) == 32
     assert layout.component_slot_span.value[1] == (1, 512 // block_k)
     assert layout.component_via_lds.value[1] == via_lds
     assert layout.component_fragment_shape.value[1] == [16, 4]
@@ -345,7 +376,7 @@ def test_bm16_a_scales_select_k512_bytes(monkeypatch, block_k, via_lds):
         assert operands["b_scale_sel"] == b_sel
         return operands["acc"]
 
-    monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma)
+    monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma, raising=False)
     fc = _HostView(tc.func_cfg)
     layout_host = _HostView(layout)
     instrs = block_k // 128

@@ -26,7 +26,10 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     pick_warp_pipeline_stage as pick_stage,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    KernelLayout,
+    hbm_stripe_rows,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
 from aiter.ops.triton._gluon_kernels.gfx950.moe._mfma import _maybe_block_dot
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
@@ -267,16 +270,16 @@ def _init_buffers(pc):
 def _payload_k_advance(layout, operand):
     """HBM pointer increment in payload storage elements for one K step."""
     k_storage = maybe_unwrap(layout.component_block_k_storage)[2 * operand]
-    unit_nonk, _ = maybe_unwrap(layout.component_hbm_unit_shape)[2 * operand]
-    return k_storage * unit_nonk
+    copy = maybe_unwrap(layout.component_copy_unit)[2 * operand]
+    return k_storage * hbm_stripe_rows(copy)
 
 
 @gluon.constexpr_function
 def _scale_k_phase(layout, block_k, step):
     """Get the phase before indexing each operand's selector table."""
-    unit_k = maybe_unwrap(layout.component_hbm_unit_shape)[_A_SCALE_INDEX.value][1]
-    if unit_k == 16:
-        return step % max(1, unit_k * MX_GROUP // block_k)
+    copy = maybe_unwrap(layout.component_copy_unit)[_A_SCALE_INDEX.value]
+    if copy is not None and hbm_stripe_rows(copy) == 16 and copy.logical_shape[1] == 16:
+        return step % max(1, copy.logical_shape[1] * MX_GROUP // block_k)
     return step * block_k // 128 % 2
 
 

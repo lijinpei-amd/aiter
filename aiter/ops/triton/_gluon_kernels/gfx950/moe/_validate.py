@@ -22,6 +22,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     compute_kernel_layout,
+    hbm_stripe_rows,
     scale_shuffle_unit_shape,
     scale_slot_extents,
 )
@@ -432,7 +433,9 @@ def validate_layout(tc, layout, N, K):
             block = tc.BLOCK_M.value if idx == 0 else BN
             slot = tc.SLOT_M.value if idx == 0 else tc.SLOT_N.value
             flag = "A_PAYLOAD_SORTED_PRESHUFFLED" if idx == 0 else "B_PRESHUFFLED"
-            unit_nonk, unit_k = layout.component_hbm_unit_shape.value[2 * idx]
+            copy = layout.component_copy_unit.value[2 * idx]
+            unit_nonk = hbm_stripe_rows(copy)
+            unit_k = copy.layout[0] // fc.operand_storage_ty(idx).primitive_bitwidth
             pk = layout.component_block_k_storage.value[2 * idx]
             pk_bytes = pk * fc.operand_storage_ty(idx).primitive_bitwidth // 8
             check(

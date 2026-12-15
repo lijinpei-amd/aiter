@@ -112,8 +112,9 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
     """Split one preshuffled scale load in registers, retaining whole packed words."""
     sk: gl.constexpr = layout.component_slot_extents[2 * operand + 1][1]
     bk: gl.constexpr = layout.component_block_k_storage[2 * operand + 1]
-    unit_nonk: gl.constexpr = layout.component_hbm_unit_shape[2 * operand + 1][0]
-    unit_k: gl.constexpr = layout.component_hbm_unit_shape[2 * operand + 1][1]
+    unit_shape: gl.constexpr = layout.scale_copy_shape(operand)
+    unit_nonk: gl.constexpr = unit_shape[0]
+    unit_k: gl.constexpr = unit_shape[1]
     stage_k: gl.constexpr = max(unit_k, bk)
     q: gl.constexpr = layout.component_slot_span[2 * operand + 1][0]
     r: gl.constexpr = layout.component_slot_span[2 * operand + 1][1]
@@ -290,7 +291,7 @@ class LDSManager:
                 gl.static_assert(self.func_cfg.has_scale(operand))
                 gl.static_assert(not layout.component_via_lds[comp])
             if require_constexpr(
-                is_scale and layout.component_hbm_unit_shape[comp][0] > 1
+                is_scale and layout.component_hbm_stripe_rows(comp) > 1
             ):
                 if require_constexpr(layout.scale_is_packed(operand)):
                     scale = _buffer_load(
@@ -314,13 +315,17 @@ class LDSManager:
         operand: gl.constexpr = component.operand_index
         comp: gl.constexpr = component.index()
         slot_layout: gl.constexpr = layout.component_slot_fragment_layout[comp]
-        view: gl.constexpr = layout.component_slot_lds_view_layout[comp]
+        read_layout: gl.constexpr = layout.component_slot_lds_read_layout[comp]
         slot_ptr = self._slot_ptr(component, buffer_idx, slot)
-        if require_constexpr(view is None):
+        if require_constexpr(read_layout is None):
             fragments = (slot_ptr.load(slot_layout),)
         else:
-            ty: gl.constexpr = gl.int32 if layout.scale_is_packed(operand) else gl.uint8
-            scale = slot_ptr.reinterpret(ty, slot_layout.shape, view).load(slot_layout)
+            ty: gl.constexpr = (
+                gl.int32 if layout.read_storage_bits(comp) == 32 else gl.uint8
+            )
+            scale = slot_ptr.reinterpret(ty, slot_layout.shape, read_layout).load(
+                slot_layout
+            )
             fragments = _scale_fragments(scale, layout, operand)
         return fragments
 
