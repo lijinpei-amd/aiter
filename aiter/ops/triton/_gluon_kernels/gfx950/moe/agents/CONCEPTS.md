@@ -67,29 +67,27 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   `storage_bits` (`8` for FP4-packed `uint8`, FP8 and unpacked `uint8` scales; `16` for
   BF16; `32` for packed `int32` scales). `pack_divisor = storage_bits / elem_bits` is `2`
   for FP4 (`uint8` packs two FP4 elements along K) and `1` otherwise.
-* **instruction units (`CopyUnit`, `ReadUnit`, `MfmaUnit`)**: `(non-K, K)` tiles
-  describing how a slot issues instructions at each stage of a component's dataflow,
-  uniformly across `{preshuffled, raw} x {A, B} x {payload, scale}` and `BLOCK_M` 16..128.
-  Units do not require HBM contiguity and carry no LDS padding. Each unit specifies
-  `logical_shape` (component logical elements in `(non-K, K)` order), endpoint storage
-  shape(s) in bits (`total_bits = logical_nonk * logical_k * elem_bits`), `num_instrs`
-  (wave instructions per unit), and its within-unit `layout`. Tiling a unit above its
-  within-unit layout covers the slot (`LAYOUT.md`):
+* **instruction units (`CopyUnit`, `ReadUnit`, `MfmaUnit`)**: immutable tuples that
+  describe the copy, LDS read and MFMA stages for each component. A unit has a
+  `logical_shape` in `(non-K, K)` element order, storage shapes in `(rows, K_bits)`
+  order, a wave instruction count `num_instrs` and a `layout`. The product of each
+  storage shape equals `logical_nonk * logical_k * elem_bits`.
   * **`CopyUnit`** (HBM -> LDS or HBM -> registers): carries
     `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`.
-    On the LDS path, `CopyUnit`'s `num_instrs` bits and the above-unit slot-tiling bits
-    form the wave-instruction pool mapped onto `warp` and per-warp copy instructions.
-    LDS bank-conflict padding (`interval_padding_pairs`) attaches only when allocating
-    padded LDS (`PaddedSharedLayout`), not to `CopyUnit`.
+    Its `layout` contains the per-lane width in bits and offset bases in logical
+    `(non-K, K_bits)` coordinates. `hbm_stripe_rows` divides the logical row count
+    by the HBM storage row count. On the payload LDS path, its instruction bases
+    and slot-tiling bases map to warps and per-warp copy repetitions.
+    `PaddedSharedLayout` applies bank-conflict padding at LDS allocation.
   * **`ReadUnit`** (LDS -> registers, `via_lds=True` only): carries
-    `(logical_shape, reg_storage_shape, num_instrs, layout)` mapping `logical_shape` to
-    `(num_instrs, reg_storage_shape)` for `ds_read`. Any Gluon `reinterpret` needed when
-    `CopyUnit`'s LDS storage shape or dtype differs from `ReadUnit`'s `reg_storage_shape`
-    is an internal lowering detail in `_lds.py`.
+    `(logical_shape, reg_storage_shape, num_instrs, layout)`. Its `layout` contains
+    the register element width and the slot's register layout. A preshuffled
+    scale read uses `component_slot_lds_read_layout` to reinterpret the allocation
+    before the load.
   * **`MfmaUnit`** (registers -> MFMA): carries
-    `(logical_shape, reg_storage_shape, num_instrs, layout)` (plus per-phase `scale_sel`
-    when packed) mapping `logical_shape` to `(num_instrs, reg_storage_shape)` for
-    `mfma` / `mfma_scaled` / `mfma_scaled_packed`.
+    `(logical_shape, reg_storage_shape, num_instrs, layout)`. Its `layout`
+    contains the register element width, the MFMA fragment layout and the
+    per-phase byte selectors for packed scales.
 * **preshuffle**: an HBM byte order matching CDNA4 MFMA lane layouts without runtime
   permutation (full byte orders and preconditions in `SHUFFLE.md`):
   * **16x16 B payload preshuffle** (`B_PRESHUFFLED`, `A_PAYLOAD_SORTED_PRESHUFFLED`,
@@ -103,8 +101,8 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     (`SHUFFLE.md`, `LAYOUT.md`).
   * **Not a preshuffle**: `WeightGuHbmLayout` (`INTERLEAVED` vs `SPLIT`) packs GEMM1's
     gate/up columns along N rather than shuffling bytes (`SHUFFLE.md`).
-* The **preshuffled payload LDS layout** tiles the unpadded 16-row x 16 B unit
-  from `payload_unit_lds_layout`, mirroring the 16x16 B HBM preshuffle (`LAYOUT.md`).
+* The **preshuffled payload LDS layout** tiles one wave copy at a time with the
+  16-row x 16 B HBM tile order (`LAYOUT.md`).
 * The **raw payload LDS layout** tiles the 32-row x 128 B unit from
   `payload_unit_lds_layout` with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B
   for eligible raw payloads. Other shapes use Triton's

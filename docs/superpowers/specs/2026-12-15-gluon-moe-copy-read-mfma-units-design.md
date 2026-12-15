@@ -83,7 +83,9 @@ Why:
     so `KernelLayout` fields serialize deterministically in `tests/layout_fields.py` and
     mangle cleanly in Triton JIT keys.
   - Read wrapped `KernelLayout` fields with `.value` in `@gluon.constexpr_function` and
-    host code; read directly in `@gluon.jit`.
+    host code. Use constexpr methods to extract the specific values the JIT caller
+    needs from the nested unit tuples. Direct JIT indexing tries to lower the unit
+    as a Triton tuple.
 - **Repository rules**: ASD-STE100 comments/docs (`aiter/ops/triton/README.md`), no `torch`
   import in `_layout.py`, GPU checks run under `locking-gpus/scripts/gpu-lock.sh` with
   `PY=/home/jinpli/workspace/home/jinpli/venv/aiter_py312/bin/python`.
@@ -136,7 +138,7 @@ All unit shapes and within-unit bit bases use canonical `(non-K, K)` axis order:
     canonical logical `(non-K, K_bits)` coordinates across all 8 combinations (where
     `K_bits` spans `[0, logical_shape[1] * elem_bits)`). Unpacked preshuffled scale
     `component_slot_lds_read_layout` tiles and projects `CopyUnit.layout[1]` directly via
-    `_slot_offset_bases` + `project_bit_bases(..., k_dim=1, storage_bits=8)`. Packed `i32`
+    `_tile_bit_bases` and `_project_bit_bases(..., k_dim=1, storage_bits=8)`. Packed `i32`
     `component_slot_lds_read_layout` is flat row-major `i32` over `CopyUnit.lds_storage_shape`
     (`packed_scale_lds_view_layout`). Scale `via_lds=True` `BlockedLayout` derives
     `lanes_k = copy_unit.lds_storage_shape[1] // copy_width_bits` uniformly for both
@@ -183,7 +185,7 @@ Key invariants:
   2. `lane`: `6` bits (`64` lanes = 1 wave instruction)
   3. `instr`: `lg2(num_instrs)` bits (wave instructions within one `CopyUnit`)
 
-  Tiling `CopyUnit` above its within-unit bases (`_slot_offset_bases`) appends K-unit
+  Tiling `CopyUnit` above its within-unit bases (`_tile_bit_bases`) appends K-unit
   bases then non-K stripe bases. The wave-instruction pool is `CopyUnit`'s `instr` bits
   followed by the above-unit tiling bits. `_bases_to_distributed` assigns the lowest
   `lg2(num_warps)` bits of that pool to `warp` and the remaining bits to per-warp
@@ -295,8 +297,9 @@ cleanly:
      (`component_hbm_unit_shape`, `component_copy_unit`, `component_read_unit`,
      `component_mfma_unit`, `component_slot_lds_view_layout`,
      `component_slot_lds_read_layout`) -> **0 remaining functional diffs** across all 222
-     configs; then verify `component_slot_lds_read_layout` equals the old
-     `component_slot_lds_view_layout` on all 222 configs.
+     configs. Compare `component_slot_lds_read_layout` with the baseline
+     `component_slot_lds_view_layout` for the 207 cases that emit a layout.
+     Check that the 15 validation cases produce the same exceptions in both dumps.
    - `T1` symbolic + config + scale_slots tests: all pass.
    - `T2a` runtime `NUM_K` tests: all pass.
    - `T2b` / `T2c` determinism shas: pass.

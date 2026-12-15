@@ -53,7 +53,7 @@
   - `_build_mfma_unit(is_scale, instr, elem_bits, storage_bits, mfma_layout, copy_unit, scale_sel) -> MfmaUnit`
   - `payload_unit_lds_layout(shape, nk_dim, storage_bits, preshuffled)` re-implemented via the bit-space `CopyUnit` builder + `_tile_bit_bases` + `_project_bit_bases` + raw LDS padding `(8192, 256)` bits.
 
-- [ ] **Step 1: Write failing unit tests in `op_tests/triton_tests/moe/test_moe_gemm_gluon_layout_units.py`**
+- [x] **Step 1: Write failing unit tests in `op_tests/triton_tests/moe/test_moe_gemm_gluon_layout_units.py`**
 
 ```python
 import pytest
@@ -190,7 +190,7 @@ def test_raw_scale_copy_unit_via_lds_and_reg(k_bits, expected_shape):
     assert hbm_stripe_rows(u_reg) == 1
 ```
 
-- [ ] **Step 2: Run the new test to verify it fails**
+- [x] **Step 2: Run the new test to verify it fails**
 
 Run:
 ```bash
@@ -202,7 +202,7 @@ PYTHONPATH=/home/jinpli/workspace/home/jinpli/development/aiter_moe \
 ```
 Expected: FAIL (`ImportError: cannot import name 'CopyUnit'`).
 
-- [ ] **Step 3: Implement `CopyUnit`, `ReadUnit`, `MfmaUnit`, bit-space helpers, and bit-space `payload_unit_lds_layout` in `_layout.py`**
+- [x] **Step 3: Implement `CopyUnit`, `ReadUnit`, `MfmaUnit`, bit-space helpers, and bit-space `payload_unit_lds_layout` in `_layout.py`**
 
 In `aiter/ops/triton/_gluon_kernels/gfx950/moe/_layout.py`:
 - Add bit-space constants: `LDS_LANE_BITS = 128`, `LDS_WAVE_PAYLOAD_BITS = 8192`, `LDS_WAVE_SCALE_BITS = 2048`, `LDS_UNIT_K_BITS = 1024`, `LDS_PAD_INTERVAL_BITS = 8192`, `LDS_PAD_BITS = 256`, `PAYLOAD_HBM_TILE_NONK = 16`, `PAYLOAD_HBM_TILE_K_BITS = 128`.
@@ -215,7 +215,7 @@ In `aiter/ops/triton/_gluon_kernels/gfx950/moe/_layout.py`:
   - `via_lds=False`: `unit_nonk = instr[0]` (or `instr[1]` for B, both equal for `16x16`/`32x32`), `unit_k_bits = 8192 // unit_nonk`, `lds_storage_shape = None`, `num_instrs = 1`, `hbm_storage_shape = (unit_nonk // 16, 8192 // (unit_nonk // 16))` if preshuffled else `(unit_nonk, unit_k_bits)`.
 - Re-implement `payload_unit_lds_layout(shape, nk_dim, storage_bits, preshuffled)` by calling `_build_payload_copy_unit` (with `elem_bits = storage_bits`, `raw_unit_eligible = not preshuffled`), tiling via `_tile_bit_bases`, projecting via `_project_bit_bases`, and attaching sentinel padding when preshuffled or `[LDS_PAD_INTERVAL_BITS // storage_bits, LDS_PAD_BITS // storage_bits]` when raw.
 
-- [ ] **Step 4: Run unit tests to verify they pass**
+- [x] **Step 4: Run unit tests to verify they pass**
 
 Run:
 ```bash
@@ -228,7 +228,7 @@ PYTHONPATH=/home/jinpli/workspace/home/jinpli/development/aiter_moe \
 ```
 Expected: PASS (all tests in both files pass).
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add aiter/ops/triton/_gluon_kernels/gfx950/moe/_layout.py op_tests/triton_tests/moe/test_moe_gemm_gluon_layout_units.py
@@ -258,7 +258,7 @@ git commit -m "[Gluon][MoE] Add bit-space CopyUnit, ReadUnit, and MfmaUnit build
   - `hbm_stripe_rows(self, comp) -> int` helper method (or use module-level `hbm_stripe_rows(self.component_copy_unit[comp])`)
   - Removed: `hbm_unit_shape`, `KernelLayout.component_hbm_unit_shape`, `KernelLayout.component_slot_lds_view_layout`.
 
-- [ ] **Step 1: Add failing `KernelLayout` integration & Review Focus tests to `test_moe_gemm_gluon_layout_units.py`**
+- [x] **Step 1: Add failing `KernelLayout` integration & Review Focus tests to `test_moe_gemm_gluon_layout_units.py`**
 
 Add tests pinning every Review Focus item and all 8 combinations across `BM in (16, 32, 64, 128)`:
 ```python
@@ -302,12 +302,12 @@ def test_review_focus_scale_k_phase_raw_bk512_vs_bm16_preshuffled():
     # stepping 4 phases (0, 1, 2, 3) at BLOCK_K=128 and 2 phases (0, 1) at BLOCK_K=256.
 ```
 
-- [ ] **Step 2: Run the new tests to verify they fail**
+- [x] **Step 2: Run the new tests to verify they fail**
 
 Run: same pytest command on `op_tests/triton_tests/moe/test_moe_gemm_gluon_layout_units.py -v`.
 Expected: FAIL (`KernelLayout` still has `component_hbm_unit_shape` and lacks `component_copy_unit`).
 
-- [ ] **Step 3: Refactor `compute_kernel_layout`, `KernelLayout`, `_lds.py`, `_pipeline.py`, `_validate.py`, and existing unit tests**
+- [x] **Step 3: Refactor `compute_kernel_layout`, `KernelLayout`, `_lds.py`, `_pipeline.py`, `_validate.py`, and existing unit tests**
 
 1. In `_layout.py`:
    - Remove `hbm_unit_shape` (and from `__all__`); `scale_slot_extents` calls `scale_shuffle_unit_shape(tc.BLOCK_M.value, operand)` when `preshuffled` else `(1, 1)`.
@@ -337,7 +337,7 @@ Expected: FAIL (`KernelLayout` still has `component_hbm_unit_shape` and lacks `c
    - `test_moe_gemm_gluon_scale_layout.py`: lines 171 & 236 `component_slot_lds_view_layout` -> `component_slot_lds_read_layout`; lines 331–332 assert `layout.component_copy_unit.value[1].logical_shape == (16, 16)` and `layout.component_copy_unit.value[3].logical_shape == (32, 8)` (plus `hbm_stripe_rows` == 16 and 32).
    - `test_moe_gemm_gluon_wait_commit.py`: replace `_FakeLayout.component_hbm_unit_shape` with `component_copy_unit` returning 4 minimal raw `CopyUnit`s (so `hbm_stripe_rows == 1`).
 
-- [ ] **Step 4: Run fast gate (`T0`, `T0b` diff check) and unit tests**
+- [x] **Step 4: Run fast gate (`T0`, `T0b` diff check) and unit tests**
 
 Run:
 ```bash
@@ -358,9 +358,9 @@ bash -c '
     --drop-field component_slot_lds_read_layout
 '
 ```
-Expected: `T0 schedule SAME`, and `layout_ref_diff.py` prints `222 cases, 0 with other differences` (exit 0). Also run a one-liner asserting `component_slot_lds_read_layout` in `after_units` equals `component_slot_lds_view_layout` in `baseline` for every case, and run pytest on `test_moe_gemm_gluon_layout_units.py`, `test_moe_gemm_gluon_byte_unit_lds.py`, `test_moe_gemm_gluon_scale_layout.py`, `test_moe_gemm_gluon_scale_slots.py`, `test_moe_gemm_gluon_config.py`, `test_moe_gemm_gluon_safety.py`, `test_moe_gemm_gluon_wait_commit.py`, `test_moe_gemm_gluon_buffered_schedule.py`.
+Expected: `T0 schedule SAME`, and `layout_ref_diff.py` prints `222 cases, 0 with other differences` (exit 0). Compare `component_slot_lds_read_layout` in `after_units` with `component_slot_lds_view_layout` in `baseline` for the 207 cases that emit a layout. Check the other 15 cases for identical validation errors. Run pytest on `test_moe_gemm_gluon_layout_units.py`, `test_moe_gemm_gluon_byte_unit_lds.py`, `test_moe_gemm_gluon_scale_layout.py`, `test_moe_gemm_gluon_scale_slots.py`, `test_moe_gemm_gluon_config.py`, `test_moe_gemm_gluon_safety.py`, `test_moe_gemm_gluon_wait_commit.py`, `test_moe_gemm_gluon_buffered_schedule.py`.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add aiter/ops/triton/_gluon_kernels/gfx950/moe/{_layout.py,_lds.py,_pipeline.py,_validate.py} \
@@ -379,7 +379,7 @@ git commit -m "[Gluon][MoE] Build component layouts from CopyUnit, ReadUnit, and
 - Consumes: Task 1 and Task 2 commits.
 - Produces: verified zero-diff `T0`, `T0b` (via `layout_ref_diff.py`), `T1`, `T2a`, `T2b`/`T2c`, 20/20 `T2d` assembly hashes, passing GPU unit tests, and clean docs commit.
 
-- [ ] **Step 1: Verify zero stale references**
+- [x] **Step 1: Verify zero stale references**
 
 Run:
 ```bash
@@ -389,7 +389,7 @@ grep -rn "hbm_unit_shape\|component_slot_lds_view_layout" \
 ```
 Expected: no matches (exit 1).
 
-- [ ] **Step 2: Run full codegen & determinism gate (`T1`, `T2a`, `T2b`/`T2c`, and 20-cell `T2d` asm hash)**
+- [x] **Step 2: Run full codegen & determinism gate (`T1`, `T2a`, `T2b`/`T2c`, and 20-cell `T2d` asm hash)**
 
 Run under `gpu-lock.sh`:
 ```bash
@@ -420,6 +420,18 @@ bash -c '
 ```
 Expected: every pytest run passes, `gemm1_check.py` reports `determinism bf16 PASS` and `determinism mxfp4-out PASS`, and `diff -u asm_baseline.txt asm_after_units.txt` exits 0 with empty output (20/20 byte-identical assembly hashes).
 
-- [ ] **Step 3: Sync and commit docs + spec + plan**
+- [x] **Step 3: Sync and commit docs + spec + plan**
 
 Ensure `agents/CONCEPTS.md`, `agents/LAYOUT.md`, and `AGENTS.md` match the final implemented symbol names verbatim, then commit any remaining doc/spec/plan updates cleanly (no `Co-authored-by` AI trailer).
+
+### Verification results
+
+- T0 schedule tables matched. T0b printed `222 cases, 0 with other differences`.
+  The 207 emitted LDS read layouts matched, and the 15 validation diagnostics matched.
+- Task 2 passed 2,520 tests. T1 passed 1,756 tests with 492 deselected by the plan filter.
+  T2a passed all 8 runtime `NUM_K` tests. The remaining Task 3 suites passed 301 tests.
+- T2b matched two tuned builds measured on `fc6867ae49` with the same toolchain.
+  T2c matched the BF16 SHA `59d442f663991659` and MXFP4-out SHA `0cfa77fb04450594`
+  on five runs each.
+- T2d matched all 20 assembly hashes. The unified diff was empty. All three
+  input baseline checksums matched their values at the start of the work.
