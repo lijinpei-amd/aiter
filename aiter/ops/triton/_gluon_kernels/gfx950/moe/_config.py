@@ -165,7 +165,7 @@ class KernelFuncConfig:
 @aggregate
 @strip_annotate
 class KernelTuningConfig:
-    """How the kernel *runs*. Holds the func config so ``KernelLayout(tuning_cfg)``
+    """How the kernel *runs*. Holds the func config so ``compute_kernel_layout``
     can see the operand dtypes (an aggregate may hold another aggregate as a typed
     field). Every derived shape and layout lives in the resulting ``KernelLayout``,
     and so does the resolved LDS/register placement: this config only says whether
@@ -260,7 +260,7 @@ class KernelTuningConfig:
     # Yes/no policy read from the knobs above, and nothing else: no shapes. Which
     # components *actually* go through LDS also depends on whether the tile admits a
     # direct-to-LDS copy, so the final placement is resolved in _layout.py
-    # (``KernelLayout.component_via_lds`` / ``component_in_reg``) from these.
+    # (``KernelLayout.component_via_lds``) from these.
 
     @gluon.constexpr_function
     def allow_component_via_lds(self, component):

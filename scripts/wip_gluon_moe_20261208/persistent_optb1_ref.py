@@ -40,7 +40,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     constexpr_fields,
     require_constexpr,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
 from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _PipelineConst,
@@ -56,7 +56,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _run_buffered_pipeline,
     _step,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -71,6 +71,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate,
+    validate_kernel_config,
     validate_pipeline,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe.moe_gemm import _moe_gemm_tile
@@ -155,8 +156,8 @@ def _build_tile_pc_and_ptrs(
     )
     b_scale_hbm_offs = layout.scale_hbm_offsets(1, b, pid_n, N, K, func_cfg, tuning_cfg)
 
-    a_step: gl.constexpr = layout.payload_hbm_step(0)
-    b_step: gl.constexpr = layout.payload_hbm_step(1)
+    a_step: gl.constexpr = layout.payload_hbm_step[0]
+    b_step: gl.constexpr = layout.payload_hbm_step[1]
     s_step: gl.constexpr = layout.scale_block_k
 
     hbm_ptrs = _PipelinePointers(a.ptr, b_hbm_ptr, a_scale_hbm_ptr, b_scale_hbm_ptr)
@@ -189,13 +190,13 @@ def _load_lds_only_pane(pc, ptrs, ds_read_tile, STEP: gl.constexpr, mi: gl.const
     sched: gl.constexpr = pc.schedule
     pane_index: gl.constexpr = Pane(mi, ni).linear_index(layout.num_m_slots)
     ops: gl.constexpr = sched.issued(STEP, pane_index)
-    if require_constexpr(ops[0] is not None and layout.component_via_lds(A_PAYLOAD)):
+    if require_constexpr(ops[0] is not None and layout.component_via_lds[0]):
         _load_comp(pc, ptrs, (), ds_read_tile, STEP, A_PAYLOAD, ops[0])
-    if require_constexpr(ops[1] is not None and layout.component_via_lds(A_SCALE)):
+    if require_constexpr(ops[1] is not None and layout.component_via_lds[1]):
         _load_comp(pc, ptrs, (), ds_read_tile, STEP, A_SCALE, ops[1])
-    if require_constexpr(ops[2] is not None and layout.component_via_lds(B_PAYLOAD)):
+    if require_constexpr(ops[2] is not None and layout.component_via_lds[2]):
         _load_comp(pc, ptrs, (), ds_read_tile, STEP, B_PAYLOAD, ops[2])
-    if require_constexpr(ops[3] is not None and layout.component_via_lds(B_SCALE)):
+    if require_constexpr(ops[3] is not None and layout.component_via_lds[3]):
         _load_comp(pc, ptrs, (), ds_read_tile, STEP, B_SCALE, ops[3])
     if require_constexpr(
         (
@@ -219,13 +220,13 @@ def _load_reg_only_pane(pc, ptrs, buffers, ds_read_tile, STEP: gl.constexpr, mi:
     pane_index: gl.constexpr = Pane(mi, ni).linear_index(layout.num_m_slots)
     ops: gl.constexpr = sched.issued(STEP, pane_index)
     a, b, a_scale, b_scale = buffers
-    if require_constexpr(ops[0] is not None and layout.component_in_reg(A_PAYLOAD)):
+    if require_constexpr(ops[0] is not None and not layout.component_via_lds[0]):
         a = _load_comp(pc, ptrs, a, ds_read_tile, STEP, A_PAYLOAD, ops[0])
-    if require_constexpr(ops[1] is not None and layout.component_in_reg(A_SCALE)):
+    if require_constexpr(ops[1] is not None and not layout.component_via_lds[1]):
         a_scale = _load_comp(pc, ptrs, a_scale, ds_read_tile, STEP, A_SCALE, ops[1])
-    if require_constexpr(ops[2] is not None and layout.component_in_reg(B_PAYLOAD)):
+    if require_constexpr(ops[2] is not None and not layout.component_via_lds[2]):
         b = _load_comp(pc, ptrs, b, ds_read_tile, STEP, B_PAYLOAD, ops[2])
-    if require_constexpr(ops[3] is not None and layout.component_in_reg(B_SCALE)):
+    if require_constexpr(ops[3] is not None and not layout.component_via_lds[3]):
         b_scale = _load_comp(pc, ptrs, b_scale, ds_read_tile, STEP, B_SCALE, ops[3])
     return a, b, a_scale, b_scale
 
@@ -241,16 +242,24 @@ def _advance_subset(pc, ptrs, STEP: gl.constexpr, VIA_LDS: gl.constexpr):
         ptrs.a_scale_hbm_ptr,
         ptrs.b_scale_hbm_ptr,
     )
-    if require_constexpr(sched.loads(STEP, A_PAYLOAD) and layout.component_via_lds(A_PAYLOAD) == VIA_LDS):
+    if require_constexpr(
+        sched.loads(STEP, A_PAYLOAD) and layout.component_via_lds[0] == VIA_LDS
+    ):
         a += pc.a_step
-    if require_constexpr(sched.loads(STEP, B_PAYLOAD) and layout.component_via_lds(B_PAYLOAD) == VIA_LDS):
+    if require_constexpr(
+        sched.loads(STEP, B_PAYLOAD) and layout.component_via_lds[2] == VIA_LDS
+    ):
         b += pc.b_step
     if require_constexpr(
-        sched.active(STEP, A_SCALE) and sched.loads(STEP, A_SCALE) and layout.component_via_lds(A_SCALE) == VIA_LDS
+        sched.active(STEP, A_SCALE)
+        and sched.loads(STEP, A_SCALE)
+        and layout.component_via_lds[1] == VIA_LDS
     ):
         a_scale += sched.steps_per_buffer(A_SCALE) * pc.s_step * pc.a_scale_stride_k
     if require_constexpr(
-        sched.active(STEP, B_SCALE) and sched.loads(STEP, B_SCALE) and layout.component_via_lds(B_SCALE) == VIA_LDS
+        sched.active(STEP, B_SCALE)
+        and sched.loads(STEP, B_SCALE)
+        and layout.component_via_lds[3] == VIA_LDS
     ):
         b_scale += sched.steps_per_buffer(B_SCALE) * pc.s_step * pc.b_scale_stride_k
     return _PipelinePointers(a, b, a_scale, b_scale)
@@ -518,7 +527,7 @@ def _moe_gemm_persistent_body(
             _moe_gemm_tile(
                 a, b, res, rt, bias_hbm_ptr, stride_bias_e, x_static_scale_hbm_ptr,
                 pid_m, pid_n, expt_id, block_id, M_e, start_m,
-                func_cfg, tuning_cfg, layout, N, K, NUM_K,
+                func_cfg, tuning_cfg, N, K, NUM_K,
             )
             first = False
             tile_id += CUS_PER_XCD
@@ -548,7 +557,7 @@ def _moe_gemm_persistent_body(
             _moe_gemm_tile(
                 a, b, res, rt, bias_hbm_ptr, stride_bias_e, x_static_scale_hbm_ptr,
                 pid_m, pid_n, expt_id, block_id, M_e, start_m,
-                func_cfg, tuning_cfg, layout, N, K, NUM_K,
+                func_cfg, tuning_cfg, N, K, NUM_K,
             )
             first = False
             tile_id += 1
@@ -571,7 +580,7 @@ def _moe_gemm_persistent_body(
             _moe_gemm_tile(
                 a, b, res, rt, bias_hbm_ptr, stride_bias_e, x_static_scale_hbm_ptr,
                 pid_m, pid_n, expt_id, block_id, M_e, start_m,
-                func_cfg, tuning_cfg, layout, N, K, NUM_K,
+                func_cfg, tuning_cfg, N, K, NUM_K,
             )
             first = False
             local_idx = gl.atomic_add(cnt_ptr, 1, sem="relaxed")
@@ -585,7 +594,7 @@ def _moe_gemm_persistent_body(
     # -------------------------------------------------------------------------
     elif require_constexpr(PERSIST_MODE == 4):
         gl.static_assert(validate(tuning_cfg, N, K, layout))
-        schedule = Schedule(tuning_cfg, layout, K)
+        schedule = compute_schedule(tuning_cfg, layout, K)
         gl.static_assert(validate_pipeline(tuning_cfg, layout, K, schedule))
 
         tile_id = xcd_start + cu_in_xcd
@@ -656,7 +665,7 @@ def _moe_gemm_persistent_body(
     # -------------------------------------------------------------------------
     elif require_constexpr(PERSIST_MODE == 5):
         gl.static_assert(validate(tuning_cfg, N, K, layout))
-        schedule = Schedule(tuning_cfg, layout, K)
+        schedule = compute_schedule(tuning_cfg, layout, K)
         gl.static_assert(validate_pipeline(tuning_cfg, layout, K, schedule))
 
         tile_id = xcd_start + cu_in_xcd
@@ -760,7 +769,8 @@ def _make_persistent_kernel(name: str):
         gl.static_assert(entry_name != "")
         func_cfg = KernelFuncConfig(*constexpr_fields(CFG_FUNC))
         tuning_cfg = KernelTuningConfig(func_cfg, *constexpr_fields(CFG_TUNING))
-        layout = KernelLayout(tuning_cfg)
+        gl.static_assert(validate_kernel_config(tuning_cfg))
+        layout = compute_kernel_layout(tuning_cfg)
         _moe_gemm_persistent_body(
             QuantTokenTensor(
                 a_ptr, a_scale_ptr, a_stride_m, a_scale_stride_m, A_SCALE_STRIDE_K

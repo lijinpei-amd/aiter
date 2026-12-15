@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant, TileSched
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
@@ -64,7 +64,7 @@ def test_small_block_m_mxfp8_mxfp4_gemm1_reads_b_from_registers(block_m, N, K):
     assert {name: config[name] for name in expected} == expected
     tuning = conf._probe_tuning_config(config, DtypeQuant.MXFP8, DtypeQuant.MXFP4)
     assert conf._cval(validate(tuning, N, K))
-    layout = KernelLayout(tuning)
+    layout = compute_kernel_layout(tuning)
     assert conf._cval(conf._validate_selected_pipeline(tuning, layout, K))
     # Two N slots, so a gate/up-split caller can run it too.
     assert config["BLOCK_N"] // config["SLOT_N"] == 2

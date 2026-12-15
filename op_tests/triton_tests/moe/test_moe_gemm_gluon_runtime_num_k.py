@@ -8,8 +8,8 @@ import os
 import pytest
 import torch
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -54,8 +54,8 @@ def test_same_compiled_entry_honors_runtime_num_k(gated, depth, dtype, monkeypat
     )
     assert case.route.block_m == config["BLOCK_M"]
     tc = conf._probe_tuning_config(config, quant, quant)
-    layout = KernelLayout(tc)
-    schedule = Schedule(tc, layout, case.k)
+    layout = compute_kernel_layout(tc)
+    schedule = compute_schedule(tc, layout, case.k)
     full_num_k = case.k // config["BLOCK_K"]
     minimum = sum(
         conf._cval(value)

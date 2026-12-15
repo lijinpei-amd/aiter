@@ -26,7 +26,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_SCALE,
     B_PAYLOAD,
     B_SCALE,
-    Component,
 )
 
 __all__ = ["LDSManager"]
@@ -111,13 +110,15 @@ def _buffer_load(
 @gluon.jit
 def _scale_fragments(scale, layout, operand: gl.constexpr):
     """Split one shuffled scale load in registers, retaining whole packed words."""
-    sk: gl.constexpr = layout.scale_slot_k(operand)
+    sk: gl.constexpr = layout.scale_slot_k[operand]
     bk: gl.constexpr = layout.scale_block_k
     # A step's whole units, 8 scale columns (K256) each.
     stage_k: gl.constexpr = max(8, bk)
     q: gl.constexpr = layout.scale_slot_span[operand][0]
     r: gl.constexpr = layout.scale_slot_span[operand][1]
-    packed: gl.constexpr = layout.scale_packed_ok(operand)
+    packed: gl.constexpr = layout.scale_packed_ok[operand]
+    slot_nonk: gl.constexpr = layout.accumulator_fragment_shape_pane[operand]
+    fragment_shape: gl.constexpr = layout.scale_fragment_shape_slot[operand]
     fragments = ()
     for n in gl.static_range(q):
         for k in gl.static_range(r):
@@ -127,24 +128,22 @@ def _scale_fragments(scale, layout, operand: gl.constexpr):
                 # steps, so the slice never unpacks a dword or moves it across lanes;
                 # the reshape to the dot's shape moves nothing.
                 if require_constexpr(q == 1 and sk == stage_k):
-                    fragment = gl.reshape(
-                        scale, layout.fragment_shape_slot(operand, True)
-                    )
+                    fragment = gl.reshape(scale, fragment_shape)
                 else:
                     words = gl.amd.slice(
                         scale,
-                        [layout.slot_nonk(operand) // 32, 32 * stage_k // 4],
-                        [n * layout.slot_nonk(operand) // 32, k * bk // 8 * 64],
+                        [slot_nonk // 32, 32 * stage_k // 4],
+                        [n * slot_nonk // 32, k * bk // 8 * 64],
                     )
                     fragment = gl.convert_layout(
-                        gl.reshape(words, layout.fragment_shape_slot(operand, True)),
-                        layout.fragment_layout(operand, True),
+                        gl.reshape(words, fragment_shape),
+                        layout.scale_fragment_layout_slot[operand],
                     )
             else:
                 fragment = gl.amd.slice(
                     scale,
-                    layout.fragment_shape_slot(operand, True),
-                    [n * layout.slot_nonk(operand), k * bk],
+                    fragment_shape,
+                    [n * slot_nonk, k * bk],
                 )
             fragments += (fragment,)
     return fragments
@@ -156,14 +155,18 @@ def _alloc_comp(func_cfg, layout, component):
     is_scale: gl.constexpr = component.is_scale
     if require_constexpr(
         (not is_scale or func_cfg.has_scale(op))
-        and layout.component_via_lds(component)
+        and layout.component_via_lds[component.index()]
     ):
         ty: gl.constexpr = gl.uint8 if is_scale else func_cfg.operand_storage_ty(op)
-        lds_ptr = gl.allocate_shared_memory(
-            ty,
-            layout.shape_tile(op, is_scale),
-            layout=layout.lds_layout(op, is_scale),
+        shape: gl.constexpr = (
+            layout.scale_shape_tile[op]
+            if is_scale
+            else layout.payload_storage_shape_tile[op]
         )
+        shared_layout: gl.constexpr = (
+            layout.scale_lds_layout if is_scale else layout.payload_lds_layout[op]
+        )
+        lds_ptr = gl.allocate_shared_memory(ty, shape, layout=shared_layout)
     else:
         lds_ptr: gl.constexpr = None
     return lds_ptr
@@ -260,7 +263,7 @@ class LDSManager:
             else:
                 lds_ptr = self.b_payload_lds_ptr
             _buffer_load_to_lds(
-                lds_ptr.index(BUFFER_LOAD_IDX * layout.num_slots(operand) + slot),
+                lds_ptr.index(BUFFER_LOAD_IDX * layout.num_slots[operand] + slot),
                 hbm_ptr,
                 hbm_offs,
                 cache,
@@ -293,7 +296,7 @@ class LDSManager:
         if require_constexpr(VIA_LDS):
             if require_constexpr(
                 self.func_cfg.has_scale(operand)
-                and layout.component_via_lds(Component(operand, True))
+                and layout.component_via_lds[2 * operand + 1]
                 and slot % q == 0
             ):
                 if require_constexpr(operand == 0):
@@ -302,7 +305,7 @@ class LDSManager:
                     lds_ptr = self.b_scale_lds_ptr
                 _buffer_load_to_lds(
                     lds_ptr.index(
-                        BUFFER_LOAD_IDX * (layout.num_slots(operand) // q) + slot // q
+                        BUFFER_LOAD_IDX * (layout.num_slots[operand] // q) + slot // q
                     ),
                     hbm_ptr,
                     hbm_offs,
@@ -311,9 +314,9 @@ class LDSManager:
                 )
         else:
             gl.static_assert(self.func_cfg.has_scale(operand))
-            gl.static_assert(layout.component_in_reg(Component(operand, True)))
+            gl.static_assert(not layout.component_via_lds[2 * operand + 1])
             if require_constexpr(cfg.preshuffled(operand, True)):
-                if require_constexpr(layout.scale_packed_ok(operand)):
+                if require_constexpr(layout.scale_packed_ok[operand]):
                     scale = _buffer_load(
                         hbm_ptr.to(gl.pointer_type(gl.int32)), hbm_offs // 4, cache, SOFF
                     )
@@ -338,18 +341,20 @@ class LDSManager:
         if require_constexpr(cfg.preshuffled(operand, True)):
             q: gl.constexpr = layout.scale_slot_span[operand][0]
             scale_ptr = lds_ptr.index(
-                SCALE_READ_IDX * (layout.num_slots(operand) // q) + slot // q
+                SCALE_READ_IDX * (layout.num_slots[operand] // q) + slot // q
             )
+            ty: gl.constexpr = gl.int32 if layout.scale_packed_ok[operand] else gl.uint8
+            slot_layout: gl.constexpr = layout.scale_slot_fragment_layout[operand]
             scale = scale_ptr.reinterpret(
-                layout.scale_fragment_dtype(operand),
-                layout.scale_slot_shape_fragment(operand),
-                layout.scale_slot_lds_view_layout(operand),
-            ).load(layout.scale_slot_fragment_layout(operand))
+                ty,
+                slot_layout.shape,
+                layout.scale_slot_lds_view_layout[operand],
+            ).load(slot_layout)
             fragments = _scale_fragments(scale, layout, operand)
         else:
             fragments = (
-                lds_ptr.index(SCALE_READ_IDX * layout.num_slots(operand) + slot).load(
-                    layout.fragment_layout(operand, True)
+                lds_ptr.index(SCALE_READ_IDX * layout.num_slots[operand] + slot).load(
+                    layout.scale_fragment_layout_slot[operand]
                 ),
             )
         return fragments
@@ -374,6 +379,6 @@ class LDSManager:
             lds_ptr = self.a_payload_lds_ptr
         else:
             lds_ptr = self.b_payload_lds_ptr
-        return lds_ptr.index(PAYLOAD_READ_IDX * layout.num_slots(operand) + slot).load(
-            layout.fragment_layout(operand, False)
+        return lds_ptr.index(PAYLOAD_READ_IDX * layout.num_slots[operand] + slot).load(
+            layout.payload_fragment_layout[operand]
         )

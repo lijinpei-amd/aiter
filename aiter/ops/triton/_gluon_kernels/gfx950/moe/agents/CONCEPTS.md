@@ -13,7 +13,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     full-tile CTAs loop over `half_BLOCK_N / BLOCK_N` N passes.
 * **slot**: an operand's share of the tile along its non-K axis: `SLOT_M` rows of A
   (`NUM_M_SLOTS = BLOCK_M / SLOT_M`, indexed by `mi`) or `SLOT_N` columns of B
-  (`NUM_N_SLOTS = BLOCK_N / SLOT_N`, indexed by `ni`; `KernelLayout.num_slots(operand)`).
+  (`NUM_N_SLOTS = BLOCK_N / SLOT_N`, indexed by `ni`; `layout.num_slots[operand]`).
   Copies and DS reads are tracked per `CompSlot(component, index)`
   (`Schedule.buffer_load_pane`, `Schedule.ds_read_pane`, and inverses
   `buffer_load_slots` / `ds_read_slot`).

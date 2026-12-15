@@ -32,12 +32,6 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap  # noqa: E402
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (  # noqa: E402
-    KernelLayout,
-)
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import (  # noqa: E402
-    Schedule,
-)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (  # noqa: E402
     COMPONENTS,
     CompSlot,
@@ -46,8 +40,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (  # noqa: E402
     WaitCommitScheme,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (  # noqa: E402
-    validate,
-    validate_pipeline,
+    compute_layout_and_schedule,
 )
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf  # noqa: E402
 
@@ -178,10 +171,7 @@ def _steps(schedule):
 def dump_case(name, cfg, dq_a, dq_b, K, out):
     try:
         tc = conf._probe_tuning_config(cfg, dq_a, dq_b)
-        layout = KernelLayout(tc)
-        validate(tc, N_DEFAULT, K, layout)
-        schedule = Schedule(tc, layout, K)
-        validate_pipeline(tc, layout, K, schedule)
+        layout, schedule = compute_layout_and_schedule(tc.func_cfg, tc, K, N=N_DEFAULT)
     except Exception as exc:  # a rejected config is itself a stable, diffable fact
         out(f"== {name}: REJECTED {type(exc).__name__}: {str(exc).splitlines()[0][:120]}")
         return
@@ -189,20 +179,24 @@ def dump_case(name, cfg, dq_a, dq_b, K, out):
     nm, nn = maybe_unwrap(layout.num_m_slots), maybe_unwrap(layout.num_n_slots)
     panes = nm * nn
     present = [c for c in COMPONENTS if schedule.component_present(c)]
+    via_lds = layout.component_via_lds.value
     async_period = math.lcm(
-        *(schedule.steps_per_buffer(c) for c in present if layout.component_via_lds(c))
+        *(schedule.steps_per_buffer(c) for c in present if via_lds[c.index()])
     )
+    has_reg = any(not via_lds[c.index()] for c in present)
 
     out(f"== {name}")
     out(f"  geom NM={nm} NN={nn} slots={panes} mk=1 "
         f"num_k={maybe_unwrap(schedule.num_k)} scheme={int(tc.WAIT_COMMIT_SCHEME)}")
-    out(f"  sizing depth={maybe_unwrap(schedule.depth)} "
+    out(
+        f"  sizing depth={maybe_unwrap(schedule.depth)} "
         f"unroll={maybe_unwrap(schedule.unroll)} "
         f"peeled={maybe_unwrap(schedule.peeled)} "
         f"ring={maybe_unwrap(schedule.buffer_period)} "
         f"regperiod={maybe_unwrap(schedule.reg_buffer_period)} "
         f"async={async_period} "
-        f"hasreg={any(schedule.component_present(c) and layout.component_in_reg(c) for c in COMPONENTS)}")
+        f"hasreg={has_reg}"
+    )
     out(f"  regions static_remainder={maybe_unwrap(schedule.static_remainder)} "
         f"static_drain={maybe_unwrap(schedule.static_drain)} "
         f"epilogue_groups={maybe_unwrap(schedule.epilogue_groups)} "
@@ -220,12 +214,14 @@ def dump_case(name, cfg, dq_a, dq_b, K, out):
         num_slots = nm if op == 0 else nn
         D, R = schedule.num_buffers(c), schedule.steps_per_buffer(c)
         F = schedule.load_to_mfma_distance(c)
-        out(f"  {CNAME[c]} D={D} R={R} L={(D - 1) * R + 1} F={F} "
-            f"via_lds={bool(layout.component_via_lds(c))} pphase={-F % R} "
-            f"nonk_ratio={layout.scale_slot_nonk(op) // layout.slot_nonk(op)} "
+        out(
+            f"  {CNAME[c]} D={D} R={R} L={(D - 1) * R + 1} F={F} "
+            f"via_lds={via_lds[c.index()]} pphase={-F % R} "
+            f"nonk_ratio={layout.scale_slot_span.value[op][0]} "
             f"buffer_load_slots={tuple(schedule.buffer_load_pane(CompSlot(c, t)) for t in range(num_slots))} "
             f"ds_read_slots={tuple(schedule.ds_read_pane(CompSlot(c, t)) for t in range(num_slots))} "
-            f"ds_read_in_mfma={tuple(schedule.ds_read_in_mfma(CompSlot(c, t)) for t in range(num_slots))}")
+            f"ds_read_in_mfma={tuple(schedule.ds_read_in_mfma(CompSlot(c, t)) for t in range(num_slots))}"
+        )
 
     # ownership and DS reads, per pane
     for ni in range(nn):

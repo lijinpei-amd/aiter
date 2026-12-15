@@ -8,8 +8,8 @@ import math
 import pytest
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import Component, DtypeQuant
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
@@ -54,21 +54,21 @@ def test_scale_slots_only_change_the_shuffled_operand(shuffled):
         SCALE_SLOT_N=128,
         SCALE_SLOT_K=16,
     )
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     for operand in range(2):
-        assert layout.scale_slot_nonk(operand) == (
+        assert layout.scale_slot_nonk.value[operand] == (
             128 if shuffled[operand] else 64
         )
-        assert layout.scale_slot_k(operand) == (16 if shuffled[operand] else 4)
+        assert layout.scale_slot_k.value[operand] == (16 if shuffled[operand] else 4)
     assert validate(tc, 4096, 7168)
 
 
 @pytest.mark.parametrize("block_k", [128, 256, 512])
 def test_shuffled_scale_k_defaults_to_at_least_k256(block_k):
     tc = _config(BLOCK_K=block_k, VGPR_PREFETCH_K=block_k)
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     expected = max(8, block_k // 32)
-    assert layout.scale_slot_k(0) == layout.scale_slot_k(1) == expected
+    assert layout.scale_slot_k.value[0] == layout.scale_slot_k.value[1] == expected
 
 
 def test_invalid_unused_scale_slots_are_ignored():
@@ -80,9 +80,9 @@ def test_invalid_unused_scale_slots_are_ignored():
         SCALE_SLOT_K=1,
     )
     assert validate(tc, 4096, 7168)
-    layout = KernelLayout(tc)
-    assert layout.scale_slot_nonk(0) == layout.scale_slot_nonk(1) == 64
-    assert layout.scale_slot_k(0) == layout.scale_slot_k(1) == 4
+    layout = compute_kernel_layout(tc)
+    assert layout.scale_slot_nonk.value[0] == layout.scale_slot_nonk.value[1] == 64
+    assert layout.scale_slot_k.value[0] == layout.scale_slot_k.value[1] == 4
 
 
 @pytest.mark.parametrize(
@@ -156,13 +156,13 @@ def test_scale_k_step_ratio_sets_buffer_span_and_unroll(
         ALLOW_A_SCALE_VIA_LDS=not register_scales,
         ALLOW_B_SCALE_VIA_LDS=not register_scales,
     )
-    layout = KernelLayout(tc)
-    schedule = Schedule(tc, layout, block_k)
+    layout = compute_kernel_layout(tc)
+    schedule = compute_schedule(tc, layout, block_k)
     r = scale_k // (block_k // 32)
     for operand, depth in enumerate((2, 3)):
         live_span = (depth - 1) * r + 1
         distance = live_span - 1 if register_scales else live_span
         assert schedule.load_to_mfma_distance(Component(operand, True)) == distance
-        assert layout.scale_slot_k(operand) == scale_k
+        assert layout.scale_slot_k.value[operand] == scale_k
     period = math.lcm(3, 2 * r, 3 * r)
     assert maybe_unwrap(schedule.unroll) == period

@@ -21,8 +21,8 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelTuningConfig,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_PAYLOAD,
     COMPONENTS,
@@ -107,7 +107,7 @@ def _byte_fragment_layout(layout, operand, shape):
     oracle the i32 layouts are checked against.
     """
     return gl.amd.cdna4.get_mfma_scale_layout(
-        layout.fragment_layout(operand, False), shape, 32
+        layout.payload_fragment_layout.value[operand], shape, 32
     )
 
 
@@ -150,15 +150,18 @@ def test_packed_words_and_selectors_match_producer(
         warps_per_cta=warps,
     )
     assert validate(tc, 4096, 7168)
-    layout = KernelLayout(tc)
-    assert layout.scale_packed_ok(operand)
+    layout = compute_kernel_layout(tc)
+    assert layout.scale_packed_ok.value[operand]
     byte_layout = _byte_fragment_layout(
         layout,
         operand,
-        [layout.slot_nonk(operand), maybe_unwrap(layout.scale_block_k)],
+        [
+            layout.accumulator_fragment_shape_pane.value[operand],
+            maybe_unwrap(layout.scale_block_k),
+        ],
     )
-    word_layout = layout.fragment_layout(operand, True)
-    word_shape = layout.fragment_shape_slot(operand, True)
+    word_layout = layout.scale_fragment_layout_slot.value[operand]
+    word_shape = layout.scale_fragment_shape_slot.value[operand]
     producer = _producer_byte_coordinates((slot_m, slot_n)[operand])
     assert word_shape[0] * word_shape[1] * 4 == len(producer)
 
@@ -166,16 +169,16 @@ def test_packed_words_and_selectors_match_producer(
     # address. The read views a whole scale slot, which by default is this one
     # fragment, as [stripe, dword]; the fragment is its row-major reshape to the
     # dot's shape.
-    view_shape = layout.scale_slot_shape_fragment(operand)
+    view_shape = layout.scale_slot_fragment_layout.value[operand].shape
     assert view_shape[0] * view_shape[1] == word_shape[0] * word_shape[1]
-    read_bases = layout.scale_slot_lds_view_layout(operand).offset_bases
+    read_bases = layout.scale_slot_lds_view_layout.value[operand].offset_bases
     physical_word = {
         tuple(_coordinate(read_bases, offset)): offset
         for offset in range(len(producer) // 4)
     }
     assert len(physical_word) == len(producer) // 4
     for phase in (0, 1):
-        selectors = layout.scale_packed_sel(operand, phase)
+        selectors = layout.scale_packed_sel.value[operand][phase]
         # Retain the K256 contract, including its nontrivial byte order.
         assert selectors == (
             [0, 2, 1, 3] if block_k == 256 else [2 * phase, 2 * phase + 1]
@@ -221,8 +224,8 @@ def test_wide_packed_scale_slot_fragment_layout_matches_producer(
         SCALE_SLOT_N=256,
         SCALE_SLOT_K=scale_k,
     )
-    layout = KernelLayout(tc)
-    nonk = layout.scale_slot_nonk(operand)
+    layout = compute_kernel_layout(tc)
+    nonk = layout.scale_slot_nonk.value[operand]
     producer = [
         (stripe * 32 + row + half_row * 16, ku * 8 + group + half_k * 4)
         for stripe in range(nonk // 32)
@@ -232,15 +235,15 @@ def test_wide_packed_scale_slot_fragment_layout_matches_producer(
         for half_k in range(2)
         for half_row in range(2)
     ]
-    assert layout.scale_packed_ok(operand)
-    word_bases = layout.scale_slot_lds_view_layout(operand).offset_bases
+    assert layout.scale_packed_ok.value[operand]
+    word_bases = layout.scale_slot_lds_view_layout.value[operand].offset_bases
     physical_word = {
         tuple(_coordinate(word_bases, offset)): offset
         for offset in range(len(producer) // 4)
     }
     assert len(physical_word) == len(producer) // 4
     byte_layout = _byte_fragment_layout(layout, operand, [nonk, scale_k])
-    word_layout = layout.scale_slot_fragment_layout(operand)
+    word_layout = layout.scale_slot_fragment_layout.value[operand]
     registers = [list(basis) for basis in byte_layout.reg_bases]
     nonk_bit, k_bit = registers.index([16, 0]), registers.index([0, 4])
     retained = [bit for bit in range(len(registers)) if bit not in (nonk_bit, k_bit)]
@@ -293,7 +296,7 @@ def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
             VGPR_PREFETCH_K=block_k,
         )
     )
-    layout = _HostView(KernelLayout(tc.config))
+    layout = _HostView(compute_kernel_layout(tc.config))
     fc = _HostView(tc.func_cfg)
     calls = []
 
@@ -361,7 +364,7 @@ class _CopyRecorder:
         }
         self.rs = {
             component: (
-                layout.scale_slot_k(component.operand_index.value)
+                maybe_unwrap(layout.scale_slot_k)[component.operand_index.value]
                 // maybe_unwrap(layout.scale_block_k)
                 if component.is_scale.value
                 else 1
@@ -481,7 +484,7 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
         s_step=4,
         a_scale_stride_k=32,
         b_scale_stride_k=32,
-        schedule=_HostView(Schedule(tc.config, layout.config, stages * 128, 0)),
+        schedule=_HostView(compute_schedule(tc.config, layout.config, stages * 128, 0)),
     )
 
     def check_assumption(condition, message=""):
@@ -559,8 +562,8 @@ def test_pipeline_phases_and_packed_scale_addresses(
             ALLOW_B_SCALE_VIA_LDS=not registers,
         )
     )
-    layout = _HostView(KernelLayout(tc.config))
-    sizing = Schedule(tc.config, layout.config, 128)
+    layout = _HostView(compute_kernel_layout(tc.config))
+    sizing = compute_schedule(tc.config, layout.config, 128)
     minimum_tiles = (
         maybe_unwrap(sizing.depth)
         + maybe_unwrap(sizing.peeled)
@@ -604,10 +607,10 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         B_SCALE_SHUFFLED=True,
     )
     assert validate(tc_warp16, 4096, 7168)
-    layout = KernelLayout(tc_warp16)
-    assert not layout.scale_packed_ok(1)
-    frag = layout.scale_slot_fragment_layout(1)
-    hbm = layout.hbm_offset_layout(1, True)
+    layout = compute_kernel_layout(tc_warp16)
+    assert not layout.scale_packed_ok.value[1]
+    frag = layout.scale_slot_fragment_layout.value[1]
+    hbm = layout.scale_hbm_offset_layout.value[1]
     assert [list(b) for b in hbm.warp_bases] == [list(b) for b in frag.warp_bases]
     assert [list(b) for b in hbm.lane_bases] == [list(b) for b in frag.lane_bases]
     assert [16, 0] in [list(b) for b in hbm.warp_bases]
@@ -640,9 +643,9 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         B_SCALE_SHUFFLED=True,
     )
     assert validate(tc_both, 4096, 7168)
-    layout_both = KernelLayout(tc_both)
-    assert not layout_both.scale_packed_ok(1)
-    hbm_both = layout_both.hbm_offset_layout(1, True)
+    layout_both = compute_kernel_layout(tc_both)
+    assert not layout_both.scale_packed_ok.value[1]
+    hbm_both = layout_both.scale_hbm_offset_layout.value[1]
     assert [list(b) for b in hbm_both.reg_bases[:2]] == [[16, 0], [0, 4]]
     assert layout_both.scale_reg_load_contiguity(1) == 4
 
@@ -655,7 +658,7 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         A_SCALE_SORTED_SHUFFLED=False,
         B_SCALE_SHUFFLED=False,
     )
-    assert KernelLayout(tc_two).scale_reg_load_contiguity(1) == 2
+    assert compute_kernel_layout(tc_two).scale_reg_load_contiguity(1) == 2
 
     # Consumer-side conversion: [128, 8] keeps hoisted [[16, 0], [0, 4]] in the
     # register ring and converts at MFMA; [128, 4] drops [0, 4] on slice and
@@ -663,10 +666,13 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
     assert layout_both.scale_reg_needs_convert(1)
     reg_both = layout_both.scale_reg_fragment_layout(1)
     assert [list(b) for b in reg_both.reg_bases[:2]] == [[16, 0], [0, 4]]
-    assert reg_both != layout_both.fragment_layout(1, True)
+    assert reg_both != layout_both.scale_fragment_layout_slot.value[1]
 
     assert not layout.scale_reg_needs_convert(1)
-    assert layout.scale_reg_fragment_layout(1) == layout.fragment_layout(1, True)
+    assert (
+        layout.scale_reg_fragment_layout(1)
+        == layout.scale_fragment_layout_slot.value[1]
+    )
 
     tc_k128 = _config(
         DtypeQuant.MXFP8,
@@ -686,8 +692,9 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
         A_SCALE_SORTED_SHUFFLED=False,
         B_SCALE_SHUFFLED=True,
     )
-    layout_k128 = KernelLayout(tc_k128)
+    layout_k128 = compute_kernel_layout(tc_k128)
     assert not layout_k128.scale_reg_needs_convert(1)
-    assert layout_k128.scale_reg_fragment_layout(1) == layout_k128.fragment_layout(
-        1, True
+    assert (
+        layout_k128.scale_reg_fragment_layout(1)
+        == layout_k128.scale_fragment_layout_slot.value[1]
     )

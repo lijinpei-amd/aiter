@@ -12,7 +12,7 @@ import pytest
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _lds
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as buffered
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -72,38 +72,40 @@ class _ScheduleConfig:
     def num_n_slots(self):
         return self.nn
 
-    def num_slots(self, idx):
-        return (self.nm, self.nn)[idx]
+    @property
+    def num_slots(self):
+        return self.nm, self.nn
 
-    def component_via_lds(self, component):
-        operand, is_scale = component.operand_index.value, component.is_scale.value
-        return (self.scale_async if is_scale else self.payload_async)[operand]
-
-    def component_in_reg(self, component):
-        return not self.component_via_lds(component)
+    @property
+    def component_via_lds(self):
+        return tuple(
+            flag
+            for operand in zip(self.payload_async, self.scale_async)
+            for flag in operand
+        )
 
     def preshuffled(self, idx, is_scale=False):
         return is_scale and idx == 0 and self.a_scale_q > 1
 
-    def slot_nonk(self, idx):
-        return 32
+    accumulator_fragment_shape_pane = (32, 32)
 
-    def scale_slot_nonk(self, idx):
-        return self.slot_nonk(idx) * (self.a_scale_q if idx == 0 else 1)
+    @property
+    def scale_slot_nonk(self):
+        a, b = self.accumulator_fragment_shape_pane
+        return a * self.a_scale_q, b
 
     @property
     def scale_block_k(self):
         return self.BLOCK_K // 32
 
-    def scale_slot_k(self, idx):
-        return 8
+    scale_slot_k = (8, 8)
 
     @property
     def scale_slot_span(self):
         return tuple(
             (
-                self.scale_slot_nonk(idx) // self.slot_nonk(idx),
-                self.scale_slot_k(idx) // self.scale_block_k,
+                self.scale_slot_nonk[idx] // self.accumulator_fragment_shape_pane[idx],
+                self.scale_slot_k[idx] // self.scale_block_k,
             )
             for idx in (0, 1)
         )
@@ -125,7 +127,7 @@ class _ScheduleConfig:
 
     def make_schedule(self, num_k=64, epilogue_groups=0):
         """The build's schedule; the default K is long enough for any test depth."""
-        return Schedule(self, self, num_k * self.BLOCK_K, epilogue_groups)
+        return compute_schedule(self, self, num_k * self.BLOCK_K, epilogue_groups)
 
 
 def _config(shape, scheme, middle, traffic):
@@ -174,11 +176,11 @@ def _reference_panes(tc):
         operand = component.operand_index.value
         assert not component.is_scale.value
         copies[pane].append(payload)
-        if tc.component_via_lds(component):
+        if tc.component_via_lds[component.index()]:
             reads[pane].add(payload)
         scale_component = Component(operand, SCALE)
         if not (
-            tc.has_scale(operand) and tc.component_via_lds(scale_component)
+            tc.has_scale(operand) and tc.component_via_lds[scale_component.index()]
         ):
             continue
         owner = tile - tile % tc.a_scale_q if operand == A else tile
@@ -204,7 +206,7 @@ def _reference_panes(tc):
 
 def _reference_groups(tc, copies):
     def is_async(copy):
-        return tc.component_via_lds(copy.component)
+        return tc.component_via_lds[copy.component.index()]
 
     # A pane or step that copies nothing through LDS commits no group.
     asynchronous = [tuple(copy for copy in pane if is_async(copy)) for pane in copies]
@@ -312,14 +314,18 @@ def _trace_emitter(tc, monkeypatch, defer_stage_commit=False):
         b_scale_hbm_ptr=4,
     )
     buffers = (
-        (0,) * (3 * tc.nm) if tc.component_in_reg(A_PAYLOAD) else (),
-        (0,) * (3 * tc.nn) if tc.component_in_reg(B_PAYLOAD) else (),
-        (0,) * (3 * tc.nm)
-        if tc.has_scale(A) and tc.component_in_reg(A_SCALE)
-        else (),
-        (0,) * (3 * tc.nn)
-        if tc.has_scale(B) and tc.component_in_reg(B_SCALE)
-        else (),
+        (0,) * (3 * tc.nm) if not tc.component_via_lds[A_PAYLOAD.index()] else (),
+        (0,) * (3 * tc.nn) if not tc.component_via_lds[B_PAYLOAD.index()] else (),
+        (
+            (0,) * (3 * tc.nm)
+            if tc.has_scale(A) and not tc.component_via_lds[A_SCALE.index()]
+            else ()
+        ),
+        (
+            (0,) * (3 * tc.nn)
+            if tc.has_scale(B) and not tc.component_via_lds[B_SCALE.index()]
+            else ()
+        ),
     )
 
     def check_assumption(value):
@@ -395,16 +401,16 @@ def test_emitted_groups_and_waits_retire_required_copies(
         # issues them; only scales are dropped from the async view, since a register
         # scale has no commit group while a register payload still occupies its pane.
         nominal = tuple(
-            slot
-            if (
-                not component.is_scale.value
-                or slot is None
-                or tc.component_via_lds(component)
+            (
+                slot
+                if (
+                    not component.is_scale.value
+                    or slot is None
+                    or tc.component_via_lds[component.index()]
+                )
+                else None
             )
-            else None
-            for component, slot in zip(
-                COMPONENTS, schedule.buffer_load_slots(pane)
-            )
+            for component, slot in zip(COMPONENTS, schedule.buffer_load_slots(pane))
         )
         slot_of = {copy.component: copy.index.value for copy in operations}
         assert nominal == tuple(slot_of.get(component) for component in COMPONENTS)

@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     B_PAYLOAD,
@@ -311,11 +311,11 @@ def test_small_a_payload_uses_register_ring(monkeypatch):
         tiles_per_warp=(1, 2),
         K_UNROLL=3,
     )
-    layout = KernelLayout(
+    layout = compute_kernel_layout(
         conf._probe_tuning_config(config, DtypeQuant.BF16, DtypeQuant.BF16)
     )
-    assert conf._cval(layout.component_in_reg(A_PAYLOAD))
-    assert conf._cval(layout.component_via_lds(B_PAYLOAD))
+    assert not layout.component_via_lds.value[A_PAYLOAD.index()]
+    assert layout.component_via_lds.value[B_PAYLOAD.index()]
 
     kernel = _launch_register_case(case, config)
     torch.testing.assert_close(case.output[0], case.expected, rtol=3e-4, atol=3e-5)
@@ -347,11 +347,11 @@ def test_small_b_payload_uses_register_ring_without_preshuffle(monkeypatch):
         ALLOW_B_VIA_LDS=True,
         B_PRESHUFFLED=False,
     )
-    layout = KernelLayout(
+    layout = compute_kernel_layout(
         conf._probe_tuning_config(config, DtypeQuant.BF16, DtypeQuant.BF16)
     )
-    assert conf._cval(layout.component_via_lds(A_PAYLOAD))
-    assert conf._cval(layout.component_in_reg(B_PAYLOAD))
+    assert layout.component_via_lds.value[A_PAYLOAD.index()]
+    assert not layout.component_via_lds.value[B_PAYLOAD.index()]
 
     kernel = _launch_register_case(case, config)
     torch.testing.assert_close(case.output[0], case.expected, rtol=3e-4, atol=3e-5)
@@ -383,11 +383,11 @@ def test_small_a_and_b_payloads_share_register_pipeline(monkeypatch):
         ALLOW_B_VIA_LDS=True,
         B_PRESHUFFLED=False,
     )
-    layout = KernelLayout(
+    layout = compute_kernel_layout(
         conf._probe_tuning_config(config, DtypeQuant.BF16, DtypeQuant.BF16)
     )
-    assert conf._cval(layout.component_in_reg(A_PAYLOAD))
-    assert conf._cval(layout.component_in_reg(B_PAYLOAD))
+    assert not layout.component_via_lds.value[A_PAYLOAD.index()]
+    assert not layout.component_via_lds.value[B_PAYLOAD.index()]
 
     kernel = _launch_register_case(case, config)
     torch.testing.assert_close(case.output[0], case.expected, rtol=3e-4, atol=3e-5)
@@ -670,7 +670,7 @@ def test_minimum_k_and_every_reachable_unroll_remainder(dtype, schedule, monkeyp
         DtypeQuant, {"mxfp4": "MXFP4", "mxfp8": "MXFP8", "bf16": "BF16"}[dtype]
     )
     tc = conf._probe_tuning_config(config, dtype_quant, dtype_quant)
-    sizing = Schedule(tc, KernelLayout(tc), conf._cval(tc.BLOCK_K))
+    sizing = compute_schedule(tc, compute_kernel_layout(tc), conf._cval(tc.BLOCK_K))
     minimum = (
         maybe_unwrap(sizing.depth)
         + maybe_unwrap(sizing.peeled)
@@ -808,10 +808,10 @@ def test_unpacked_register_b_scale_gemm1_block_m32(monkeypatch):
         B_SCALE_SHUFFLED=True,
     )
     reg_cfg = dict(config, ALLOW_B_SCALE_VIA_LDS=False)
-    layout = KernelLayout(
+    layout = compute_kernel_layout(
         conf._probe_tuning_config(reg_cfg, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     )
-    assert not layout.scale_packed_ok(1)
+    assert not layout.scale_packed_ok.value[1]
     assert layout.scale_reg_load_contiguity(1) == 1
 
     _launch_register_case(case, dict(config, ALLOW_B_SCALE_VIA_LDS=True))

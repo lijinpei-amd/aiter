@@ -11,7 +11,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lds import LDSManager
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -24,10 +24,18 @@ def _register_load_copy(
     src, dst, tc: gl.constexpr, operand: gl.constexpr, SCALE: gl.constexpr
 ):
     # Unused staging allocations must disappear from the compiled kernel.
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     lds = LDSManager.alloc(tc.func_cfg, tc, layout)
-    shape: gl.constexpr = layout.lds_shape_slot(operand, SCALE)
-    frag_layout: gl.constexpr = layout.fragment_layout(operand, SCALE)
+    shape: gl.constexpr = (
+        layout.scale_slot_shape_storage[operand]
+        if SCALE
+        else layout.payload_storage_shape_slot[operand]
+    )
+    frag_layout: gl.constexpr = (
+        layout.scale_fragment_layout_slot[operand]
+        if SCALE
+        else layout.payload_fragment_layout[operand]
+    )
     rows = gl.arange(0, shape[0], layout=gl.SliceLayout(1, frag_layout))
     cols = gl.arange(0, shape[1], layout=gl.SliceLayout(0, frag_layout))
     offsets = rows[:, None] * shape[1] + cols[None, :]
@@ -56,8 +64,12 @@ def test_register_load_does_not_stage_through_lds(operand, scale, block_k):
         B_SCALE_SHUFFLED=False,
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
-    layout = KernelLayout(tc)
-    shape = layout.lds_shape_slot(operand, scale)
+    layout = compute_kernel_layout(tc)
+    shape = (
+        layout.scale_slot_shape_storage.value[operand]
+        if scale
+        else layout.payload_storage_shape_slot.value[operand]
+    )
     elements = shape[0] * shape[1]
     src = (torch.arange(elements + 16, device="cuda") % 251).to(torch.uint8)
     dst = torch.empty(elements, dtype=torch.uint8, device="cuda")

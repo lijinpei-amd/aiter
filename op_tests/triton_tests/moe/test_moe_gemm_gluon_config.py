@@ -25,7 +25,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     constexpr_fields,
     maybe_unwrap,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _PipelinePointers,
     _PipelineRegFragments,
@@ -103,7 +103,7 @@ def _tuning_spec(config):
 
 
 def _validate(tc, N, K):
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     validate(tc, N, K, layout)
     return conf._validate_selected_pipeline(tc, layout, K)
 
@@ -301,10 +301,10 @@ def test_k_width_and_transposed_removed_and_specs_normalized(config):
             KernelTuningConfig(fc, **base_kwargs, **{field: val})
 
     # Derived operand k_width and transposed=True layout behavior are preserved.
-    layout_mx = KernelLayout(tc)
+    layout_mx = compute_kernel_layout(tc)
     assert layout_mx.dot_result_fragment_layout.value.transposed is True
-    assert layout_mx.fragment_layout(0, False).k_width == 16
-    assert layout_mx.fragment_layout(1, False).k_width == 16
+    assert layout_mx.payload_fragment_layout.value[0].k_width == 16
+    assert layout_mx.payload_fragment_layout.value[1].k_width == 16
 
 
 @pytest.mark.parametrize(
@@ -494,7 +494,7 @@ def test_t256_mxfp8_gemm1_uses_validated_streaming_geometry():
         config, DtypeQuant.MXFP8, DtypeQuant.MXFP8
     )
     assert conf._cval(validate(tuning, 4096, 7168))
-    layout = KernelLayout(tuning)
+    layout = compute_kernel_layout(tuning)
     assert conf._cval(conf._validate_selected_pipeline(tuning, layout, 7168))
     assert conf._probe_lds_bytes(
         config, DtypeQuant.MXFP8, DtypeQuant.MXFP8
@@ -573,7 +573,7 @@ def test_large_t_mxfp8_mxfp4_gemm1_interleaves_mfma_with_memory(
     assert {name: config[name] for name in expected} == expected
     tuning = conf._probe_tuning_config(config, DtypeQuant.MXFP8, DtypeQuant.MXFP4)
     assert conf._cval(validate(tuning, 4096, 7168))
-    layout = KernelLayout(tuning)
+    layout = compute_kernel_layout(tuning)
     assert conf._cval(conf._validate_selected_pipeline(tuning, layout, 7168))
 
 
@@ -1269,9 +1269,9 @@ def test_commit_scheme_counts_real_payload_and_scale_groups(
 ):
     config["WAIT_COMMIT_SCHEME"] = int(scheme)
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
-    assert _plain(layout.component_via_lds(A_SCALE))
-    assert _plain(layout.component_via_lds(B_SCALE))
+    layout = compute_kernel_layout(tc)
+    assert layout.component_via_lds.value[A_SCALE.index()]
+    assert layout.component_via_lds.value[B_SCALE.index()]
     schedule = _schedule(tc, layout, 64)
     loop = schedule.loop_step(0)
     panes = _plain(maybe_unwrap(layout.num_m_slots)) * _plain(
@@ -1467,11 +1467,7 @@ def test_register_storage_options_are_independent(config, storage_mask):
         K_UNROLL=1,
     )
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
-    assert _plain(layout.component_via_lds(A_PAYLOAD))
-    assert _plain(layout.component_via_lds(B_PAYLOAD)) is not bool(storage_mask & 1)
-    assert _plain(layout.component_via_lds(A_SCALE)) is not bool(storage_mask & 4)
-    assert _plain(layout.component_via_lds(B_SCALE)) is not bool(storage_mask & 2)
+    layout = compute_kernel_layout(tc)
     expected_via_lds = {
         A_PAYLOAD: True,
         A_SCALE: not bool(storage_mask & 4),
@@ -1482,8 +1478,7 @@ def test_register_storage_options_are_independent(config, storage_mask):
         via_lds = expected_via_lds[component]
         # These tiles all admit the copy, so the knob policy alone decides.
         assert _plain(tc.allow_component_via_lds(component)) is via_lds
-        assert _plain(layout.component_via_lds(component)) is via_lds
-        assert _plain(layout.component_in_reg(component)) is not via_lds
+        assert layout.component_via_lds.value[component.index()] is via_lds
     # Full-block byte counts make a shared scale fill tile and slot splitting
     # irrelevant to the allocation budget. Register storage removes only its own
     # allocation; every remaining component uses its individual ring depth.
@@ -1523,7 +1518,7 @@ def test_all_component_buffer_counts_determine_lcm_unroll(
         ALLOW_B_SCALE_VIA_LDS=False,
     )
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     schedule = _schedule(tc, layout)
     assert maybe_unwrap(schedule.reg_buffer_period) == period
     assert maybe_unwrap(schedule.unroll) == expected
@@ -1540,13 +1535,13 @@ def test_lds_depths_constrain_unroll(config):
     config["K_UNROLL"] = 7
     fc = KernelFuncConfig(*_func_spec())
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    assert maybe_unwrap(_schedule(tc, KernelLayout(tc)).unroll) == 21
+    assert maybe_unwrap(_schedule(tc, compute_kernel_layout(tc)).unroll) == 21
     config.update(A_NUM_BUFFER=2, B_NUM_BUFFER=4, A_SCALE_NUM_BUFFER=2)
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    assert maybe_unwrap(_schedule(tc, KernelLayout(tc)).unroll) == 84
+    assert maybe_unwrap(_schedule(tc, compute_kernel_layout(tc)).unroll) == 84
     config["ALLOW_A_SCALE_VIA_LDS"] = False
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    assert maybe_unwrap(_schedule(tc, KernelLayout(tc)).unroll) == 84
+    assert maybe_unwrap(_schedule(tc, compute_kernel_layout(tc)).unroll) == 84
 
 
 def test_small_payload_tiles_use_register_rings(config):
@@ -1573,15 +1568,13 @@ def test_small_payload_tiles_use_register_rings(config):
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     # Tuning allows both payloads through LDS; the tiles are too small for the copy,
     # so the layout falls back to registers on its own.
     assert _plain(tc.allow_component_via_lds(A_PAYLOAD))
     assert _plain(tc.allow_component_via_lds(B_PAYLOAD))
-    assert _plain(layout.component_in_reg(A_PAYLOAD))
-    assert _plain(layout.component_in_reg(B_PAYLOAD))
-    assert not _plain(layout.component_via_lds(A_PAYLOAD))
-    assert not _plain(layout.component_via_lds(B_PAYLOAD))
+    assert not layout.component_via_lds.value[A_PAYLOAD.index()]
+    assert not layout.component_via_lds.value[B_PAYLOAD.index()]
     assert config["ALLOW_B_VIA_LDS"]
     assert not config["B_PRESHUFFLED"]
     assert maybe_unwrap(_schedule(tc, layout).reg_buffer_period) == 6
@@ -1610,11 +1603,11 @@ def test_absent_scales_do_not_participate_in_depth_unroll_or_validation(
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    layout = KernelLayout(tc)
-    # Placement accessors describe physical policy only. The absent scale streams
+    layout = compute_kernel_layout(tc)
+    # Placement flags describe physical policy only. The absent scale streams
     # are still gated by the function configuration at every scheduling caller.
-    assert _plain(layout.component_in_reg(A_SCALE))
-    assert _plain(layout.component_in_reg(B_SCALE))
+    assert not layout.component_via_lds.value[A_SCALE.index()]
+    assert not layout.component_via_lds.value[B_SCALE.index()]
     schedule = _schedule(tc, layout)
     for pane in range(
         maybe_unwrap(layout.num_m_slots) * maybe_unwrap(layout.num_n_slots)
@@ -1642,7 +1635,7 @@ def test_inherited_buffer_counts_are_validated_after_resolution(config, depth):
     fc = KernelFuncConfig(*_func_spec())
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
     with pytest.raises(AssertionError, match="A_NUM_BUFFER.*must be at least 2"):
-        conf._validate_selected_pipeline(tc, KernelLayout(tc), 7168)
+        conf._validate_selected_pipeline(tc, compute_kernel_layout(tc), 7168)
     config.update(dict.fromkeys(conf._COMPONENT_BUFFER_KEYS, 2))
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
     assert _plain(_validate(tc, 4096, 7168))
@@ -1654,7 +1647,7 @@ def test_unroll_must_be_positive_even_with_register_rings(config, unroll, regist
     config.update(K_UNROLL=unroll, ALLOW_A_SCALE_VIA_LDS=not registers)
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
     with pytest.raises(AssertionError, match="K_UNROLL must be at least 1"):
-        conf._validate_selected_pipeline(tc, KernelLayout(tc), 7168)
+        conf._validate_selected_pipeline(tc, compute_kernel_layout(tc), 7168)
 
 
 @pytest.mark.parametrize("depth", [2, 3])
@@ -1662,7 +1655,7 @@ def test_unroll_must_be_positive_even_with_register_rings(config, unroll, regist
 def test_shared_depth_exact_minimum_and_all_unroll_remainders(config, depth, unroll):
     config.update(NUM_LDS_BUFFER=depth, K_UNROLL=unroll)
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     schedule = _schedule(tc, layout)
     assert maybe_unwrap(schedule.peeled) == 1
     effective_unroll = maybe_unwrap(schedule.unroll)
@@ -1688,11 +1681,11 @@ def test_register_weights_require_preshuffle(config):
 def test_independent_register_scales_are_supported(config):
     config.update(ALLOW_A_SCALE_VIA_LDS=False, ALLOW_B_SCALE_VIA_LDS=False)
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
-    assert _plain(layout.component_in_reg(A_SCALE))
-    assert _plain(layout.component_in_reg(B_SCALE))
-    assert _plain(layout.component_via_lds(A_PAYLOAD))
-    assert _plain(layout.component_via_lds(B_PAYLOAD))
+    layout = compute_kernel_layout(tc)
+    assert not layout.component_via_lds.value[A_SCALE.index()]
+    assert not layout.component_via_lds.value[B_SCALE.index()]
+    assert layout.component_via_lds.value[A_PAYLOAD.index()]
+    assert layout.component_via_lds.value[B_PAYLOAD.index()]
     assert _plain(_validate(tc, 4096, 7168))
 
 
@@ -1708,7 +1701,7 @@ def test_component_buffers_still_require_nonempty_k(config):
     config["A_NUM_BUFFER"] = 2
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
     with pytest.raises(AssertionError, match="NUM_K.*must be at least"):
-        conf._validate_selected_pipeline(tc, KernelLayout(tc), 0)
+        conf._validate_selected_pipeline(tc, compute_kernel_layout(tc), 0)
 
 
 @pytest.mark.parametrize(
@@ -1755,7 +1748,7 @@ def test_shuffled_k128_scales_constrain_lcm_unroll(config, independent):
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    assert maybe_unwrap(_schedule(tc, KernelLayout(tc)).unroll) == 6
+    assert maybe_unwrap(_schedule(tc, compute_kernel_layout(tc)).unroll) == 6
     assert _plain(_validate(tc, 4096, 7168))
     assert conf._scale_shuffle_supported(config, 0)
     assert conf._scale_shuffle_supported(config, 1)
@@ -1808,7 +1801,7 @@ def test_gate_up_small_warp_extent_only_requires_mx_group_for_quantized_output(
 def test_epilogue_modes_preserve_output_geometry(config, epilogue):
     func = KernelFuncConfig(*_func_spec(epilogue))
     tc = KernelTuningConfig(func, *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     assert _plain(func.activation_reduction_n()) == 2
     # WeightGuHbmLayout.SPLIT halves across two N slots, so one slot's raw columns map 1:1 onto
     # emitted channels.
@@ -1888,7 +1881,7 @@ def test_independent_buffer_waits_match_copy_history(
     elif geometry == "unequal_tiles":
         config.update(SLOT_N=64, SCALE_FILL_MID=True)
     tc = KernelTuningConfig(KernelFuncConfig(*_func_spec()), *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     minimum = _minimum(tc, layout)
     # Both strips contain a prologue, a runtime main body and a complete drain. The
     # second commits output-epilogue copies before shallow queues finish filling.
@@ -1914,7 +1907,7 @@ def test_independent_buffer_schedule_without_scales(config, scheme, register_b, 
         )
     )
     tc = KernelTuningConfig(fc, *_tuning_spec(config))
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     minimum = _minimum(tc, layout)
     _audit_buffer_schedule(tc, layout, minimum)
     _audit_buffer_schedule(tc, layout, minimum + 3, epilogue_groups=2)
@@ -1961,7 +1954,7 @@ def _gemm1_tuning(block_m, N, dq_a, out_quant, epilogue=EpilogueMode.DEFAULT, **
 def test_sorted_shuffled_output_scales_are_validated(dq_a, out_quant, N, message):
     tuning = _gemm1_tuning(128, N, dq_a, out_quant, OUT_SCALE_SORTED_SHUFFLED=True)
     with pytest.raises(AssertionError, match=message):
-        validate(tuning, N, 7168, KernelLayout(tuning))
+        validate(tuning, N, 7168, compute_kernel_layout(tuning))
 
 
 def test_sorted_shuffled_mxfp8_output_scales_pass_validation():
@@ -1972,7 +1965,7 @@ def test_sorted_shuffled_mxfp8_output_scales_pass_validation():
         int(DtypeQuant.MXFP8),
         OUT_SCALE_SORTED_SHUFFLED=True,
     )
-    assert conf._cval(validate(tuning, 4096, 7168, KernelLayout(tuning)))
+    assert conf._cval(validate(tuning, 4096, 7168, compute_kernel_layout(tuning)))
 
 
 @pytest.mark.parametrize("block_m", [32, 64, 128])
@@ -2005,7 +1998,9 @@ def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
     assert half.BLOCK_M.value == block_m // 2
     for tile in (tuning, half):
         assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
-        assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))
+        assert conf._cval(
+            validate(tile, spec["N"], spec["K"], compute_kernel_layout(tile))
+        )
 
 
 @pytest.mark.parametrize(
@@ -2036,7 +2031,7 @@ def test_sorted_preshuffled_output_payload_validation(dq_a, dq_b, out_quant, N, 
     items = conf._cfg_key(dict(default, OUT_PAYLOAD_SORTED_PRESHUFFLED=True))
     *_, tuning, _ = host._launch_spec(**spec, config_items=items)
     assert tuning.OUT_PAYLOAD_SORTED_PRESHUFFLED.value is True
-    assert conf._cval(validate(tuning, N, 2048, KernelLayout(tuning)))
+    assert conf._cval(validate(tuning, N, 2048, compute_kernel_layout(tuning)))
 
 
 def test_preshuffled_a_payload_rejects_gather():
@@ -2044,7 +2039,7 @@ def test_preshuffled_a_payload_rejects_gather():
         64, 4096, DtypeQuant.MXFP8, None, A_PAYLOAD_SORTED_PRESHUFFLED=True
     )
     with pytest.raises(AssertionError, match="sorted rows"):
-        validate(tuning, 4096, 7168, KernelLayout(tuning))
+        validate(tuning, 4096, 7168, compute_kernel_layout(tuning))
 
 
 @pytest.mark.parametrize("block_m", [32, 64, 128])
@@ -2077,7 +2072,9 @@ def test_gemm1_half_m_tile_inherits_out_payload_sorted_preshuffled(
     assert half.BLOCK_M.value == block_m // 2
     for tile in (tuning, half):
         assert tile.OUT_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
-        assert conf._cval(validate(tile, spec["N"], spec["K"], KernelLayout(tile)))
+        assert conf._cval(
+            validate(tile, spec["N"], spec["K"], compute_kernel_layout(tile))
+        )
 
 
 @pytest.mark.parametrize("block_m", [32, 64, 128])
@@ -2102,10 +2099,14 @@ def test_gemm2_half_m_tile_inherits_a_payload_sorted_preshuffled(block_m, preshu
     items = conf._cfg_key(dict(default, A_PAYLOAD_SORTED_PRESHUFFLED=preshuffled))
     *_, tuning, half = host._launch_spec(**spec, config_items=items)
     assert tuning.A_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
-    assert conf._cval(validate(tuning, spec["N"], spec["K"], KernelLayout(tuning)))
+    assert conf._cval(
+        validate(tuning, spec["N"], spec["K"], compute_kernel_layout(tuning))
+    )
     if half is not None:
         assert half.A_PAYLOAD_SORTED_PRESHUFFLED.value == preshuffled
-        assert conf._cval(validate(half, spec["N"], spec["K"], KernelLayout(half)))
+        assert conf._cval(
+            validate(half, spec["N"], spec["K"], compute_kernel_layout(half))
+        )
 
 
 def test_infer_routed_m_never_uses_padded_rows():
@@ -2177,12 +2178,12 @@ def test_infer_routed_m_never_uses_padded_rows():
 )
 def test_epilogue_inputs_are_staged_only_when_the_epilogue_reads_them(epilogue, groups):
     # EpilogueMode.NOP drops bias and gammas, so it has nothing to copy into LDS.
-    from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+    from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 
     tuning = _gemm1_tuning(64, 4096, DtypeQuant.MXFP4, None, epilogue)
-    layout = KernelLayout(tuning)
+    layout = compute_kernel_layout(tuning)
     assert conf._cval(layout.epilogue_inputs_via_lds)
-    assert _plain(Schedule(tuning, layout, 7168).epilogue_groups) == groups
+    assert _plain(compute_schedule(tuning, layout, 7168).epilogue_groups) == groups
 
 
 @pytest.mark.parametrize(

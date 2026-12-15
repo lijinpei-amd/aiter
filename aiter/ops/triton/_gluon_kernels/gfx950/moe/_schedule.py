@@ -9,7 +9,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.language.core import _aggregate as aggregate
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check, check_tile_extent
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap as _v
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import strip_annotate
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
@@ -21,7 +21,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     WaitCommitScheme,
 )
 
-__all__ = ["Schedule", "Step", "StepKind"]
+__all__ = ["Schedule", "Step", "StepKind", "compute_schedule"]
 
 # LLVM's SIInsertWaitcnts keeps at most 16 asyncmarks across a CFG join and only
 # clamps waits when exactly 16 marks are held; a commit after a join pushes the
@@ -141,7 +141,7 @@ def _scale_r(scale_slot_span, component):
 
 @gluon.constexpr_function
 def _step_plan(
-    layout,
+    component_via_lds,
     component_present,
     scale_slot_span,
     load_to_mfma_distance,
@@ -181,8 +181,7 @@ def _step_plan(
         ops = tuple(
             (component_index, slot)
             for component_index, slot in enumerate(copies)
-            if slot is not None
-            and layout.component_via_lds(COMPONENTS[component_index])
+            if slot is not None and component_via_lds[component_index]
         )
         # A group closes only when it holds a copy.
         if per_copy:
@@ -206,7 +205,7 @@ def _step_plan(
                 (component_index, slot)
                 for component_index, slot in enumerate(slots)
                 if slot is not None
-                and layout.component_via_lds(COMPONENTS[component_index])
+                and component_via_lds[component_index]
                 and ds_reads[component_index]
             )
             for slots in ds_read_slots
@@ -280,6 +279,304 @@ def _compute_wait_plan(
     return out
 
 
+@gluon.constexpr_function
+def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
+    """Derive the copy, read, commit and wait plan for one tile."""
+    tc = tuning_cfg
+    fc = tc.func_cfg
+    nm, nn = _v(layout.num_m_slots), _v(layout.num_n_slots)
+    num_panes = nm * nn
+    check_tile_extent(K, _v(tc.BLOCK_K), "K")
+    num_k = layout.num_k_tiles(K)
+
+    component_present = tuple(
+        not c.is_scale.value or bool(fc.has_scale(c.operand_index.value))
+        for c in COMPONENTS
+    )
+    num_buffers = tuple(
+        tc.num_buffers(c.operand_index.value, c.is_scale.value) for c in COMPONENTS
+    )
+    scale_slot_span = _v(layout.scale_slot_span)
+    component_via_lds = _v(layout.component_via_lds)
+    buffer_live_span = tuple(
+        (d - 1) * _scale_r(scale_slot_span, c) + 1
+        for d, c in zip(num_buffers, COMPONENTS)
+    )
+    load_to_mfma_distance = tuple(
+        s if via_lds else s - 1
+        for s, via_lds in zip(buffer_live_span, component_via_lds)
+    )
+
+    depth, buffer_period, reg_buffer_period, copy_period = 0, 1, 1, 1
+    for component_index, c in enumerate(COMPONENTS):
+        if component_present[component_index]:
+            r = _scale_r(scale_slot_span, c)
+            depth = max(depth, buffer_live_span[component_index])
+            buffer_period = math.lcm(buffer_period, num_buffers[component_index] * r)
+            copy_period = math.lcm(copy_period, r)
+            if not component_via_lds[component_index]:
+                reg_buffer_period = math.lcm(
+                    reg_buffer_period, num_buffers[component_index] * r
+                )
+    k_unroll = _v(tc.K_UNROLL)
+    check(k_unroll >= 1, "K_UNROLL must be at least 1")
+    unroll = math.lcm(k_unroll, buffer_period)
+
+    fill_mid = bool(_v(tc.SCALE_FILL_MID)) and nm == 2 and nn == 2
+    slots = tuple(
+        CompSlot(c, slot)
+        for c in COMPONENTS
+        for slot in range(nm if c.operand_index.value == A else nn)
+    )
+    first_slots = {
+        cs
+        for cs in slots
+        if component_present[cs.component.index()]
+        and cs.index.value % _scale_q(scale_slot_span, cs.component) == 0
+    }
+    # The pane index that issues each component slot's buffer load.
+    buffer_load_pane = {
+        cs: (
+            (1, 2)[cs.index.value]
+            if fill_mid and cs.component.is_scale.value
+            else _payload_buffer_load_pane(
+                nm, nn, cs.component.operand_index.value, cs.index.value
+            )
+        )
+        for cs in slots
+    }
+    # Every mapped pane exists, and no pane copies two slots of one component: a
+    # pane carries one optional copy per component. Components may share a pane.
+    pane_copies = {
+        (comp_slot.component, pane_index)
+        for comp_slot, pane_index in buffer_load_pane.items()
+    }
+    check(
+        len(pane_copies) == len(buffer_load_pane)
+        and all(0 <= pane_index < num_panes for _, pane_index in pane_copies),
+        f"buffer-load panes are not a valid mapping for {nm} x {nn} slots",
+    )
+    # Per pane index, the slot of each component it buffer-loads, or None.
+    buffer_load_slots = _by_pane_index(buffer_load_pane, first_slots, num_panes)
+    # A slot is DS-read in the pane that buffer-loads its operand's payload slot.
+    # Only LDS components have a DS read: the MFMA reads a register ring itself.
+    ds_read_pane = {
+        cs: buffer_load_pane[
+            CompSlot(
+                A_PAYLOAD if cs.component.operand_index.value == A else B_PAYLOAD,
+                cs.index.value,
+            )
+        ]
+        for cs in slots
+    }
+    ds_read_slots = _by_pane_index(
+        ds_read_pane,
+        {cs for cs in first_slots if component_via_lds[cs.component.index()]},
+        num_panes,
+    )
+
+    scheme = int(_v(tc.WAIT_COMMIT_SCHEME))
+    commit = (
+        scheme == int(WaitCommitScheme.PER_OP),
+        scheme == int(WaitCommitScheme.PER_PANE),
+        scheme
+        in (
+            int(WaitCommitScheme.PER_STAGE_WARP_PIPELINE),
+            int(WaitCommitScheme.PER_STAGE_WHOLE),
+        ),
+        scheme == int(WaitCommitScheme.PER_STAGE_WHOLE),
+    )
+    static_remainder = bool(_v(tc.UNROLL_EPILOGUE))
+    static_drain = (
+        buffer_period <= 3 and reg_buffer_period == 1 and _v(fc.output_quant) is None
+    )
+    if epilogue_groups is None:
+        epilogue_groups = int(
+            bool(_v(layout.epilogue_inputs_via_lds))
+            and bool(fc.applies_gammas() or fc.applies_bias())
+        )
+
+    def step_plan(kind, stage, phase):
+        return _step_plan(
+            component_via_lds,
+            component_present,
+            scale_slot_span,
+            load_to_mfma_distance,
+            depth,
+            buffer_load_slots,
+            ds_read_slots,
+            commit,
+            kind,
+            stage,
+            phase,
+        )
+
+    def reach(x):
+        # How far back the waits of step x reach: per wait, the smallest F among
+        # the LDS components it DS-reads, whose copy is the newest it needs; the
+        # largest over the step's waits, or 0 when none needs a copy.
+        needs = [
+            [
+                load_to_mfma_distance[component_index]
+                for component_index, slot in enumerate(slots)
+                if slot is not None
+                and (x + 1) % _scale_r(scale_slot_span, COMPONENTS[component_index])
+                == 0
+            ]
+            for slots in ds_read_slots
+        ]
+        if commit[2]:
+            needs = [[f for fs in needs for f in fs]]
+        return max((min(fs) for fs in needs if fs), default=0)
+
+    # Peel through the last early step whose wait differs from its steady twin's,
+    # in the immediate or in the loads its window holds (PIPELINE.md, Peeling).
+    # From step `first_steady` on every component copies, so a step whose window
+    # starts there or later is steady: only steps below `bound` can differ, and
+    # their twins sit in the `copy_period` steps after it. `reach(x) <= max(F)`,
+    # so only steps below `max(F) - min(F) - 1` can fail.
+    peeled = 1
+    present = [f for f, p in zip(load_to_mfma_distance, component_present) if p]
+    first_steady = -min(present)
+    bound = 1
+    for x in range(max(present) + first_steady - 1):
+        if x + 1 - reach(x) < first_steady:
+            bound = x + 1
+    if bound > 1:
+        early = []
+        for x in range(-depth, bound + copy_period):
+            kind = StepKind.PEELED if x >= 0 else StepKind.PROLOGUE
+            early.append((x, x) + step_plan(kind, x, x)[2:])
+        waits = _compute_wait_plan(
+            [early], load_to_mfma_distance, commit[2], num_panes, windows=True
+        )
+        for x in range(bound):
+            twin = x + copy_period * -(-(bound - x) // copy_period)
+            if waits.get(x) != waits.get(twin):
+                peeled = x + 1
+
+    drain_phases = buffer_period if static_drain else 1
+    # Emitted bodies per kind, in `StepKind` order; none depends on `num_k`.
+    step_counts = (
+        depth,
+        peeled,
+        unroll,
+        unroll - 1 if static_remainder else 1,
+        drain_phases * (depth - 1),
+    )
+
+    fields = {
+        **locals(),
+        "_component_present": component_present,
+        "_num_buffers": num_buffers,
+        "_scale_slot_span": scale_slot_span,
+        "_load_to_mfma_distance": load_to_mfma_distance,
+        "_ds_read_in_mfma": tuple(
+            bool(tc.ds_read_in_mfma(c.operand_index.value, c.is_scale.value))
+            for c in COMPONENTS
+        ),
+        "_buffer_load_slots": buffer_load_slots,
+        "_ds_read_slots": ds_read_slots,
+        "commit_per_copy": commit[0],
+        "commit_per_pane": commit[1],
+        "commit_per_tile": commit[2],
+        "tile_commit_after_mfma": commit[3],
+        "_soff_unroll": bool(_v(tc.SOFF_UNROLL)),
+        "_step_counts": step_counts,
+        "_steps": None,
+        "_active": None,
+        "_loads": None,
+        "_commits": None,
+        "_waits": None,
+    }
+
+    main = num_k - depth
+    if main < peeled + unroll:
+        return Schedule(fields)
+
+    # One row per emitted body, in `_row` order: (kind, stage, phase, ki).
+    steps = [(int(StepKind.PROLOGUE), x, x, 0) for x in range(-depth, 0)]
+    steps += [(int(StepKind.PEELED), x, x, 0) for x in range(peeled)]
+    steps += [(int(StepKind.LOOP), None, peeled + u, u) for u in range(unroll)]
+    if static_remainder:
+        steps += [
+            (int(StepKind.REMAINDER), None, peeled + u, u) for u in range(unroll - 1)
+        ]
+    else:
+        steps.append((int(StepKind.REMAINDER), None, 0, 0))
+    steps += [
+        (
+            int(StepKind.DRAIN),
+            j,
+            num_k - depth + j,
+            p + j - peeled if static_drain else 0,
+        )
+        for p in range(drain_phases)
+        for j in range(depth - 1)
+    ]
+    check(len(steps) == sum(step_counts), "step table count mismatch")
+    plans = [step_plan(s[0], s[1], s[2]) for s in steps]
+
+    loop = depth + peeled
+    remainder = loop + unroll
+    drain = len(steps) - drain_phases * (depth - 1)
+    remaining = main - peeled
+    iters, rem = remaining // unroll, remaining % unroll
+
+    def entry(index, step):
+        return (index, step) + plans[index][2:]
+
+    head = [entry(i, steps[i][1]) for i in range(loop)]
+    head += [
+        entry(loop + u, peeled + it * unroll + u)
+        for it in range(iters)
+        for u in range(unroll)
+    ]
+    base = peeled + iters * unroll
+
+    def tail(count):
+        return [
+            entry(remainder + (u if static_remainder else 0), base + u)
+            for u in range(count)
+        ]
+
+    phase = main % buffer_period if static_drain else 0
+    executed = head + tail(rem)
+    executed.append((None, None, ((),), (((),) * epilogue_groups,), ()))
+    executed += [
+        entry(drain + phase * (depth - 1) + j, main + j) for j in range(depth - 1)
+    ]
+    orders = [executed]
+    longest = unroll - 1 if static_remainder else 1
+    if rem < longest:
+        orders.append(head + tail(longest))
+    waits = _compute_wait_plan(orders, load_to_mfma_distance, commit[2], num_panes)
+    for p in range(drain_phases):
+        for j in range(depth - 1):
+            executed_copy = drain + phase * (depth - 1) + j
+            if executed_copy in waits:
+                waits[drain + p * (depth - 1) + j] = waits[executed_copy]
+    for index, (tile, pane_waits) in waits.items():
+        if index >= loop:
+            waits[index] = (
+                None if tile is None else min(_MAX_POST_JOIN_WAIT, tile),
+                tuple(
+                    None if w is None else min(_MAX_POST_JOIN_WAIT, w)
+                    for w in pane_waits
+                ),
+            )
+    idle = (None, (None,) * num_panes)
+
+    fields.update(
+        _steps=tuple(steps),
+        _active=tuple(plan[0] for plan in plans),
+        _loads=tuple(plan[1] for plan in plans),
+        _commits=tuple(plan[3] for plan in plans),
+        _waits=tuple(waits.get(index, idle) for index in range(len(steps))),
+    )
+    return Schedule(fields)
+
+
 @aggregate
 @strip_annotate
 class Schedule:
@@ -313,310 +610,9 @@ class Schedule:
     _waits: gl.constexpr
 
     @gluon.constexpr_function
-    def __init__(self, tuning_cfg, layout, K, epilogue_groups=None):
-        tc = tuning_cfg
-        fc = tc.func_cfg
-        nm, nn = _v(layout.num_m_slots), _v(layout.num_n_slots)
-        num_panes = nm * nn
-        num_k = layout.num_k_tiles(K)
-
-        component_present = tuple(
-            not c.is_scale.value or bool(fc.has_scale(c.operand_index.value))
-            for c in COMPONENTS
-        )
-        num_buffers = tuple(
-            tc.num_buffers(c.operand_index.value, c.is_scale.value) for c in COMPONENTS
-        )
-        scale_slot_span = _v(layout.scale_slot_span)
-        buffer_live_span = tuple(
-            (d - 1) * _scale_r(scale_slot_span, c) + 1
-            for d, c in zip(num_buffers, COMPONENTS)
-        )
-        load_to_mfma_distance = tuple(
-            s if layout.component_via_lds(c) else s - 1
-            for s, c in zip(buffer_live_span, COMPONENTS)
-        )
-
-        depth, buffer_period, reg_buffer_period, copy_period = 0, 1, 1, 1
-        for component_index, c in enumerate(COMPONENTS):
-            if component_present[component_index]:
-                r = _scale_r(scale_slot_span, c)
-                depth = max(depth, buffer_live_span[component_index])
-                buffer_period = math.lcm(
-                    buffer_period, num_buffers[component_index] * r
-                )
-                copy_period = math.lcm(copy_period, r)
-                if not layout.component_via_lds(c):
-                    reg_buffer_period = math.lcm(
-                        reg_buffer_period, num_buffers[component_index] * r
-                    )
-        k_unroll = _v(tc.K_UNROLL)
-        check(k_unroll >= 1, "K_UNROLL must be at least 1")
-        unroll = math.lcm(k_unroll, buffer_period)
-
-        fill_mid = bool(_v(tc.SCALE_FILL_MID)) and nm == 2 and nn == 2
-        slots = tuple(
-            CompSlot(c, slot)
-            for c in COMPONENTS
-            for slot in range(nm if c.operand_index.value == A else nn)
-        )
-        first_slots = {
-            cs
-            for cs in slots
-            if component_present[cs.component.index()]
-            and cs.index.value % _scale_q(scale_slot_span, cs.component) == 0
-        }
-        # The pane index that issues each component slot's buffer load.
-        buffer_load_pane = {
-            cs: (
-                (1, 2)[cs.index.value]
-                if fill_mid and cs.component.is_scale.value
-                else _payload_buffer_load_pane(
-                    nm, nn, cs.component.operand_index.value, cs.index.value
-                )
-            )
-            for cs in slots
-        }
-        # Every mapped pane exists, and no pane copies two slots of one component: a
-        # pane carries one optional copy per component. Components may share a pane.
-        pane_copies = {
-            (comp_slot.component, pane_index)
-            for comp_slot, pane_index in buffer_load_pane.items()
-        }
-        check(
-            len(pane_copies) == len(buffer_load_pane)
-            and all(0 <= pane_index < num_panes for _, pane_index in pane_copies),
-            f"buffer-load panes are not a valid mapping for {nm} x {nn} slots",
-        )
-        # Per pane index, the slot of each component it buffer-loads, or None.
-        buffer_load_slots = _by_pane_index(buffer_load_pane, first_slots, num_panes)
-        # A slot is DS-read in the pane that buffer-loads its operand's payload slot.
-        # Only LDS components have a DS read: the MFMA reads a register ring itself.
-        ds_read_pane = {
-            cs: buffer_load_pane[
-                CompSlot(
-                    A_PAYLOAD if cs.component.operand_index.value == A else B_PAYLOAD,
-                    cs.index.value,
-                )
-            ]
-            for cs in slots
-        }
-        ds_read_slots = _by_pane_index(
-            ds_read_pane,
-            {cs for cs in first_slots if layout.component_via_lds(cs.component)},
-            num_panes,
-        )
-
-        scheme = int(_v(tc.WAIT_COMMIT_SCHEME))
-        commit = (
-            scheme == int(WaitCommitScheme.PER_OP),
-            scheme == int(WaitCommitScheme.PER_PANE),
-            scheme
-            in (
-                int(WaitCommitScheme.PER_STAGE_WARP_PIPELINE),
-                int(WaitCommitScheme.PER_STAGE_WHOLE),
-            ),
-            scheme == int(WaitCommitScheme.PER_STAGE_WHOLE),
-        )
-        static_remainder = bool(_v(tc.UNROLL_EPILOGUE))
-        static_drain = (
-            buffer_period <= 3
-            and reg_buffer_period == 1
-            and _v(fc.output_quant) is None
-        )
-        if epilogue_groups is None:
-            epilogue_groups = int(
-                bool(_v(layout.epilogue_inputs_via_lds))
-                and bool(fc.applies_gammas() or fc.applies_bias())
-            )
-
-        def step_plan(kind, stage, phase):
-            return _step_plan(
-                layout,
-                component_present,
-                scale_slot_span,
-                load_to_mfma_distance,
-                depth,
-                buffer_load_slots,
-                ds_read_slots,
-                commit,
-                kind,
-                stage,
-                phase,
-            )
-
-        def reach(x):
-            # How far back the waits of step x reach: per wait, the smallest F among
-            # the LDS components it DS-reads, whose copy is the newest it needs; the
-            # largest over the step's waits, or 0 when none needs a copy.
-            needs = [
-                [
-                    load_to_mfma_distance[component_index]
-                    for component_index, slot in enumerate(slots)
-                    if slot is not None
-                    and (x + 1) % _scale_r(scale_slot_span, COMPONENTS[component_index])
-                    == 0
-                ]
-                for slots in ds_read_slots
-            ]
-            if commit[2]:
-                needs = [[f for fs in needs for f in fs]]
-            return max((min(fs) for fs in needs if fs), default=0)
-
-        # Peel through the last early step whose wait differs from its steady twin's,
-        # in the immediate or in the loads its window holds (PIPELINE.md, Peeling).
-        # From step `first_steady` on every component copies, so a step whose window
-        # starts there or later is steady: only steps below `bound` can differ, and
-        # their twins sit in the `copy_period` steps after it. `reach(x) <= max(F)`,
-        # so only steps below `max(F) - min(F) - 1` can fail.
-        peeled = 1
-        present = [f for f, p in zip(load_to_mfma_distance, component_present) if p]
-        first_steady = -min(present)
-        bound = 1
-        for x in range(max(present) + first_steady - 1):
-            if x + 1 - reach(x) < first_steady:
-                bound = x + 1
-        if bound > 1:
-            early = []
-            for x in range(-depth, bound + copy_period):
-                kind = StepKind.PEELED if x >= 0 else StepKind.PROLOGUE
-                early.append((x, x) + step_plan(kind, x, x)[2:])
-            waits = _compute_wait_plan(
-                [early], load_to_mfma_distance, commit[2], num_panes, windows=True
-            )
-            for x in range(bound):
-                twin = x + copy_period * -(-(bound - x) // copy_period)
-                if waits.get(x) != waits.get(twin):
-                    peeled = x + 1
-
-        self._component_present = gl.constexpr(component_present)
-        self._num_buffers = gl.constexpr(num_buffers)
-        self._scale_slot_span = gl.constexpr(scale_slot_span)
-        self._load_to_mfma_distance = gl.constexpr(load_to_mfma_distance)
-        self._ds_read_in_mfma = gl.constexpr(
-            tuple(
-                bool(tc.ds_read_in_mfma(c.operand_index.value, c.is_scale.value))
-                for c in COMPONENTS
-            )
-        )
-        self._buffer_load_slots = gl.constexpr(buffer_load_slots)
-        self._ds_read_slots = gl.constexpr(ds_read_slots)
-        self.num_k = gl.constexpr(num_k)
-        self.depth = gl.constexpr(depth)
-        self.unroll = gl.constexpr(unroll)
-        self.peeled = gl.constexpr(peeled)
-        self.buffer_period = gl.constexpr(buffer_period)
-        self.reg_buffer_period = gl.constexpr(reg_buffer_period)
-        self.commit_per_copy = gl.constexpr(commit[0])
-        self.commit_per_pane = gl.constexpr(commit[1])
-        self.commit_per_tile = gl.constexpr(commit[2])
-        self.tile_commit_after_mfma = gl.constexpr(commit[3])
-        self._soff_unroll = gl.constexpr(bool(_v(tc.SOFF_UNROLL)))
-        self.static_remainder = gl.constexpr(static_remainder)
-        self.static_drain = gl.constexpr(static_drain)
-        self.epilogue_groups = gl.constexpr(epilogue_groups)
-
-        drain_phases = buffer_period if static_drain else 1
-        # Emitted bodies per kind, in `StepKind` order; none depends on `num_k`.
-        step_counts = (
-            depth,
-            peeled,
-            unroll,
-            unroll - 1 if static_remainder else 1,
-            drain_phases * (depth - 1),
-        )
-        self._step_counts = gl.constexpr(step_counts)
-
-        main = num_k - depth
-        if main < peeled + unroll:
-            self._steps = gl.constexpr(None)
-            self._active = gl.constexpr(None)
-            self._loads = gl.constexpr(None)
-            self._commits = gl.constexpr(None)
-            self._waits = gl.constexpr(None)
-            return
-
-        # One row per emitted body, in `_row` order: (kind, stage, phase, ki).
-        steps = [(int(StepKind.PROLOGUE), x, x, 0) for x in range(-depth, 0)]
-        steps += [(int(StepKind.PEELED), x, x, 0) for x in range(peeled)]
-        steps += [(int(StepKind.LOOP), None, peeled + u, u) for u in range(unroll)]
-        if static_remainder:
-            steps += [
-                (int(StepKind.REMAINDER), None, peeled + u, u)
-                for u in range(unroll - 1)
-            ]
-        else:
-            steps.append((int(StepKind.REMAINDER), None, 0, 0))
-        steps += [
-            (
-                int(StepKind.DRAIN),
-                j,
-                num_k - depth + j,
-                p + j - peeled if static_drain else 0,
-            )
-            for p in range(drain_phases)
-            for j in range(depth - 1)
-        ]
-        check(len(steps) == sum(step_counts), "step table count mismatch")
-        plans = [step_plan(s[0], s[1], s[2]) for s in steps]
-
-        loop = depth + peeled
-        remainder = loop + unroll
-        drain = len(steps) - drain_phases * (depth - 1)
-        remaining = main - peeled
-        iters, rem = remaining // unroll, remaining % unroll
-
-        def entry(index, step):
-            return (index, step) + plans[index][2:]
-
-        head = [entry(i, steps[i][1]) for i in range(loop)]
-        head += [
-            entry(loop + u, peeled + it * unroll + u)
-            for it in range(iters)
-            for u in range(unroll)
-        ]
-        base = peeled + iters * unroll
-
-        def tail(count):
-            return [
-                entry(remainder + (u if static_remainder else 0), base + u)
-                for u in range(count)
-            ]
-
-        phase = main % buffer_period if static_drain else 0
-        executed = head + tail(rem)
-        executed.append((None, None, ((),), (((),) * epilogue_groups,), ()))
-        executed += [
-            entry(drain + phase * (depth - 1) + j, main + j) for j in range(depth - 1)
-        ]
-        orders = [executed]
-        longest = unroll - 1 if static_remainder else 1
-        if rem < longest:
-            orders.append(head + tail(longest))
-        waits = _compute_wait_plan(orders, load_to_mfma_distance, commit[2], num_panes)
-        for p in range(drain_phases):
-            for j in range(depth - 1):
-                executed_copy = drain + phase * (depth - 1) + j
-                if executed_copy in waits:
-                    waits[drain + p * (depth - 1) + j] = waits[executed_copy]
-        for index, (tile, pane_waits) in waits.items():
-            if index >= loop:
-                waits[index] = (
-                    None if tile is None else min(_MAX_POST_JOIN_WAIT, tile),
-                    tuple(
-                        None if w is None else min(_MAX_POST_JOIN_WAIT, w)
-                        for w in pane_waits
-                    ),
-                )
-        idle = (None, (None,) * num_panes)
-
-        self._steps = gl.constexpr(tuple(steps))
-        self._active = gl.constexpr(tuple(plan[0] for plan in plans))
-        self._loads = gl.constexpr(tuple(plan[1] for plan in plans))
-        self._commits = gl.constexpr(tuple(plan[3] for plan in plans))
-        self._waits = gl.constexpr(
-            tuple(waits.get(index, idle) for index in range(len(steps)))
-        )
+    def __init__(self, fields):
+        for name in type(self).__aggregate_fields__:
+            setattr(self, name, gl.constexpr(fields[name]))
 
     @gluon.constexpr_function
     def prologue_step(self, x):

@@ -9,7 +9,10 @@ that file stays below 2000 lines; the helpers are unchanged.
 """
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule, StepKind
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import (
+    StepKind,
+    compute_schedule,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -33,7 +36,7 @@ def _plain(value):
 
 def _schedule(tc, layout, num_k=1, epilogue_groups=0):
     """The build's schedule for ``num_k`` K tiles; one tile still gives its sizing."""
-    return Schedule(tc, layout, num_k * _plain(tc.BLOCK_K), epilogue_groups)
+    return compute_schedule(tc, layout, num_k * _plain(tc.BLOCK_K), epilogue_groups)
 
 
 def _executed_step(schedule, num_k, k_step):
@@ -92,25 +95,23 @@ def _audit_buffer_schedule(tc, layout, num_k, epilogue_groups=0):
             if tile < nn:
                 payloads.append((B_PAYLOAD, tile))
     has_scale = {operand: _plain(tc.func_cfg.has_scale(operand)) for operand in (A, B)}
+    scale_slot_k = maybe_unwrap(layout.scale_slot_k)
+    scale_slot_nonk = maybe_unwrap(layout.scale_slot_nonk)
+    slot_nonk = maybe_unwrap(layout.accumulator_fragment_shape_pane)
+    component_via_lds = maybe_unwrap(layout.component_via_lds)
     depths, rs, via_lds, producer_phases = {}, {}, {}, {}
     load_to_mfma_distances = {}
     for component in COMPONENTS:
         operand, is_scale = component.operand_index.value, component.is_scale.value
         depths[component] = _plain(tc.num_buffers(operand, is_scale))
         rs[component] = (
-            _plain(layout.scale_slot_k(operand)) // _plain(layout.scale_block_k)
-            if is_scale
-            else 1
+            scale_slot_k[operand] // _plain(layout.scale_block_k) if is_scale else 1
         )
-        via_lds[component] = _plain(layout.component_via_lds(component))
+        via_lds[component] = component_via_lds[component.index()]
         live_span = (depths[component] - 1) * rs[component] + 1
         load_to_mfma_distances[component] = live_span - int(not via_lds[component])
         producer_phases[component] = -load_to_mfma_distances[component] % rs[component]
-    qs = {
-        operand: _plain(layout.scale_slot_nonk(operand))
-        // _plain(layout.slot_nonk(operand))
-        for operand in (A, B)
-    }
+    qs = {operand: scale_slot_nonk[operand] // slot_nonk[operand] for operand in (A, B)}
     payload_panes = {
         (component, tile): pane for pane, (component, tile) in enumerate(payloads)
     }

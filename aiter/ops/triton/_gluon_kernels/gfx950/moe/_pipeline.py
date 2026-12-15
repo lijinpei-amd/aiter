@@ -235,30 +235,23 @@ def _init_ring(pc, component):
     is_scale: gl.constexpr = component.is_scale
     ring = ()
     if require_constexpr(
-        sched.component_present(component) and layout.component_in_reg(component)
+        sched.component_present(component)
+        and not layout.component_via_lds[component.index()]
     ):
-        ty: gl.constexpr = (
-            layout.scale_fragment_dtype(op)
-            if is_scale
-            else pc.func_cfg.operand_storage_ty(op)
-        )
-        ring_layout: gl.constexpr = (
-            layout.scale_reg_fragment_layout(op)
-            if is_scale
-            else layout.fragment_layout(op, False)
-        )
+        if require_constexpr(is_scale):
+            ty: gl.constexpr = gl.int32 if layout.scale_packed_ok[op] else gl.uint8
+            shape: gl.constexpr = layout.scale_fragment_shape_slot[op]
+            ring_layout: gl.constexpr = layout.scale_reg_fragment_layout(op)
+        else:
+            ty: gl.constexpr = pc.func_cfg.operand_storage_ty(op)
+            shape: gl.constexpr = layout.payload_storage_shape_slot[op]
+            ring_layout: gl.constexpr = layout.payload_fragment_layout[op]
         for _ in gl.static_range(
             sched.num_buffers(component)
-            * layout.num_slots(op)
+            * layout.num_slots[op]
             * sched.steps_per_buffer(component)
         ):
-            ring += (
-                gl.zeros(
-                    layout.fragment_shape_slot(op, is_scale),
-                    ty,
-                    ring_layout,
-                ),
-            )
+            ring += (gl.zeros(shape, ty, ring_layout),)
     return ring
 
 
@@ -310,7 +303,7 @@ def _load_comp(
                 * hbm_step
                 * (pc.func_cfg.operand_storage_ty(op).primitive_bitwidth // 8)
             )
-        if require_constexpr(layout.component_via_lds(component)):
+        if require_constexpr(layout.component_via_lds[component.index()]):
             buf = _index(sched, ds_read_tile, STEP, component, True)
             if require_constexpr(is_scale):
                 pc.lds_ptrs.buffer_load_scale(op, True, buf, slot, ptr, offs, soff)
@@ -331,8 +324,7 @@ def _load_comp(
                 ring,
                 fragments,
                 (
-                    sched.register_index(STEP, component, True)
-                    * layout.num_slots(op)
+                    sched.register_index(STEP, component, True) * layout.num_slots[op]
                     + slot
                 )
                 * sched.steps_per_buffer(component),
@@ -505,12 +497,12 @@ def _take_operand_pairs(
     # An LDS component's fragments come from its DS reads, `payload` / `scale`; a
     # register component's straight from its ring, buffer PAYLOAD_BUFFER /
     # SCALE_BUFFER of `buffers`.
-    num_slots: gl.constexpr = layout.num_slots(operand)
+    num_slots: gl.constexpr = layout.num_slots[operand]
     r: gl.constexpr = layout.scale_slot_span[operand][1]
     has_scale: gl.constexpr = tc.func_cfg.has_scale(operand)
-    payload_in_reg: gl.constexpr = layout.component_in_reg(Component(operand, False))
-    scale_in_reg: gl.constexpr = has_scale and layout.component_in_reg(
-        Component(operand, True)
+    payload_in_reg: gl.constexpr = not layout.component_via_lds[2 * operand]
+    scale_in_reg: gl.constexpr = (
+        has_scale and not layout.component_via_lds[2 * operand + 1]
     )
     if require_constexpr(payload_in_reg):
         p = buffers[operand][PAYLOAD_BUFFER * num_slots + slot]
@@ -728,7 +720,8 @@ def _final_operand(pc, buffers, regs, operand: gl.constexpr):
     in_payload = regs.a_payload if operand == 0 else regs.b_payload
     in_scale = regs.a_scale if operand == 0 else regs.b_scale
     out_payload, out_scale = (), ()
-    for slot in gl.static_range(layout.num_slots(operand)):
+    num_slots: gl.constexpr = layout.num_slots[operand]
+    for slot in gl.static_range(num_slots):
         pairs = _take_operand_pairs(
             in_payload,
             in_scale,

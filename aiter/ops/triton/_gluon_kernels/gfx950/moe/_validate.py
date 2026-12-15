@@ -15,9 +15,16 @@ Validation reads all three, so it sits after them in the import order.
 
 from triton.experimental import gluon
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import MX_GROUP, check
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
+    MX_GROUP,
+    check,
+    check_tile_extent,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    compute_kernel_layout,
+    scale_slot_extents,
+)
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     LDS_CAP_BYTES,
     LDS_EPILOGUE_RESERVE_BYTES,
@@ -33,24 +40,164 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 )
 
 __all__ = [
+    "compute_layout_and_schedule",
     "validate",
     "validate_buffer_counts",
+    "validate_kernel_config",
     "validate_layout",
     "validate_pipeline",
     "validate_resources",
+    "validate_tile_extents",
 ]
 
 
 @gluon.constexpr_function
-def validate(tc, N, K, layout=None):
-    """Validate one build: the tuning enums, the layout and the resource budgets.
+def _is_pow2(x):
+    return (
+        isinstance(x, int)
+        and not isinstance(x, bool)
+        and x > 0
+        and (x & (x - 1)) == 0
+    )
 
-    ``layout`` is ``KernelLayout(tc)``; a caller that already holds it passes it in,
-    anything else gets one computed here. That optionality is why it comes last here
-    rather than right after ``tc`` as everywhere else.
+
+@gluon.constexpr_function
+def validate_kernel_config(tuning_cfg):
+    """Validate tile geometry using the tuning config and its function config."""
+    tc = tuning_cfg
+    BM, BN, BK = tc.BLOCK_M.value, tc.BLOCK_N.value, tc.BLOCK_K.value
+    SLOT_M, SLOT_N = tc.SLOT_M.value, tc.SLOT_N.value
+    instr = tc.mfma_instr_shape.value
+    warps = tc.warps_per_cta.value
+    tiles_per_warp = tc.tiles_per_warp.value
+    slot_nonk = (SLOT_M, SLOT_N)
+    scale_block_k = BK // MX_GROUP
+
+    check(len(instr) == 3, f"mfma_instr_shape must have length 3, got {instr}")
+    check(len(warps) == 2, f"warps_per_cta must have length 2, got {warps}")
+    check(
+        len(tiles_per_warp) == 2,
+        f"tiles_per_warp must have length 2, got {tiles_per_warp}",
+    )
+    check(
+        BM > 0 and BN > 0 and BK > 0,
+        f"BLOCK_M/N/K must be positive, got {(BM, BN, BK)}",
+    )
+    check(
+        SLOT_M > 0 and SLOT_N > 0, f"SLOT_M/N must be positive, got {(SLOT_M, SLOT_N)}"
+    )
+    check(
+        instr[0] > 0 and instr[1] > 0 and instr[2] > 0,
+        f"mfma_instr_shape entries must be positive, got {instr}",
+    )
+    check(
+        warps[0] > 0 and warps[1] > 0,
+        f"warps_per_cta entries must be positive, got {warps}",
+    )
+    check(
+        tiles_per_warp[0] > 0 and tiles_per_warp[1] > 0,
+        f"tiles_per_warp entries must be positive, got {tiles_per_warp}",
+    )
+    check(
+        BK % instr[2] == 0,
+        f"BLOCK_K {BK} must be a multiple of MFMA K {instr[2]}",
+    )
+    check(BK % MX_GROUP == 0, f"BLOCK_K {BK} must be a multiple of {MX_GROUP}")
+    check(BM % SLOT_M == 0, f"SLOT_M {SLOT_M} must divide BLOCK_M {BM}")
+    check(BN % SLOT_N == 0, f"SLOT_N {SLOT_N} must divide BLOCK_N {BN}")
+    for name, val in (
+        ("BLOCK_M", BM),
+        ("BLOCK_N", BN),
+        ("BLOCK_K", BK),
+        ("SLOT_M", SLOT_M),
+        ("SLOT_N", SLOT_N),
+        ("mfma_instr_shape[0]", instr[0]),
+        ("mfma_instr_shape[1]", instr[1]),
+        ("mfma_instr_shape[2]", instr[2]),
+        ("warps_per_cta[0]", warps[0]),
+        ("warps_per_cta[1]", warps[1]),
+        ("tiles_per_warp[0]", tiles_per_warp[0]),
+        ("tiles_per_warp[1]", tiles_per_warp[1]),
+    ):
+        check(_is_pow2(val), f"{name} ({val}) must be a power of two")
+    for idx in (0, 1):
+        axis = "MN"[idx]
+        slot, gran = slot_nonk[idx], instr[idx] * warps[idx] * tiles_per_warp[idx]
+        check(
+            slot % gran == 0,
+            f"SLOT_{axis} {slot} must be a multiple of "
+            f"instr[{idx}]*warps[{idx}]*tiles[{idx}] = {gran}",
+        )
+        if not tc.preshuffled(idx, True):
+            continue
+        tile = (BM, BN)[idx]
+        nonk, sk, stage_k = scale_slot_extents(tc, idx, preshuffled=True)
+        check(
+            tile >= nonk >= slot,
+            f"BLOCK_{axis} >= SCALE_SLOT_{axis} >= SLOT_{axis} is required",
+        )
+        check(
+            tile % nonk == 0 and nonk % slot == 0,
+            f"SCALE_SLOT_{axis} must divide BLOCK_{axis} and be a multiple of "
+            f"SLOT_{axis}",
+        )
+        check(
+            _is_pow2(nonk),
+            f"SCALE_SLOT_{axis} ({nonk}) must be a power of two",
+        )
+        check(
+            nonk % 32 == 0,
+            f"SCALE_SLOT_{axis} must contain whole 32-row stripes",
+        )
+        check(
+            sk >= stage_k,
+            "SCALE_SLOT_K must be at least 8 (K256) and at least BLOCK_K / 32",
+        )
+        check(
+            _is_pow2(sk) and sk % scale_block_k == 0,
+            "SCALE_SLOT_K must be a power of two and a multiple of BLOCK_K / 32",
+        )
+    return True
+
+
+@gluon.constexpr_function
+def validate_tile_extents(tuning_cfg, *, N=None, K=None):
+    """Check that the supplied launch extents contain whole tiles."""
+    if K is not None:
+        check_tile_extent(K, tuning_cfg.BLOCK_K.value, "K")
+    if N is not None:
+        check_tile_extent(N, tuning_cfg.BLOCK_N.value, "N")
+    return True
+
+
+@gluon.constexpr_function
+def compute_layout_and_schedule(func_cfg, tuning_cfg, K, *, N=None):
+    """Build a tile's layout and schedule from its paired configs.
+
+    Tile geometry is checked before layout construction. Pass N to also check
+    the launch extents, resources and the schedule's minimum K.
     """
+    validate_kernel_config(tuning_cfg)
+    layout = compute_kernel_layout(tuning_cfg, func_cfg)
+    if N is not None:
+        _validate_launch(tuning_cfg, N, K, layout)
+    schedule = compute_schedule(tuning_cfg, layout, K)
+    if N is not None:
+        validate_pipeline(tuning_cfg, layout, K, schedule)
+    return layout, schedule
+
+
+@gluon.constexpr_function
+def validate(tc, N, K, layout=None):
+    """Validate the configs, layout and launch extents."""
+    validate_kernel_config(tc)
     if layout is None:
-        layout = KernelLayout(tc)
+        layout = compute_kernel_layout(tc)
+    return _validate_launch(tc, N, K, layout)
+
+
+@gluon.constexpr_function
+def _validate_launch(tc, N, K, layout):
     fc = tc.func_cfg
     BK = tc.BLOCK_K.value
 
@@ -220,21 +367,19 @@ def validate_layout(tc, layout, N, K):
     )
     validate_buffer_counts(tc)
 
-    # -- host preconditions (no N tail, no K tail; only the even case exists) --
-    check(N % BN == 0, f"N {N} % BLOCK_N {BN} != 0; the wrapper must fall back")
-    check(K % BK == 0, f"K {K} % BLOCK_K {BK} != 0; the wrapper must fall back")
+    validate_tile_extents(tc, N=N, K=K)
 
-    # -- shuffled scale K extent; KernelLayout asserts the tile and slot geometry --
+    # -- shuffled scale K extent --
     for idx in (0, 1):
         if tc.preshuffled(idx, True):
             check(
-                K // MX_GROUP % layout.scale_slot_k(idx) == 0,
+                K // MX_GROUP % layout.scale_slot_k.value[idx] == 0,
                 "K must contain complete SCALE_SLOT_K tiles",
             )
 
     # -- shuffled A scale tile: whole 32-row stripes and MFMA 16x16x128 --
     if tc.preshuffled(0, True):
-        nonk = layout.scale_slot_nonk(0)
+        nonk = layout.scale_slot_nonk.value[0]
         check(
             nonk > 0 and nonk % 32 == 0,
             f"A_SCALE_SORTED_SHUFFLED needs the A scale slot M extent ({nonk}) to be a "
@@ -253,7 +398,7 @@ def validate_layout(tc, layout, N, K):
 
     # -- shuffled B scale tile: whole 32-row stripes --
     if tc.preshuffled(1, True):
-        nonk = layout.scale_slot_nonk(1)
+        nonk = layout.scale_slot_nonk.value[1]
         check(
             nonk > 0 and nonk % 32 == 0,
             f"B_SCALE_SHUFFLED needs the B scale slot N extent ({nonk}) to be a "
@@ -413,13 +558,13 @@ def validate_resources(tc, layout):
 def validate_pipeline(tc, layout, K, schedule=None):
     """Validate the live component rings, copy ownership and runtime-loop lower bound.
 
-    ``schedule`` is ``Schedule(tc, layout, K)``; a caller that already holds it passes
+    ``schedule`` is ``compute_schedule(tc, layout, K)``; a caller that already holds it passes
     it in, anything else gets one built here once the ring depths are known to be
     sound.
     """
     validate_buffer_counts(tc)
     if schedule is None:
-        schedule = Schedule(tc, layout, K)
+        schedule = compute_schedule(tc, layout, K)
     num_k = schedule.num_k.value
     depth = schedule.depth.value
     peeled = schedule.peeled.value

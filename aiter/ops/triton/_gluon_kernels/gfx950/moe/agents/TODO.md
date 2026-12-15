@@ -574,7 +574,7 @@ Precondition). The constexpr `K` (`CFG_K`) still reaches the live kernel in four
 1. `validate` and `validate_pipeline`, as `static_assert`s: `K % BLOCK_K`, whole
    `SCALE_SLOT_K` tiles, the minimum `num_k`. The host already runs both for each `K`
    (`_validate_launch_config`), so the kernel can drop the parts that read `K`.
-2. `Schedule(tc, layout, K)`: build it for any valid `num_k`, a multiple of `lcm(R)` of
+2. `compute_schedule(tc, layout, K)`: build it for any valid `num_k`, a multiple of `lcm(R)` of
    at least `depth + peeled + unroll`. `num_k` reaches the code only modulo `R`
    (`final_register_index`, the drain's and final MFMA's `PHASE` and `K_PHASE`), and
    `validate` makes `num_k % R == 0`.

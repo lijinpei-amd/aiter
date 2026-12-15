@@ -83,14 +83,12 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _PipelineRegFragments,
     _run_buffered_pipeline,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     TileSched,
     WeightGuHbmLayout,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
-    validate,
-    validate_pipeline,
+    compute_layout_and_schedule,
 )
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
     pid_grid,
@@ -120,20 +118,16 @@ def _moe_gemm_body(
     grid_n,
     func_cfg,
     tuning_cfg,
-    layout,
     N: gl.constexpr,
     K: gl.constexpr,
     NUM_K,
     half_cfg=None,
-    half_layout=None,
 ):
     """Map the program to its tile and run the tile.
 
-    ``half_cfg`` and ``half_layout`` are the half-height tile's config and layout, or
-    None. With them, an M block that holds at most ``half_cfg.BLOCK_M`` rows runs that
-    tile instead of the ``tuning_cfg`` one. The N grid is then the half-height tile's,
-    and the ``tuning_cfg`` tile covers its N block in ``half_cfg.BLOCK_N /
-    tuning_cfg.BLOCK_N`` passes.
+    When ``half_cfg`` is present, an M block with at most ``half_cfg.BLOCK_M`` rows
+    uses the half-height tile. Its N grid covers each N block of the full tile
+    in ``half_cfg.BLOCK_N / tuning_cfg.BLOCK_N`` passes.
     """
     gl.static_assert(tuning_cfg.HALF_M_TILE == (half_cfg is not None))
     pid = gl.program_id(0)
@@ -242,7 +236,6 @@ def _moe_gemm_body(
                 start_m,
                 func_cfg,
                 half_cfg,
-                half_layout,
                 N,
                 K,
                 NUM_K * tuning_cfg.BLOCK_K // half_cfg.BLOCK_K,
@@ -268,7 +261,6 @@ def _moe_gemm_body(
             start_m,
             func_cfg,
             tuning_cfg,
-            layout,
             N,
             K,
             NUM_K,
@@ -295,7 +287,6 @@ def _moe_gemm_body(
                 start_m,
                 func_cfg,
                 tuning_cfg,
-                layout,
                 N,
                 K,
                 NUM_K,
@@ -319,7 +310,6 @@ def _moe_gemm_tile(
     start_m,
     func_cfg,
     tuning_cfg,
-    layout,
     N: gl.constexpr,
     K: gl.constexpr,
     NUM_K,
@@ -327,9 +317,11 @@ def _moe_gemm_tile(
     """Compute one tile: M block ``block_id`` of expert ``expt_id`` (``BLOCK_M`` rows
     of ``tuning_cfg``) by N block ``pid_n``, then run its epilogue. ``pid_m`` is the
     block's index in ``BLOCK_M`` blocks, which addresses sorted A scales."""
-    gl.static_assert(validate(tuning_cfg, N, K, layout))
-    schedule = Schedule(tuning_cfg, layout, K)
-    gl.static_assert(validate_pipeline(tuning_cfg, layout, K, schedule))
+    layout_and_schedule: gl.constexpr = compute_layout_and_schedule(
+        func_cfg, tuning_cfg, K, N=N
+    )
+    layout = layout_and_schedule[0]
+    schedule = layout_and_schedule[1]
 
     # Issued right after the routing scalars it depends on: the gather's table loads are
     # the longest-latency thing in the prologue, so everything below overlaps with them.
@@ -360,8 +352,8 @@ def _moe_gemm_tile(
     lds_ptrs = LDSManager.alloc(func_cfg, tuning_cfg, layout)
 
     # per-fill pointer bumps (K is the contiguous axis of every operand)
-    a_step: gl.constexpr = layout.payload_hbm_step(0)
-    b_step: gl.constexpr = layout.payload_hbm_step(1)
+    a_step: gl.constexpr = layout.payload_hbm_step[0]
+    b_step: gl.constexpr = layout.payload_hbm_step[1]
     s_step: gl.constexpr = layout.scale_block_k
 
     hbm_ptrs = _PipelinePointers(

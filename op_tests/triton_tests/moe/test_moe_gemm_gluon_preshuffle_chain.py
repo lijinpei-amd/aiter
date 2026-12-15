@@ -10,7 +10,7 @@ import re
 import pytest
 import torch
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     DtypeQuant,
@@ -569,8 +569,9 @@ def test_gemm1_to_gemm2_preshuffled_chain_bit_exact(
 
 
 def test_gemm2_preshuffled_a_register_path_bm16_mxfp4(clean_env, device="cuda"):
-    """BM=16, BK=256 MXFP4 places A in registers (component_in_reg(A_PAYLOAD)=True).
-    Verify bit-exact correctness and ISA (register buffer_load_dwordx4, no convert_layout)."""
+    """BM=16, BK=256 MXFP4 places the A payload in registers.
+    Verify bit-exact correctness and ISA (register buffer_load_dwordx4, no convert_layout).
+    """
     n1, k1 = 4096, 2048
     k2, n2 = n1 // 2, k1
     n_tokens, rdata, gindx, _ = _topk_routing(16, device, topk=4)
@@ -596,7 +597,7 @@ def test_gemm2_preshuffled_a_register_path_bm16_mxfp4(clean_env, device="cuda"):
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(cfg, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
-    assert not KernelLayout(tc).component_via_lds(A_PAYLOAD)
+    assert not compute_kernel_layout(tc).component_via_lds.value[A_PAYLOAD.index()]
 
     ref = torch.empty((1, m_routed, n2), dtype=torch.bfloat16, device=device)
     got = torch.empty((1, m_routed, n2), dtype=torch.bfloat16, device=device)

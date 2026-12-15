@@ -5,11 +5,11 @@ constructors and methods, and host Python, the code that decides what the kernel
 emits. The generated code, the `@gluon.jit` functions, takes whatever shape reads
 best for the kernel.
 
-## Fields, not accessors
+## Direct field access
 
-Read a stored value of an aggregate (`Schedule`, `KernelLayout`, the configs) as a
-public field. A method earns its place only when it computes something: it indexes
-by an argument, converts a component, or derives a value.
+Read stored aggregate values through fields. Index tuple fields at the call site
+and select the payload or scale field there. Use methods for computations, such
+as building an HBM offset grid or deriving a register layout.
 
 ```python
 #: Pipeline depth: the largest live span of a present component, in steps.
@@ -17,6 +17,9 @@ depth: gl.constexpr                  # set in __init__: self.depth = gl.constexp
 
 depth: gl.constexpr = sched.depth    # @gluon.jit code reads the field as is
 depth = sched.depth.value            # constexpr functions and host code take .value
+
+shape: gl.constexpr = layout.payload_storage_shape_slot[operand]
+shape = layout.payload_storage_shape_slot.value[operand]
 ```
 
 - Document a public field with a `#:` comment above its annotation.
@@ -26,6 +29,8 @@ depth = sched.depth.value            # constexpr functions and host code take .v
   [Unwrap by kind](#unwrap-by-kind)). A test that runs a jit body as `.fn` and keys
   on the values it computes passes the aggregate through `_HostView`
   (`test_moe_gemm_gluon_scale_layout.py`).
+- In JIT code, bind an indexed field to a `gl.constexpr` local when an operation
+  needs a boxed value, as `gl.static_range` does.
 
 ## Unwrap by kind
 
@@ -47,28 +52,26 @@ def num_k_tiles(self, K):          # a constexpr_function method
   lists and tuples, before the body runs, and hands the raw result back to host
   code, to another constexpr function and to an aggregate constructor. Only a
   `@gluon.jit` caller gets it re-wrapped.
-- **Accessors** return a raw value: `return self._x.value[idx]`, never a bare
-  `self._x`.
+- **Methods** unwrap stored fields before computing and return raw values.
 - **`.value` is the strict unwrap.** On a raw value it raises `AttributeError` at
   the first compile. An `IntEnum` has a `.value` too, so store enums as
   `int(enum)`: a raw enum would pass silently.
 - **A leftover `gl.constexpr` fails late.** Arithmetic on it still works and
   returns another `constexpr`, but `is None` is false, `len()` fails, `isinstance`
   misses, and its hash is `hash((value, type))`, so dict and set lookups miss.
-- **`maybe_unwrap` marks a real unknown.** `Schedule.__init__` keeps it on config
+- **`maybe_unwrap` marks a real unknown.** `compute_schedule` keeps it on config
   and layout fields because the schedule tests pass a duck-typed fake with raw
   fields.
 
-## One method for both operands
+## Operand and component order
 
-A method that applies to operand A and B takes the operand as an argument:
-`foobar(idx)`, written once. When it also differs between payload and scale, it
-takes `is_scale` as well: `foobar(idx, is_scale)`.
+Store per-operand fields in A/B order. Store per-component fields in
+`COMPONENTS` order. When a `Component` is available, index with `component.index()`.
 
 ```python
-func_cfg.has_scale(idx)                   # one method for A and B
-layout.fragment_shape_slot(idx, is_scale)  # one method for A/B and payload/scale
+num_slots = layout.num_slots[operand]
+via_lds = layout.component_via_lds[component.index()]
 ```
 
-Methods that already take a `Component`, such as
-`component_via_lds(component)`, satisfy the same rule.
+Share a computation between operands by taking the operand index or a
+`Component` as an argument.

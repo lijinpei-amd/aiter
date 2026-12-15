@@ -2,7 +2,7 @@
 
 The pipelined K loop is split across two files:
 
-- `_schedule.py`: `Schedule(tuning_cfg, layout, K)` precomputes every per-step decision
+- `_schedule.py`: `compute_schedule(tuning_cfg, layout, K)` precomputes every per-step decision
   once at build time into tables keyed by emitted step (`Step`).
 - `_pipeline.py`: `@gluon.jit` emitters read those tables via constexpr lookups and make
   no scheduling decisions themselves.
@@ -111,7 +111,7 @@ Note: `depth = max(L)`, not `max(F)`, so if the deepest ring is in registers, pr
 
 `WARP_PIPELINE=1` marks the regions as `TritonAMDGPUWarpPipeline` stages in loop steps only.
 
-**Slot ownership (`Schedule.__init__`)**:
+**Slot ownership (`compute_schedule`)**:
 - `buffer_load_pane`: at 2x2, payloads map `B0, A0, A1, B1` -> panes `0..3`; other split-both shapes map `A0, B0, A1, B1, ...`; unsplit-axis shapes map slot `i` of both operands to pane `i`. Scales follow their payload except `SCALE_FILL_MID` at 2x2 moves scale slot 0 -> pane 1 and slot 1 -> pane 2. A `Q > 1` scale slot is copied by its first slot only. Asserted: every slot maps to a valid pane and no pane copies two slots of one component.
 - `ds_read_pane`: same pane as that operand's payload copy (LDS components only), placed in `mem` or `mfma` per `DS_READ_*_IN_MFMA`.
 - **Unasserted invariant**: DS-read fragments append in pane order (`a += am + af`) and `_take_operand_pairs` indexes them by slot, so each component's DS-read panes must increase with slot index.

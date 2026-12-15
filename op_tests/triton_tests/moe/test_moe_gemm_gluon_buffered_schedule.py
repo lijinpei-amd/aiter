@@ -19,7 +19,10 @@ import pytest
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _pipeline as pipeline
 from aiter.ops.triton._gluon_kernels.gfx950.moe import moe_gemm as kernel
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule, StepKind
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import (
+    StepKind,
+    compute_schedule,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     A_SCALE,
@@ -102,7 +105,7 @@ class _Config(_ScheduleConfig):
 
     def sizing(self):
         """``(depth, peeled, unroll)``, which do not depend on K."""
-        schedule = Schedule(self, self, self.BLOCK_K)
+        schedule = compute_schedule(self, self, self.BLOCK_K)
         return (
             maybe_unwrap(schedule.depth),
             maybe_unwrap(schedule.peeled),
@@ -112,27 +115,37 @@ class _Config(_ScheduleConfig):
     def minimum_num_k(self):
         return sum(self.sizing())
 
-    def slot_nonk(self, operand):
-        return (self.SLOT_M, self.SLOT_N)[operand]
-
-    def scale_slot_nonk(self, operand):
-        return self.slot_nonk(operand) * self.slots_per_scale_slot[operand]
+    @property
+    def scale_slot_nonk(self):
+        return tuple(
+            extent * count
+            for extent, count in zip(
+                self.accumulator_fragment_shape_pane, self.slots_per_scale_slot
+            )
+        )
 
     @property
     def scale_block_k(self):
         return self.BLOCK_K // 32
 
-    def scale_slot_k(self, operand):
-        steps = self.scale_steps[operand] if self.has_scale(operand) else 1
-        return self.scale_block_k * steps
+    @property
+    def scale_slot_k(self):
+        return tuple(
+            self.scale_block_k
+            * (self.scale_steps[operand] if self.has_scale(operand) else 1)
+            for operand in (0, 1)
+        )
 
     def scale_r(self, operand):
         """``R``, the steps one scale slot spans: ``scale_slot_k / scale_block_k``."""
-        return self.scale_slot_k(operand) // self.scale_block_k
+        return self.scale_slot_k[operand] // self.scale_block_k
 
     def scale_q(self, operand):
         """``Q``, the slots one scale slot spans: ``scale_slot_nonk / slot_nonk``."""
-        return self.scale_slot_nonk(operand) // self.slot_nonk(operand)
+        return (
+            self.scale_slot_nonk[operand]
+            // self.accumulator_fragment_shape_pane[operand]
+        )
 
 
     def operand_storage_ty(self, operand):
@@ -214,7 +227,9 @@ class _Machine:
         q = tc.scale_q(operand) if is_scale else 1
         assert 0 <= tile < self.num_k, "HBM load exceeded the K strip"
         live_span = (tc.depths[component] - 1) * r + 1
-        load_to_mfma_distance = live_span - int(tc.component_in_reg(component))
+        load_to_mfma_distance = live_span - int(
+            not tc.component_via_lds[component.index()]
+        )
         assert tile == self.current_step + load_to_mfma_distance
         assert tile % r == 0 and mini % q == 0
         token = component, mini, tile
@@ -236,7 +251,7 @@ class _Machine:
             for mn in range(q)
             for k in range(r)
         )
-        if tc.component_via_lds(component):
+        if tc.component_via_lds[component.index()]:
             self.copy_events[token] = len(self.events) - 1
             key = component, mini, ring
             if key in self.lds:
@@ -306,8 +321,9 @@ class _Machine:
                 continue
             operand, mini = payload.component.operand_index.value, payload.index.value
             for component in (Component(operand, PAYLOAD), Component(operand, SCALE)):
-                if component in tc.active_components() and tc.component_via_lds(
-                    component
+                if (
+                    component in tc.active_components()
+                    and tc.component_via_lds[component.index()]
                 ):
                     if component.is_scale.value and (
                         self.ds_read_tile % tc.scale_r(operand)
@@ -419,7 +435,7 @@ class _Machine:
 def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
     machine = _Machine(tc, num_k)
     machine.runtime_ranges = []
-    schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups)
+    schedule = compute_schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups)
     per_tile = tc.WAIT_COMMIT_SCHEME in (
         WaitCommitScheme.PER_STAGE_WARP_PIPELINE,
         WaitCommitScheme.PER_STAGE_WHOLE,
@@ -505,7 +521,7 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
                     )
                 )
                 if component in tc.active_components()
-                and not tc.component_via_lds(component)
+                and not tc.component_via_lds[component.index()]
                 else ()
             )
             for component in (A_PAYLOAD, B_PAYLOAD, A_SCALE, B_SCALE)
@@ -768,7 +784,7 @@ def test_depth_two_direct_component_mfma_reads_its_ring(
         register_mask,
         unroll=2,
     )
-    assert Schedule(tc, tc, tc.BLOCK_K).load_to_mfma_distance(component) == 1
+    assert compute_schedule(tc, tc, tc.BLOCK_K).load_to_mfma_distance(component) == 1
     num_k = tc.minimum_num_k() + 1
     machine = _execute(tc, num_k, monkeypatch)
 
@@ -1006,7 +1022,7 @@ def _straight_line_waits(schedule, layout, last):
             )
             for c in COMPONENTS
             if schedule.ds_read_slot(pane, c) is not None
-            and layout.component_via_lds(c)
+            and maybe_unwrap(layout.component_via_lds)[c.index()]
             and schedule.ds_reads_at_phase(c, step)
         }
 
@@ -1103,7 +1119,7 @@ def _assert_minimal_peel(schedule, layout):
                 x + 1 - schedule.load_to_mfma_distance(c)
                 for c in COMPONENTS
                 if schedule.ds_read_slot(pane, c) is not None
-                and layout.component_via_lds(c)
+                and maybe_unwrap(layout.component_via_lds)[c.index()]
                 and schedule.ds_reads_at_phase(c, x)
             }
             for pane in range(panes)
@@ -1149,7 +1165,7 @@ def test_peeled_wait_prefix_is_minimal(scheme, register_mask, extra, shape, midd
         scheme, (2, 4, 6, 3), register_mask, shape=shape, middle=middle, **extra
     )
     unroll = tc.sizing()[2]
-    schedule = Schedule(tc, tc, (tc.minimum_num_k() + 2 * unroll) * tc.BLOCK_K)
+    schedule = compute_schedule(tc, tc, (tc.minimum_num_k() + 2 * unroll) * tc.BLOCK_K)
     _assert_minimal_peel(schedule, tc)
 
 
@@ -1191,7 +1207,7 @@ def test_no_step_commits_an_empty_group(scheme, register_mask, extra):
     """
     tc = _Config(scheme, (2, 4, 6, 3), register_mask, middle=True, **extra)
     unroll = tc.sizing()[2]
-    schedule = Schedule(tc, tc, (tc.minimum_num_k() + 2 * unroll) * tc.BLOCK_K)
+    schedule = compute_schedule(tc, tc, (tc.minimum_num_k() + 2 * unroll) * tc.BLOCK_K)
     for step in _emitted_steps(schedule):
         for pane in range(tc.nm * tc.nn):
             groups = schedule.commits(step, pane)
@@ -1212,7 +1228,7 @@ def test_every_payload_tile_is_filled_exactly_once(nm, nn, middle):
     """
     tc = _Config(WaitCommitScheme.PER_OP, (3, 3, 3, 3), 0, shape=(nm, nn),
                  middle=middle)
-    schedule = Schedule(tc, tc, tc.BLOCK_K)
+    schedule = compute_schedule(tc, tc, tc.BLOCK_K)
     for component in COMPONENTS:
         operand = component.operand_index.value
         num_slots = nm if operand == A else nn
@@ -1243,8 +1259,8 @@ def test_scale_fill_mid_moves_only_the_scale_buffer_load_panes(shape):
     """
     off = _Config(WaitCommitScheme.PER_OP, (3, 3, 3, 3), 0, shape=shape, middle=False)
     on = _Config(WaitCommitScheme.PER_OP, (3, 3, 3, 3), 0, shape=shape, middle=True)
-    off_schedule = Schedule(off, off, off.BLOCK_K)
-    on_schedule = Schedule(on, on, on.BLOCK_K)
+    off_schedule = compute_schedule(off, off, off.BLOCK_K)
+    on_schedule = compute_schedule(on, on, on.BLOCK_K)
     nm, nn = shape
     for component in (A_PAYLOAD, B_PAYLOAD):
         slots = range(nm if component.operand_index.value == A else nn)
@@ -1279,7 +1295,7 @@ def test_scale_fill_mid_moves_only_the_scale_buffer_load_panes(shape):
 def test_epilogue_groups_stop_adding_slack_after_a_drain_producer():
     tc = _Config(WaitCommitScheme.PER_OP, (5, 5, 2, 2), 0, scales=False)
     K = (tc.minimum_num_k() + 3) * tc.BLOCK_K
-    two, none = Schedule(tc, tc, K, 2), Schedule(tc, tc, K, 0)
+    two, none = compute_schedule(tc, tc, K, 2), compute_schedule(tc, tc, K, 0)
     first, second = two.drain_step(0, 0), two.drain_step(0, 1)
     # B's first N slot is DS-read in pane zero. Its depth-two producer moves past
     # the epilogue commit at drain iteration one; globally adding slack is unsafe.
@@ -1289,7 +1305,7 @@ def test_epilogue_groups_stop_adding_slack_after_a_drain_producer():
 
 @pytest.mark.parametrize("scale_depths", [(0, 0), (-1, 0), (-7, -3), (1, 1)])
 def test_absent_scale_ring_indices_ignore_invalid_unused_depths(scale_depths):
-    from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+    from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
     from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
     from aiter.ops.triton.moe import moe_op_gemm_gluon as host
     from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -1321,7 +1337,7 @@ def test_absent_scale_ring_indices_ignore_invalid_unused_depths(scale_depths):
         tuple((key, conf._hashable(value)) for key, value in config.items()),
     )[5]
     assert validate(tc, 512, 960)
-    schedule = Schedule(tc, KernelLayout(tc), 960)
+    schedule = compute_schedule(tc, compute_kernel_layout(tc), 960)
     assert maybe_unwrap(schedule.depth) == 2
     assert maybe_unwrap(schedule.reg_buffer_period) == 1
     for component in (A_SCALE, B_SCALE):
@@ -1352,7 +1368,7 @@ def test_post_join_waits_clamp_to_15_while_straight_line_stays_exact(
         unroll_epilogue=unroll_epilogue,
     )
     num_k = tc.minimum_num_k() + 2
-    schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
+    schedule = compute_schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
     assert maybe_unwrap(schedule.static_remainder) is unroll_epilogue
     assert maybe_unwrap(schedule.static_drain) is (depths[0] == 3)
 
@@ -1412,7 +1428,7 @@ def test_post_join_tile_wait_clamps_to_15():
         unroll=1,
     )
     num_k = tc.minimum_num_k() + 1
-    schedule = Schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
+    schedule = compute_schedule(tc, tc, num_k * tc.BLOCK_K, epilogue_groups=1)
     # D=18 (F=18): prologue steps -18..-2 commit 17 groups (0..16), so step -1 waits
     # for group 0 before committing its own group: count - latest - 1 = 17 - 0 - 1 = 16.
     assert schedule.wait(schedule.prologue_step(-1)) == 16

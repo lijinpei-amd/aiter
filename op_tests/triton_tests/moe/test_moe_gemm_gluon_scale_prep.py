@@ -10,8 +10,8 @@ import pytest
 import torch
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
-from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import Schedule
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     ActivationSpec,
     DtypeQuant,
@@ -278,7 +278,7 @@ def test_minimum_uses_resolved_scale_storage_after_preparation(cdna4, monkeypatc
         dict(cfg, A_SCALE_SORTED_SHUFFLED=False, B_SCALE_SHUFFLED=False),
         DtypeQuant.MXFP8, DtypeQuant.MXFP8,
     )
-    raw = Schedule(raw_tc, KernelLayout(raw_tc), case.k)
+    raw = compute_schedule(raw_tc, compute_kernel_layout(raw_tc), case.k)
     assert (
         maybe_unwrap(raw.depth) + maybe_unwrap(raw.peeled) + maybe_unwrap(raw.unroll)
         == 9
@@ -287,7 +287,7 @@ def test_minimum_uses_resolved_scale_storage_after_preparation(cdna4, monkeypatc
         dict(cfg, A_SCALE_SORTED_SHUFFLED=True, B_SCALE_SHUFFLED=True),
         DtypeQuant.MXFP8, DtypeQuant.MXFP8,
     )
-    packed = Schedule(packed_tc, KernelLayout(packed_tc), case.k)
+    packed = compute_schedule(packed_tc, compute_kernel_layout(packed_tc), case.k)
     assert (
         maybe_unwrap(packed.depth)
         + maybe_unwrap(packed.peeled)

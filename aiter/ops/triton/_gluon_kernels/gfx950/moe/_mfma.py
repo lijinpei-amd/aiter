@@ -32,37 +32,37 @@ def _dot(
 ):
     """The one matrix instruction, dispatched on the operand pair."""
     kind: gl.constexpr = func_cfg.dot_kind()
-    a_sel: gl.constexpr = layout.scale_packed_sel(0, K_PHASE)
-    b_sel: gl.constexpr = layout.scale_packed_sel(1, K_PHASE)
+    a_sel: gl.constexpr = layout.scale_packed_sel[0][K_PHASE]
+    b_sel: gl.constexpr = layout.scale_packed_sel[1][K_PHASE]
     any_packed: gl.constexpr = layout.any_scale_packed
     if require_constexpr(kind == _DK_MFMA_SCALED):
         if require_constexpr(
             func_cfg.has_scale(0) and layout.scale_reg_needs_convert(0)
         ):
-            a_scale = gl.convert_layout(a_scale, layout.fragment_layout(0, True))
+            a_scale = gl.convert_layout(a_scale, layout.scale_fragment_layout_slot[0])
         if require_constexpr(
             func_cfg.has_scale(1) and layout.scale_reg_needs_convert(1)
         ):
-            b_scale = gl.convert_layout(b_scale, layout.fragment_layout(1, True))
+            b_scale = gl.convert_layout(b_scale, layout.scale_fragment_layout_slot[1])
     if require_constexpr(kind == _DK_MFMA_SCALED and any_packed):
         if require_constexpr(not func_cfg.has_scale(0)):
             a_scale = gl.full(
-                layout.fragment_shape_slot(0, True),
+                layout.scale_fragment_shape_slot[0],
                 127,
                 gl.uint8,
                 gl.amd.cdna4.get_mfma_scale_layout(
-                    layout.fragment_layout(0, False),
-                    layout.fragment_shape_slot(0, True),
+                    layout.payload_fragment_layout[0],
+                    layout.scale_fragment_shape_slot[0],
                 ),
             )
         if require_constexpr(not func_cfg.has_scale(1)):
             b_scale = gl.full(
-                layout.fragment_shape_slot(1, True),
+                layout.scale_fragment_shape_slot[1],
                 127,
                 gl.uint8,
                 gl.amd.cdna4.get_mfma_scale_layout(
-                    layout.fragment_layout(1, False),
-                    layout.fragment_shape_slot(1, True),
+                    layout.payload_fragment_layout[1],
+                    layout.scale_fragment_shape_slot[1],
                 ),
             )
         # At least one scale fragment arrived as pre-packed dwords; the other, if any,

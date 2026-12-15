@@ -10,8 +10,8 @@ fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
 
 ## Placement and LDS budgets
 
-`KernelLayout.__init__` resolves each component's final storage placement
-(`component_via_lds` / `component_in_reg`, strict complements) from the tuning policy
+`compute_kernel_layout` resolves each component's final storage placement
+(`component_via_lds`, indexed in `COMPONENTS` order) from the tuning policy
 `allow_component_via_lds` and whether the slot admits a direct-to-LDS copy:
 
 - **Payload via LDS**: `allow_component_via_lds(Component(idx, False))` and
@@ -49,7 +49,7 @@ Two LDS footprints are checked in `_validate.py::validate_resources`:
 
 ### LDS layout selection
 
-For each payload placed in LDS (`KernelLayout.__init__`):
+For each payload placed in LDS, `compute_kernel_layout` selects a shared layout.
 
 1. **`preshuffled_payload_lds_layout`** when `payload_preshuffled_lds_ok[idx]` holds.
 2. **`raw_payload_lds_layout`** when `payload_raw_lds_ok[idx]` holds.
@@ -101,7 +101,7 @@ Both are defined in bytes and converted to storage elements via
     interval).
   - `warp[0 : lg2(num_warps)]`: warps of the CTA (zero-padded if fewer bases remain).
   - `reg[lg2(contiguity):]`: remaining upper bits (multiple loads per wave).
-- **Direct to registers (`component_in_reg`)**: `payload_hbm_offset_layout` is
+- **Direct to registers**: `payload_hbm_offset_layout` is
   `payload_fragment_layout` directly.
 
 ---
@@ -119,7 +119,7 @@ For operand `idx`, `scale_block_k = BLOCK_K // 32`, `scale_unit_nonk = 32` (shuf
 | **Logical** | `[scale_slot_nonk, scale_slot_k]` | `uint8` | Unpacked `scale_slot_fragment_layout`, `scale_slot_lds_view_layout` |
 | **Storage** (`scale_slot_shape_storage`) | `[scale_slot_nonk // U, U * scale_slot_k]` | `uint8` | LDS allocation (`scale_shape_tile`), direct-to-LDS copy |
 | **Packed** (`packed_scale_shape`) | `[scale_slot_nonk // 32, 8 * scale_slot_k]` | `int32` | `packed_scale_layout`, `packed_scale_lds_view_layout` (when `scale_packed_ok`) |
-| **Dot fragment** (`fragment_shape_slot`) | `[slot_nonk, scale_block_k]` (u8) or `[slot_nonk, scale_block_k // len(sel)]` (i32) | `scale_fragment_dtype` | `_mfma.py::_dot` |
+| **Dot fragment** (`scale_fragment_shape_slot`) | `[slot_nonk, scale_block_k]` (u8) or `[slot_nonk, scale_block_k // len(sel)]` (i32) | `uint8` or packed `int32` | `_mfma.py::_dot` |
 
 ### LDS allocation, copy, and DS-read views
 
@@ -132,7 +132,7 @@ For operand `idx`, `scale_block_k = BLOCK_K // 32`, `scale_unit_nonk = 32` (shuf
    with `lanes_k = 64` when shuffled (one wave copies `64 * 4 B = 256 B` = one whole K256
    unit per `buffer_load_dword ... lds`) and `lanes_k = scale_block_k // 4` when raw.
 3. **DS read (`_lds.py::ds_read_scale`)**:
-   - **Raw (unshuffled)**: loads `lds_ptr.index(...)` directly in `fragment_layout(op, True)`
+   - **Raw (unshuffled)**: loads `lds_ptr.index(...)` directly in `scale_fragment_layout_slot[op]`
      (`get_mfma_scale_layout(payload_frag, [slot_nonk, scale_block_k], 32)`).
    - **Shuffled, unpacked `u8`**: `scale_ptr.reinterpret(uint8, [scale_slot_nonk, scale_slot_k], scale_slot_lds_view_layout).load(scale_slot_fragment_layout)`.
      `scale_slot_lds_view_layout` is `gl.SharedLinearLayout` with `offset_bases`:
@@ -151,8 +151,8 @@ For operand `idx`, `scale_block_k = BLOCK_K // 32`, `scale_unit_nonk = 32` (shuf
 
 ### Direct-to-register scale loads
 
-When `component_in_reg(Component(idx, True))`, `_lds.py::buffer_load_scale` loads
-directly using `scale_hbm_offset_layout`:
+For a scale placed in registers, `_lds.py::buffer_load_scale` loads directly
+using `scale_hbm_offset_layout`:
 
 - **Raw**: `scale_fragment_layout_slot` (`uint8`).
 - **Shuffled, packed `i32`**: `packed_scale_layout` (`hbm_ptr.to(int32*)` at `offs // 4`,
@@ -170,12 +170,12 @@ directly using `scale_hbm_offset_layout`:
     `warp_bases`, splitting a dword's row halves across warps) -> bytes `0` and `2` are
     2 B apart -> `scale_reg_load_contiguity == 1` (single-byte loads).
   - When `BLOCK_K == 128` (`scale_block_k == 4`), slicing `[nonk, 8]` to `[nonk, 4]` drops
-    `[0, 4]`, so `scale_reg_fragment_layout == fragment_layout` and
+    `[0, 4]`, so `scale_reg_fragment_layout(idx) == scale_fragment_layout_slot[idx]` and
     `scale_reg_needs_convert` is `False` (no consumer conversion emitted).
 
 ### Packed `i32` scales and byte selectors (`_packed_scale.py`)
 
-When `scale_packed_ok(operand)` holds, shuffled scales remain `i32` dwords from HBM/LDS
+When `scale_packed_ok[operand]` holds, shuffled scales remain `i32` dwords from HBM/LDS
 straight into `gl.amd.cdna4.mfma_scaled_packed` (no byte unpack/repack). Four conditions
 must all hold:
 
@@ -263,10 +263,10 @@ the four instructions reading packed register 0 are `{0, 1, 4, 5}` (`regs = [0, 
 Keep these when modifying `_layout.py`, `_packed_scale.py`, `_lds.py`, `_epilogue.py`
 or `_validate.py`:
 
-- **Single public surface**: only `KernelLayout` is imported from `_layout.py`, and only
-  `_layout.py` imports `_packed_scale.py` (`ARCHITECTURE.md`).
-- **Host/device parity**: every precondition in `KernelLayout.__init__` and `_validate.py`
-  runs on both host (`_validate_launch_config`) and device (`gl.static_assert`).
+- Import `KernelLayout` and `compute_kernel_layout` from `_layout.py`. Keep
+  `_packed_scale.py` behind the layout builder.
+- Run `validate_kernel_config` before deriving layouts from a tuning config.
+  The host launch check and JIT tile use it through `compute_layout_and_schedule`.
 - **Match HBM byte orders (`SHUFFLE.md`)**: keep `preshuffled_payload_lds_layout` bases
   byte-identical to `payload_hbm_offsets`, `scale_slot_lds_view_layout` byte-identical to
   CDNA4 MX-scale order, and `k_width == 128 // storage_bits`.

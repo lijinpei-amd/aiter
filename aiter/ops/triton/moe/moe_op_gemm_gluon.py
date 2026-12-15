@@ -40,7 +40,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     _moe_gluon_gemm1,
     _moe_gluon_gemm2,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     LDS_USABLE_BYTES,
     ActivationSpec,
@@ -52,6 +52,8 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate_buffer_counts,
+    validate_kernel_config,
+    validate_tile_extents,
 )
 from aiter.ops.triton.moe.moe_op_gemm_gluon_config import (
     _SUPPORTED_BLOCK_M,
@@ -526,8 +528,9 @@ def _launch_spec(
     # minimum K. Validate inherited depths and shape arithmetic now; validate the
     # complete effective configuration once preparation has resolved its layouts.
     validate_buffer_counts(tuning_cfg_host)
-    layout_host = KernelLayout(tuning_cfg_host)
-    layout_host.num_k_tiles(K)
+    validate_kernel_config(tuning_cfg_host)
+    validate_tile_extents(tuning_cfg_host, N=N, K=K)
+    layout_host = compute_kernel_layout(tuning_cfg_host)
     grid_n = _cval(layout_host.grid_N(N))
     # Keep each spec in one constexpr so launch specialization sees four leaves.
     constexpr_args = (
@@ -541,10 +544,12 @@ def _launch_spec(
         half_spec = TuningSpec(*(_hashable(v) for v in _tuning_args(dict(half_items))))
         half_cfg_host = KernelTuningConfig(func_cfg_host, *half_spec)
         validate_buffer_counts(half_cfg_host)
+        validate_kernel_config(half_cfg_host)
+        validate_tile_extents(half_cfg_host, N=N)
         constexpr_args += (gl.constexpr(half_spec),)
         # A wider half-height tile sets the N grid (GEMM2, see _gemm2_half_m_config;
         # GEMM1's has the same BLOCK_N).
-        grid_n = _cval(KernelLayout(half_cfg_host).grid_N(N))
+        grid_n = _cval(compute_kernel_layout(half_cfg_host).grid_N(N))
     num_warps = c["warps_per_cta"][0] * c["warps_per_cta"][1]
     return (
         grid_n,

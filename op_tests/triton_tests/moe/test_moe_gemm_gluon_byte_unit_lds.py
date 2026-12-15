@@ -5,9 +5,8 @@
 
 import pytest
 
-from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
-    KernelLayout,
+    compute_kernel_layout,
     preshuffled_payload_lds_layout,
     raw_payload_lds_layout,
 )
@@ -77,16 +76,16 @@ def test_production_payloads_read_conflict_free(dtype, block_m, expected):
     config = conf._default_launch_config(
         block_m, 4096, 7168, quant, quant, False, True, True
     )
-    layout = KernelLayout(conf._probe_tuning_config(config, quant, quant))
-    ok = tuple(bool(maybe_unwrap(layout.payload_raw_lds_ok(i))) for i in (0, 1))
+    layout = compute_kernel_layout(conf._probe_tuning_config(config, quant, quant))
+    ok = layout.payload_raw_lds_ok.value
     assert ok == expected
-    assert not any(maybe_unwrap(layout.payload_preshuffled_lds_ok(i)) for i in (0, 1))
+    assert not any(layout.payload_preshuffled_lds_ok.value)
     for idx in (0, 1):
         if not ok[idx]:
             continue
-        shape = [int(x) for x in maybe_unwrap(layout.lds_shape_slot(idx, False))]
+        shape = layout.payload_storage_shape_slot.value[idx]
         k_dim = 1 - idx
-        lds = maybe_unwrap(layout.lds_layout(idx, False))
+        lds = layout.payload_lds_layout.value[idx]
         addresses = _byte_addresses(lds, shape, k_dim, itemsize)
         rows, k_bytes = shape[idx], shape[k_dim] * itemsize
         assert _worst_read(addresses, rows, k_bytes, 16) == 1, (dtype, block_m, idx)
@@ -118,6 +117,6 @@ def test_32_wide_reads_are_excluded():
         SLOT_N=128,
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.BF16, DtypeQuant.BF16)
-    layout = KernelLayout(tc)
-    assert not any(maybe_unwrap(layout.payload_raw_lds_ok(i)) for i in (0, 1))
-    assert not any(maybe_unwrap(layout.payload_preshuffled_lds_ok(i)) for i in (0, 1))
+    layout = compute_kernel_layout(tc)
+    assert not any(layout.payload_raw_lds_ok.value)
+    assert not any(layout.payload_preshuffled_lds_ok.value)

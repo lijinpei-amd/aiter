@@ -109,7 +109,7 @@ class CompSlot:
     """One slot of one component: what one copy fetches and one DS read takes."""
 
     component: Component
-    #: The slot, in ``[0, num_slots(component.operand_index))``.
+    #: The slot, from zero up to the component's operand slot count.
     index: gl.constexpr
 
     @gluon.constexpr_function

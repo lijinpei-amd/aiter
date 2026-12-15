@@ -22,7 +22,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     constexpr_fields,
     require_constexpr,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     QuantExpertTensor,
     QuantTokenTensor,
@@ -111,7 +110,6 @@ def _moe_gemm_opta1_body(
     grid_n,
     func_cfg,
     tuning_cfg,
-    layout,
     N: gl.constexpr,
     K: gl.constexpr,
     NUM_K,
@@ -149,7 +147,6 @@ def _moe_gemm_opta1_body(
             start_m,
             func_cfg,
             tuning_cfg,
-            layout,
             N,
             K,
             NUM_K,
@@ -203,7 +200,6 @@ def _make_opta1_kernel(name: str):
         gl.static_assert(entry_name != "")
         func_cfg = KernelFuncConfig(*constexpr_fields(CFG_FUNC))
         tuning_cfg = KernelTuningConfig(func_cfg, *constexpr_fields(CFG_TUNING))
-        layout = KernelLayout(tuning_cfg)
         _moe_gemm_opta1_body(
             QuantTokenTensor(
                 a_ptr, a_scale_ptr, a_stride_m, a_scale_stride_m, A_SCALE_STRIDE_K
@@ -242,7 +238,6 @@ def _make_opta1_kernel(name: str):
             grid_n,
             func_cfg,
             tuning_cfg,
-            layout,
             CFG_N,
             CFG_K,
             NUM_K,

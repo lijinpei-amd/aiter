@@ -17,7 +17,6 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     QuantExpertTensor,
     QuantTokenTensor,
@@ -104,13 +103,10 @@ def _make_moe_gluon_kernel(name: str, doc: str):
         gl.static_assert(entry_name != "")
         func_cfg = KernelFuncConfig(*constexpr_fields(CFG_FUNC))
         tuning_cfg = KernelTuningConfig(func_cfg, *constexpr_fields(CFG_TUNING))
-        layout = KernelLayout(tuning_cfg)
         if require_constexpr(CFG_TUNING_HALF is not None):
             half_cfg = KernelTuningConfig(func_cfg, *constexpr_fields(CFG_TUNING_HALF))
-            half_layout = KernelLayout(half_cfg)
         else:
             half_cfg: gl.constexpr = None
-            half_layout: gl.constexpr = None
         _moe_gemm_body(
             QuantTokenTensor(
                 a_ptr,
@@ -153,12 +149,10 @@ def _make_moe_gluon_kernel(name: str, doc: str):
             grid_n,
             func_cfg,
             tuning_cfg,
-            layout,
             CFG_N,
             CFG_K,
             NUM_K,
             half_cfg,
-            half_layout,
         )
 
     _entry.__name__ = name

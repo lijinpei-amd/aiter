@@ -24,14 +24,14 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     moe_gemm_launch_metadata,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import check
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._quant import (
     mxfp4_quant_gluon,
     mxfp8_quant_gluon,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import (
     _MAX_POST_JOIN_WAIT,
-    Schedule,
+    compute_schedule,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     LDS_CAP_BYTES,
@@ -47,6 +47,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate,
+    validate_kernel_config,
     validate_resources,
 )
 from aiter.ops.triton.moe import moe_op_gemm_gluon as host
@@ -140,7 +141,6 @@ import aiter.ops.triton.utils._triton.arch_info as ai
 ai._CACHED_ARCH = "gfx950"
 from triton.experimental.gluon import language as gl
 from aiter.ops.triton._gluon_kernels.gfx950.moe._config import KernelFuncConfig, KernelTuningConfig
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._packed_scale import (
     packed_scale_lds_view_layout,
     packed_scale_shape,
@@ -152,7 +152,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     TuningSpec,
     WeightGuHbmLayout,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate
+from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import validate, validate_kernel_config
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
 
 def must_fail(fn):
@@ -168,7 +168,8 @@ fc = KernelFuncConfig(*FuncSpec(
     gl.float32, None, None, False, False, True, False, int(WeightGuHbmLayout.INTERLEAVED),
 ))
 bad_slot = dict(cfg, SLOT_N=96)
-must_fail(lambda: KernelLayout(KernelTuningConfig(fc, *TuningSpec(*(conf._hashable(v) for v in conf._tuning_args(bad_slot))))))
+tc_slot = KernelTuningConfig(fc, *TuningSpec(*(conf._hashable(v) for v in conf._tuning_args(bad_slot))))
+must_fail(lambda: validate_kernel_config(tc_slot))
 bad_sched = dict(cfg, TILE_SCHED=99)
 tc_sched = KernelTuningConfig(fc, *TuningSpec(*(conf._hashable(v) for v in conf._tuning_args(bad_sched))))
 must_fail(lambda: validate(tc_sched, 1024, 2048))
@@ -204,9 +205,9 @@ def test_shuffled_register_scale_tiles_per_warp_one_no_duplicate_basis():
         A_SCALE_SORTED_SHUFFLED=False,
     )
     tc = _make_tc(cfg)
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
     assert conf._cval(layout.scale_reg_load_contiguity(1)) == 1
-    hbm_layout = conf._cval(layout.hbm_offset_layout(1, True))
+    hbm_layout = conf._cval(layout.scale_hbm_offset_layout.value[1])
     reg_bases = [list(b) for b in hbm_layout.reg_bases]
     warp_bases = [list(b) for b in hbm_layout.warp_bases]
     assert [16, 0] in warp_bases
@@ -225,8 +226,8 @@ def test_schedule_clamps_post_join_wait_immediates():
         cfg,
         _base_func(DtypeQuant.MXFP4, DtypeQuant.MXFP4, has_bias=True, has_gammas=True),
     )
-    layout = KernelLayout(tc)
-    sched = Schedule(tc, layout, 2048, epilogue_groups=1)
+    layout = compute_kernel_layout(tc)
+    sched = compute_schedule(tc, layout, 2048, epilogue_groups=1)
     loop_start = sched.depth.value + sched.peeled.value
     seen = []
     for idx in range(loop_start, len(sched._waits.value)):
@@ -239,7 +240,7 @@ def test_schedule_clamps_post_join_wait_immediates():
 
 
 def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
-    """Validation and layout reject malformed configs cleanly without C++ aborts."""
+    """Validation rejects malformed configs cleanly without C++ aborts."""
     cfg = _base_cfg(64, 1024, 2048)
 
     # Non-power-of-two extents must raise AssertionError, not SIGABRT in C++.
@@ -254,7 +255,7 @@ def test_validate_rejects_invalid_enums_upcast_and_non_pow2():
         if key == "SCALE_SLOT_N":
             bad["B_SCALE_SHUFFLED"] = True
         with pytest.raises(AssertionError):
-            KernelLayout(_make_tc(bad))
+            validate_kernel_config(_make_tc(bad))
 
     # Unknown DtypeQuant values rejected.
     with pytest.raises(AssertionError, match="token_dtype_quant"):
@@ -407,7 +408,7 @@ def test_xcd_dispatch_pid_order(monkeypatch, tile_sched, chunk_size, expected_or
     grid_m = len(expected_order) + 2
     for pid in range(grid_m):
         kernel._moe_gemm_body.fn(
-            None, None, None, rt, None, 0, None, grid_m, 1, None, cfg, None, 0, 0, 0
+            None, None, None, rt, None, 0, None, grid_m, 1, None, cfg, 0, 0, 0
         )
     assert seen == expected_order
 
@@ -488,7 +489,7 @@ def test_validate_resources_checks_padded_lds_against_hardware_cap():
         cfg,
         _base_func(DtypeQuant.MXFP8, DtypeQuant.MXFP8, has_bias=True, has_gammas=True),
     )
-    layout_tight = KernelLayout(tc_tight)
+    layout_tight = compute_kernel_layout(tc_tight)
     unpadded = conf._cval(layout_tight.lds_bytes)
     padded = conf._cval(layout_tight.lds_padded_bytes(tc_tight))
     assert unpadded <= LDS_USABLE_BYTES

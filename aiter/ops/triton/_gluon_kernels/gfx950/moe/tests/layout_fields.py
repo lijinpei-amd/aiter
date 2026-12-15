@@ -22,8 +22,8 @@ shuffle / B preshuffle, both ``weight_gu_hbm_layout`` values; and the configs th
 op_tests layout tests build (config, scale layout/scale slots, registers, LDS,
 epilogue), copied as literals. Includes unsound geometries and ones that raise.
 
-Builds through ``compute_kernel_layout(tc)`` when ``_layout`` has it, else
-``KernelLayout(tc)``; nothing on stdout names the API, so the two diff cleanly.
+Checks tile geometry before layout construction when the separate validator is
+available. The dump also supports checkouts that check geometry in the builder.
 
     --list           config names only
     --only SUBSTR    configs whose name contains SUBSTR
@@ -60,6 +60,7 @@ if not Path(aiter.__file__).resolve().is_relative_to(REPO):
 from triton.experimental.gluon import language as gl
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe import _layout as L
+from aiter.ops.triton._gluon_kernels.gfx950.moe import _validate as V
 from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
     KernelFuncConfig,
     KernelTuningConfig,
@@ -81,6 +82,7 @@ if hasattr(L, "compute_kernel_layout"):
     API, build_layout = "compute_kernel_layout", L.compute_kernel_layout
 else:
     API, build_layout = "KernelLayout", L.KernelLayout
+validate_config = getattr(V, "validate_kernel_config", None)
 
 # The sched dump may still import the old name mid-refactor. Alias it for that one
 # import only; everything else above was imported without it.
@@ -1029,6 +1031,8 @@ def dump(cases, out, tracer=None):
         if tracer is not None:
             sys.settrace(tracer)
         try:
+            if validate_config is not None:
+                validate_config(tc)
             layout = build_layout(tc)
         except Exception as exc:  # noqa: BLE001 - the failure is the datum
             n_exc += 1

@@ -23,6 +23,7 @@ __all__ = [
     "MX_GROUP_CE",
     "WARP_SIZE",
     "check",
+    "check_tile_extent",
     "constexpr_fields",
     "maybe_unwrap",
     "nop_warp_pipeline_stage",
@@ -90,6 +91,14 @@ def check(cond, msg=""):
     """
     if not cond:
         raise AssertionError(msg)
+
+
+@gluon.constexpr_function
+def check_tile_extent(extent, block_size, axis):
+    check(
+        extent % block_size == 0,
+        f"{axis} ({extent}) must be a multiple of BLOCK_{axis} ({block_size})",
+    )
 
 
 @gluon.constexpr_function

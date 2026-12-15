@@ -22,7 +22,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_BUFFER_LOAD_CONTIGUITY,
     HAS_MFMA_SCALED_PACKED,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_SCALE,
     LDS_USABLE_BYTES,
@@ -36,7 +36,8 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     dq_pack_divisor,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
-    validate,
+    compute_layout_and_schedule,
+    validate_kernel_config,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
     validate_pipeline as _validate_live_pipeline,
@@ -291,17 +292,20 @@ def _probe_lds_bytes_uncached(cfg: dict, dq_a, dq_b) -> int:
     second copy of the arithmetic -- the host and the device must not be able to
     disagree about whether a config fits."""
     tc = _probe_tuning_config(cfg, dq_a, dq_b)
-    return _cval(KernelLayout(tc).lds_bytes)
+    validate_kernel_config(tc)
+    return _cval(compute_kernel_layout(tc).lds_bytes)
 
 
 @cache
 def _probe_b_scale_via_lds(cfg_items: tuple, dq_a, dq_b) -> bool:
     """Whether the layout copies the B scale through LDS, asked of the aggregate for the
-    same reason as ``_probe_lds_bytes``. A geometry KernelLayout rejects answers False;
-    validate() reports it."""
+    same reason as ``_probe_lds_bytes``. Return False when tile geometry is invalid."""
     try:
         tc = _probe_tuning_config(dict(cfg_items), dq_a, dq_b)
-        return bool(_cval(KernelLayout(tc).component_via_lds(B_SCALE)))
+        validate_kernel_config(tc)
+        return bool(
+            _cval(compute_kernel_layout(tc).component_via_lds.value[B_SCALE.index()])
+        )
     except AssertionError:
         return False
 
@@ -329,7 +333,8 @@ def _probe_tuning_config(cfg: dict, dq_a, dq_b):
 def _validate_selected_pipeline(tuning_cfg, layout, K):
     """Validate the pipeline the build runs. ``layout`` is the layout, or None."""
     if layout is None:
-        layout = KernelLayout(tuning_cfg)
+        validate_kernel_config(tuning_cfg)
+        layout = compute_kernel_layout(tuning_cfg)
     return _validate_live_pipeline(tuning_cfg, layout, K)
 
 
@@ -984,9 +989,8 @@ def _gemm1_tile_names(family, block_m, N, K, small_grid) -> tuple:
 @cache
 def _validate_launch_config(tuning_cfg, N, K):
     """Validate each cached effective layout once, before any kernel launch."""
-    layout = KernelLayout(tuning_cfg)
-    validate(tuning_cfg, N, K, layout)
-    return _validate_selected_pipeline(tuning_cfg, layout, K)
+    compute_layout_and_schedule(tuning_cfg.func_cfg, tuning_cfg, K, N=N)
+    return True
 
 
 @cache

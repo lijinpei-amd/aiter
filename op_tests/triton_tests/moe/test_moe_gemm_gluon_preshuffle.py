@@ -10,7 +10,10 @@ from triton.experimental.gluon import language as gl
 
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import maybe_unwrap
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import KernelLayout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    KernelLayout,
+    compute_kernel_layout,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     DtypeQuant,
@@ -71,11 +74,11 @@ def test_preshuffled_b_lds_keeps_hbm_order(dtype, instr, block_k):
     config = dict(_register_config(dtype), B_PRESHUFFLED=True, mfma_instr_shape=instr)
     if block_k is not None:
         config["BLOCK_K"] = block_k
-    layout = KernelLayout(conf._probe_tuning_config(config, quant, quant))
-    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(1)) is True
-    assert maybe_unwrap(layout.payload_raw_lds_ok(1)) is False
-    shape = [int(x) for x in maybe_unwrap(layout.lds_shape_slot(1, False))]
-    bases = maybe_unwrap(layout.lds_layout(1, False)).offset_bases
+    layout = compute_kernel_layout(conf._probe_tuning_config(config, quant, quant))
+    assert layout.payload_preshuffled_lds_ok.value[1] is True
+    assert layout.payload_raw_lds_ok.value[1] is False
+    shape = [int(x) for x in layout.payload_storage_shape_slot.value[1]]
+    bases = layout.payload_lds_layout.value[1].offset_bases
     k_storage, itemsize = shape[0], storage.itemsize
     # With K equal to one K step the HBM preshuffle of the slot is one linear run,
     # so the direct-to-LDS copy is linear exactly when LDS keeps the HBM order.
@@ -117,14 +120,14 @@ def test_preshuffled_a_lds_keeps_hbm_order_and_reads_conflict_free(
     )
     tc = conf._probe_tuning_config(config, quant, quant)
     assert maybe_unwrap(tc.preshuffled(0)) is True
-    layout = KernelLayout(tc)
-    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(0)) is True
-    assert maybe_unwrap(layout.payload_raw_lds_ok(0)) is False
-    assert maybe_unwrap(layout.component_via_lds(A_PAYLOAD)) is True
-    assert maybe_unwrap(layout.payload_hbm_step(0)) == (block_k // pack) * 16
-    shape = [int(x) for x in maybe_unwrap(layout.lds_shape_slot(0, False))]
+    layout = compute_kernel_layout(tc)
+    assert layout.payload_preshuffled_lds_ok.value[0] is True
+    assert layout.payload_raw_lds_ok.value[0] is False
+    assert layout.component_via_lds.value[A_PAYLOAD.index()] is True
+    assert layout.payload_hbm_step.value[0] == (block_k // pack) * 16
+    shape = [int(x) for x in layout.payload_storage_shape_slot.value[0]]
     assert shape == [slot_m, block_k // pack]
-    lds = maybe_unwrap(layout.lds_layout(0, False))
+    lds = layout.payload_lds_layout.value[0]
     bases = lds.offset_bases
     k_storage, itemsize = shape[1], storage.itemsize
     for offset in range(shape[0] * shape[1]):
@@ -154,14 +157,14 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
-    layout = KernelLayout(tc)
-    assert maybe_unwrap(layout.payload_preshuffled_lds_ok(0)) is True
-    assert maybe_unwrap(layout.payload_raw_lds_ok(0)) is False
-    assert maybe_unwrap(layout.component_via_lds(A_PAYLOAD)) is False
-    assert maybe_unwrap(layout.component_in_reg(A_PAYLOAD)) is True
-    assert maybe_unwrap(layout.payload_hbm_step(0)) == 128 * 16
-    assert maybe_unwrap(layout.hbm_offset_layout(0, False)) == maybe_unwrap(
-        layout.fragment_layout(0, False)
+    layout = compute_kernel_layout(tc)
+    assert layout.payload_preshuffled_lds_ok.value[0] is True
+    assert layout.payload_raw_lds_ok.value[0] is False
+    assert layout.component_via_lds.value[A_PAYLOAD.index()] is False
+    assert layout.payload_hbm_step.value[0] == 128 * 16
+    assert (
+        layout.payload_hbm_offset_layout.value[0]
+        == layout.payload_fragment_layout.value[0]
     )
 
 
@@ -194,7 +197,7 @@ def test_payload_hbm_offsets_preshuffled_a_matches_16x16_order(
         A_PAYLOAD_SORTED_PRESHUFFLED=True,
     )
     tc = conf._probe_tuning_config(config, quant, quant)
-    layout = KernelLayout(tc)
+    layout = compute_kernel_layout(tc)
 
     class _HostProxy:
         def __init__(self, obj):
