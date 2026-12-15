@@ -207,7 +207,7 @@ def test_shuffled_register_scale_tiles_per_warp_one_no_duplicate_basis():
     tc = _make_tc(cfg)
     layout = compute_kernel_layout(tc)
     assert conf._cval(layout.scale_reg_load_contiguity(1)) == 1
-    hbm_layout = conf._cval(layout.scale_hbm_offset_layout.value[1])
+    hbm_layout = conf._cval(layout.component_hbm_offset_layout.value[3])
     reg_bases = [list(b) for b in hbm_layout.reg_bases]
     warp_bases = [list(b) for b in hbm_layout.warp_bases]
     assert [16, 0] in warp_bases

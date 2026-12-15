@@ -56,10 +56,10 @@ def test_scale_slots_only_change_the_shuffled_operand(shuffled):
     )
     layout = compute_kernel_layout(tc)
     for operand in range(2):
-        assert layout.scale_slot_nonk.value[operand] == (
+        assert layout.component_slot_extents.value[2 * operand + 1][0] == (
             128 if shuffled[operand] else 64
         )
-        assert layout.scale_slot_k.value[operand] == (16 if shuffled[operand] else 4)
+        assert layout.component_slot_extents.value[2 * operand + 1][1] == (16 if shuffled[operand] else 4)
     assert validate(tc, 4096, 7168)
 
 
@@ -68,7 +68,7 @@ def test_shuffled_scale_k_defaults_to_at_least_k256(block_k):
     tc = _config(BLOCK_K=block_k, VGPR_PREFETCH_K=block_k)
     layout = compute_kernel_layout(tc)
     expected = max(8, block_k // 32)
-    assert layout.scale_slot_k.value[0] == layout.scale_slot_k.value[1] == expected
+    assert layout.component_slot_extents.value[1][1] == layout.component_slot_extents.value[3][1] == expected
 
 
 def test_invalid_unused_scale_slots_are_ignored():
@@ -81,8 +81,8 @@ def test_invalid_unused_scale_slots_are_ignored():
     )
     assert validate(tc, 4096, 7168)
     layout = compute_kernel_layout(tc)
-    assert layout.scale_slot_nonk.value[0] == layout.scale_slot_nonk.value[1] == 64
-    assert layout.scale_slot_k.value[0] == layout.scale_slot_k.value[1] == 4
+    assert layout.component_slot_extents.value[1][0] == layout.component_slot_extents.value[3][0] == 64
+    assert layout.component_slot_extents.value[1][1] == layout.component_slot_extents.value[3][1] == 4
 
 
 @pytest.mark.parametrize(
@@ -163,6 +163,6 @@ def test_scale_k_step_ratio_sets_buffer_span_and_unroll(
         live_span = (depth - 1) * r + 1
         distance = live_span - 1 if register_scales else live_span
         assert schedule.load_to_mfma_distance(Component(operand, True)) == distance
-        assert layout.scale_slot_k.value[operand] == scale_k
+        assert layout.component_slot_extents.value[2 * operand + 1][1] == scale_k
     period = math.lcm(3, 2 * r, 3 * r)
     assert maybe_unwrap(schedule.unroll) == period

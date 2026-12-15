@@ -811,7 +811,7 @@ def test_unpacked_register_b_scale_gemm1_block_m32(monkeypatch):
     layout = compute_kernel_layout(
         conf._probe_tuning_config(reg_cfg, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     )
-    assert not layout.scale_packed_ok.value[1]
+    assert not layout.scale_is_packed(1)
     assert layout.scale_reg_load_contiguity(1) == 1
 
     _launch_register_case(case, dict(config, ALLOW_B_SCALE_VIA_LDS=True))

@@ -126,24 +126,10 @@ def _pane_index_of(by_pane_index, comp_slot):
 
 
 @gluon.constexpr_function
-def _scale_q(scale_slot_span, component):
-    if not component.is_scale.value:
-        return 1
-    return scale_slot_span[component.operand_index.value][0]
-
-
-@gluon.constexpr_function
-def _scale_r(scale_slot_span, component):
-    if not component.is_scale.value:
-        return 1
-    return scale_slot_span[component.operand_index.value][1]
-
-
-@gluon.constexpr_function
 def _step_plan(
     component_via_lds,
     component_present,
-    scale_slot_span,
+    steps_per_buffer,
     load_to_mfma_distance,
     depth,
     buffer_load_slots,
@@ -153,7 +139,6 @@ def _step_plan(
     stage,
     phase,
 ):
-    steps_per_buffer = tuple(_scale_r(scale_slot_span, c) for c in COMPONENTS)
     if kind == StepKind.DRAIN:
         active = tuple(
             p and stage < depth - f
@@ -296,11 +281,11 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
     num_buffers = tuple(
         tc.num_buffers(c.operand_index.value, c.is_scale.value) for c in COMPONENTS
     )
-    scale_slot_span = _v(layout.scale_slot_span)
+    component_slot_span = _v(layout.component_slot_span)
+    steps_per_buffer = tuple(span[1] for span in component_slot_span)
     component_via_lds = _v(layout.component_via_lds)
     buffer_live_span = tuple(
-        (d - 1) * _scale_r(scale_slot_span, c) + 1
-        for d, c in zip(num_buffers, COMPONENTS)
+        (d - 1) * r + 1 for d, r in zip(num_buffers, steps_per_buffer)
     )
     load_to_mfma_distance = tuple(
         s if via_lds else s - 1
@@ -308,9 +293,8 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
     )
 
     depth, buffer_period, reg_buffer_period, copy_period = 0, 1, 1, 1
-    for component_index, c in enumerate(COMPONENTS):
+    for component_index, r in enumerate(steps_per_buffer):
         if component_present[component_index]:
-            r = _scale_r(scale_slot_span, c)
             depth = max(depth, buffer_live_span[component_index])
             buffer_period = math.lcm(buffer_period, num_buffers[component_index] * r)
             copy_period = math.lcm(copy_period, r)
@@ -332,7 +316,7 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
         cs
         for cs in slots
         if component_present[cs.component.index()]
-        and cs.index.value % _scale_q(scale_slot_span, cs.component) == 0
+        and cs.index.value % component_slot_span[cs.component.index()][0] == 0
     }
     # The pane index that issues each component slot's buffer load.
     buffer_load_pane = {
@@ -400,7 +384,7 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
         return _step_plan(
             component_via_lds,
             component_present,
-            scale_slot_span,
+            steps_per_buffer,
             load_to_mfma_distance,
             depth,
             buffer_load_slots,
@@ -420,7 +404,7 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
                 load_to_mfma_distance[component_index]
                 for component_index, slot in enumerate(slots)
                 if slot is not None
-                and (x + 1) % _scale_r(scale_slot_span, COMPONENTS[component_index])
+                and (x + 1) % steps_per_buffer[component_index]
                 == 0
             ]
             for slots in ds_read_slots
@@ -469,7 +453,7 @@ def compute_schedule(tuning_cfg, layout, K, epilogue_groups=None):
         **locals(),
         "_component_present": component_present,
         "_num_buffers": num_buffers,
-        "_scale_slot_span": scale_slot_span,
+        "_steps_per_buffer": steps_per_buffer,
         "_load_to_mfma_distance": load_to_mfma_distance,
         "_ds_read_in_mfma": tuple(
             bool(tc.ds_read_in_mfma(c.operand_index.value, c.is_scale.value))
@@ -583,7 +567,7 @@ class Schedule:
 
     _component_present: gl.constexpr
     _num_buffers: gl.constexpr
-    _scale_slot_span: gl.constexpr
+    _steps_per_buffer: gl.constexpr
     _load_to_mfma_distance: gl.constexpr
     _ds_read_in_mfma: gl.constexpr
     _buffer_load_slots: gl.constexpr
@@ -737,7 +721,7 @@ class Schedule:
 
     @gluon.constexpr_function
     def steps_per_buffer(self, component):
-        return _scale_r(self._scale_slot_span.value, component)
+        return self._steps_per_buffer.value[component.index()]
 
     @gluon.constexpr_function
     def load_to_mfma_distance(self, component):

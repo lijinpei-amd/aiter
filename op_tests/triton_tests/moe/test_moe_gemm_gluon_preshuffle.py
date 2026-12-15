@@ -14,6 +14,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     KernelLayout,
     compute_kernel_layout,
 )
+from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import _payload_k_advance
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     A_PAYLOAD,
     DtypeQuant,
@@ -75,10 +76,8 @@ def test_preshuffled_b_lds_keeps_hbm_order(dtype, instr, block_k):
     if block_k is not None:
         config["BLOCK_K"] = block_k
     layout = compute_kernel_layout(conf._probe_tuning_config(config, quant, quant))
-    assert layout.payload_preshuffled_lds_ok.value[1] is True
-    assert layout.payload_raw_lds_ok.value[1] is False
-    shape = [int(x) for x in layout.payload_storage_shape_slot.value[1]]
-    bases = layout.payload_lds_layout.value[1].offset_bases
+    shape = [int(x) for x in layout.component_storage_shape_slot.value[2]]
+    bases = layout.component_lds_layout.value[2].offset_bases
     k_storage, itemsize = shape[0], storage.itemsize
     # With K equal to one K step the HBM preshuffle of the slot is one linear run,
     # so the direct-to-LDS copy is linear exactly when LDS keeps the HBM order.
@@ -121,13 +120,11 @@ def test_preshuffled_a_lds_keeps_hbm_order_and_reads_conflict_free(
     tc = conf._probe_tuning_config(config, quant, quant)
     assert maybe_unwrap(tc.preshuffled(0)) is True
     layout = compute_kernel_layout(tc)
-    assert layout.payload_preshuffled_lds_ok.value[0] is True
-    assert layout.payload_raw_lds_ok.value[0] is False
     assert layout.component_via_lds.value[A_PAYLOAD.index()] is True
-    assert layout.payload_hbm_step.value[0] == (block_k // pack) * 16
-    shape = [int(x) for x in layout.payload_storage_shape_slot.value[0]]
+    assert _payload_k_advance(layout, tc, 0) == (block_k // pack) * 16
+    shape = [int(x) for x in layout.component_storage_shape_slot.value[0]]
     assert shape == [slot_m, block_k // pack]
-    lds = layout.payload_lds_layout.value[0]
+    lds = layout.component_lds_layout.value[0]
     bases = lds.offset_bases
     k_storage, itemsize = shape[1], storage.itemsize
     for offset in range(shape[0] * shape[1]):
@@ -158,13 +155,11 @@ def test_preshuffled_a_register_fallback_at_small_bm16_mxfp4():
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     layout = compute_kernel_layout(tc)
-    assert layout.payload_preshuffled_lds_ok.value[0] is True
-    assert layout.payload_raw_lds_ok.value[0] is False
     assert layout.component_via_lds.value[A_PAYLOAD.index()] is False
-    assert layout.payload_hbm_step.value[0] == 128 * 16
+    assert _payload_k_advance(layout, tc, 0) == 128 * 16
     assert (
-        layout.payload_hbm_offset_layout.value[0]
-        == layout.payload_fragment_layout.value[0]
+        layout.component_hbm_offset_layout.value[0]
+        == layout.component_fragment_layout.value[0]
     )
 
 

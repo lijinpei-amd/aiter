@@ -518,7 +518,7 @@ def get_gluon_config_uncached(
                 # tiles_per_warp[0] >= 2 keeps the M warp stride at 32, which leaves the
                 # scale fragment's non-K +16 step in the *registers* rather than across
                 # warps -- that is what lets operand A pack four E8M0 bytes into one i32
-                # (scale_packed_ok). At tiles (1, n) the M split is 16 and A falls back
+                # (scale_is_packed). At tiles (1, n) the M split is 16 and A falls back
                 # to eight ds_read_u8 plus a v_perm per dword.
                 out_tiles = (
                     _env_int("AITER_TRITON_MOE_GLUON_FLY_TILES_M", 1),
@@ -558,7 +558,7 @@ def get_gluon_config_uncached(
         # (_layout.py::raw_payload_lds_layout), which only describes what a warp reads
         # while the warp owns both 16-row MFMA tiles of the unit -- so validate()
         # requires tiles_per_warp >= 2 on that axis. Raise it here wherever the tile
-        # divides; where it does not (BLOCK_M = 16), payload_raw_lds_ok() is
+        # divides; where it does not (BLOCK_M = 16), the raw LDS layout is
         # False anyway and the operand keeps compute_efficient_padded_shared_layout.
         if tuple(out_instr) == (16, 16, 128):
             tm, tn = out_tiles

@@ -27,14 +27,18 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   tile `x` and DS-reads K tile `x + 1` (`PIPELINE.md`).
   * **emitted step**: one generated step body `Step(kind, index)` (`_schedule.py`),
     keyed by `StepKind` (prologue, peeled, loop, remainder, drain) and emission order.
-* **scale slot**: the `scale_slot_nonk x scale_slot_k` scale slice fetched by one copy
-  (`SCALE_SLOT_M/N`, `SCALE_SLOT_K`, counting scale columns = 1 E8M0 byte per 32 payload
-  K; one step is `scale_block_k = BLOCK_K / 32`). Only shuffled scales widen it past one
-  slot x `scale_block_k`, spanning `Q = scale_slot_nonk / SLOT_{M,N}` slots and
-  `R = scale_slot_k / scale_block_k` steps (`KernelLayout.scale_slot_span[operand] = (Q, R)`),
-  copied and DS-read once for all `Q * R` consumers.
+* **scale slot** is the `scale_slot_nonk x scale_slot_k` slice fetched by one copy
+  (`SCALE_SLOT_M/N`, `SCALE_SLOT_K`). Each E8M0 byte covers 32 payload K elements in
+  one row. The scale entry in `component_block_k_storage` gives
+  `scale_block_k_storage = BLOCK_K / 32` columns per K-loop step. A shuffled scale
+  slot can span `Q = scale_slot_nonk / SLOT_{M,N}` slots and
+  `R = scale_slot_k / scale_block_k_storage` steps. The scale entry in
+  `KernelLayout.component_slot_span` stores `(Q, R)`. Payload and raw scale entries
+  have `(1, 1)`. One copy serves all `Q * R` consumers. The LDS path also shares one
+  DS read across them.
   * **logical vs storage shape**: logical is `[scale_slot_nonk, scale_slot_k]` (`uint8`);
-    storage (`scale_slot_shape_storage`) is `[scale_slot_nonk / U, U * scale_slot_k]`
+    the scale entry in `component_storage_shape_slot` is
+    `[scale_slot_nonk / U, U * scale_slot_k]`
     (`U = 32` for shuffled 32x8 K256 stripes, `U = 1` for raw row-major scales). See
     `LAYOUT.md` for scale shapes/views and `SHUFFLE.md` for the 32x8 byte order.
 * **component**: `Component(operand_index, is_scale)` — one of `A_PAYLOAD`, `A_SCALE`,
@@ -67,20 +71,20 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   * **Not a preshuffle**: `WeightGuHbmLayout` (`INTERLEAVED` vs `SPLIT`) packs GEMM1's
     gate/up columns along N rather than shuffling bytes (`SHUFFLE.md`).
 * **preshuffled payload LDS layout**: `preshuffled_payload_lds_layout` (`_layout.py`),
-  unpadded 16-row x 16 B LDS layout used when `payload_preshuffled_lds_ok` holds,
+  unpadded 16-row x 16 B LDS layout used for eligible preshuffled payloads,
   mirroring the 16x16 B HBM preshuffle (`LAYOUT.md`).
 * **raw payload LDS layout**: `raw_payload_lds_layout` (`_layout.py`), 32-row x 128 B
   LDS layout with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B used for
-  non-preshuffled payloads when `payload_raw_lds_ok` holds; otherwise falls back to
-  Triton's `compute_efficient_padded_shared_layout` (`LAYOUT.md`).
+  eligible raw payloads. Other shapes use Triton's
+  `compute_efficient_padded_shared_layout` (`LAYOUT.md`).
 * **fragment**: a component's distributed register tensor — unqualified, one slot's MFMA
   operand or one pane's accumulator; a scale slot fragment holds a full `(Q, R)` scale
-  slot before slicing into per-slot `scale_fragment_shape_slot` /
-  `scale_fragment_layout_slot` (`LAYOUT.md`).
+  slot before slicing into the MFMA fragment. Its shape is `component_fragment_shape`
+  and its layout is the scale entry in `component_fragment_layout` (`LAYOUT.md`).
 * **LDS view**: a `SharedLinearLayout` reinterpreting a flat LDS allocation in fragment
-  order on `ds_read`, such as `scale_slot_lds_view_layout` or
+  order on `ds_read`, such as `component_slot_lds_view_layout` or
   `packed_scale_lds_view_layout` (`LAYOUT.md`).
 * **packed scale**: a shuffled scale kept as `int32` dwords (`[nonk // 32, 8 * k]`,
   `_packed_scale.py`) from HBM/LDS straight into `gl.amd.cdna4.mfma_scaled_packed` using
-  byte selectors `scale_packed_sel` when `KernelLayout.scale_packed_ok` holds; otherwise
-  read as `uint8` (`LAYOUT.md`).
+  byte selectors `scale_packed_sel` when `KernelLayout.scale_is_packed(operand)` holds.
+  Unpacked scales are read as `uint8` (`LAYOUT.md`).

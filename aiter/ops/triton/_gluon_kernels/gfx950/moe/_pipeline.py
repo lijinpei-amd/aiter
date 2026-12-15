@@ -18,6 +18,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_IGLP_OPT,
     HAS_SCHED_GROUP_BARRIER,
     amd_sched_barrier,
+    maybe_unwrap,
     require_constexpr,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
@@ -74,8 +75,6 @@ class _PipelineConst:
     b_scale_hbm_offs: tl.tuple | tuple | gl.constexpr
     a_scale_stride_k: gl.constexpr
     b_scale_stride_k: gl.constexpr
-    a_step: gl.constexpr
-    b_step: gl.constexpr
     s_step: gl.constexpr
     func_cfg: KernelFuncConfig
     tuning_cfg: KernelTuningConfig
@@ -92,8 +91,6 @@ class _PipelineConst:
         b_scale_hbm_offs,
         a_scale_stride_k,
         b_scale_stride_k,
-        a_step,
-        b_step,
         s_step,
         func_cfg,
         tuning_cfg,
@@ -107,8 +104,6 @@ class _PipelineConst:
         self.b_scale_hbm_offs = _opt(b_scale_hbm_offs)
         self.a_scale_stride_k = gl.constexpr(a_scale_stride_k)
         self.b_scale_stride_k = gl.constexpr(b_scale_stride_k)
-        self.a_step = gl.constexpr(a_step)
-        self.b_step = gl.constexpr(b_step)
         self.s_step = gl.constexpr(s_step)
         self.func_cfg = func_cfg
         self.tuning_cfg = tuning_cfg
@@ -238,14 +233,15 @@ def _init_ring(pc, component):
         sched.component_present(component)
         and not layout.component_via_lds[component.index()]
     ):
+        shape: gl.constexpr = layout.component_fragment_shape[component.index()]
         if require_constexpr(is_scale):
-            ty: gl.constexpr = gl.int32 if layout.scale_packed_ok[op] else gl.uint8
-            shape: gl.constexpr = layout.scale_fragment_shape_slot[op]
+            ty: gl.constexpr = gl.int32 if layout.scale_is_packed(op) else gl.uint8
             ring_layout: gl.constexpr = layout.scale_reg_fragment_layout(op)
         else:
             ty: gl.constexpr = pc.func_cfg.operand_storage_ty(op)
-            shape: gl.constexpr = layout.payload_storage_shape_slot[op]
-            ring_layout: gl.constexpr = layout.payload_fragment_layout[op]
+            ring_layout: gl.constexpr = layout.component_fragment_layout[
+                component.index()
+            ]
         for _ in gl.static_range(
             sched.num_buffers(component)
             * layout.num_slots[op]
@@ -263,6 +259,13 @@ def _init_buffers(pc):
         _init_ring(pc, A_SCALE),
         _init_ring(pc, B_SCALE),
     )
+
+
+@gluon.constexpr_function
+def _payload_k_advance(layout, tuning_cfg, operand):
+    """HBM pointer increment in payload storage elements for one K step."""
+    k_storage = maybe_unwrap(layout.component_block_k_storage)[2 * operand]
+    return k_storage * (16 if tuning_cfg.preshuffled(operand) else 1)
 
 
 @gluon.jit
@@ -297,7 +300,7 @@ def _load_comp(
         else:
             ptr = ptrs.a_hbm_ptr if op == 0 else ptrs.b_hbm_ptr
             offs = pc.a_hbm_offs[slot] if op == 0 else pc.b_hbm_offs[slot]
-            hbm_step: gl.constexpr = pc.a_step if op == 0 else pc.b_step
+            hbm_step: gl.constexpr = _payload_k_advance(layout, pc.tuning_cfg, op)
             soff: gl.constexpr = (
                 offset_step
                 * hbm_step
@@ -381,9 +384,9 @@ def _advance(pc, ptrs, STEP: gl.constexpr):
     steps: gl.constexpr = sched.unroll if soff else 1
     if require_constexpr(not soff or sched.ki(STEP) + 1 == sched.unroll):
         if require_constexpr(sched.loads(STEP, A_PAYLOAD)):
-            a += steps * pc.a_step
+            a += steps * _payload_k_advance(pc.layout, pc.tuning_cfg, 0)
         if require_constexpr(sched.loads(STEP, B_PAYLOAD)):
-            b += steps * pc.b_step
+            b += steps * _payload_k_advance(pc.layout, pc.tuning_cfg, 1)
         if require_constexpr(
             sched.active(STEP, A_SCALE) and (soff or sched.loads(STEP, A_SCALE))
         ):
@@ -404,42 +407,6 @@ def _advance(pc, ptrs, STEP: gl.constexpr):
 
 
 @gluon.jit
-def _ds_read_payload(
-    pc,
-    ds_read_tile,
-    STEP: gl.constexpr,
-    slot: gl.constexpr,
-    operand: gl.constexpr,
-):
-    sched: gl.constexpr = pc.schedule
-    component: gl.constexpr = Component(operand, False)
-    return (
-        pc.lds_ptrs.ds_read_payload(
-            operand,
-            _index(sched, ds_read_tile, STEP, component, False),
-            slot,
-        ),
-    )
-
-
-@gluon.jit
-def _ds_read_scale(
-    pc,
-    ds_read_tile,
-    STEP: gl.constexpr,
-    slot: gl.constexpr,
-    operand: gl.constexpr,
-):
-    sched: gl.constexpr = pc.schedule
-    component: gl.constexpr = Component(operand, True)
-    return pc.lds_ptrs.ds_read_scale(
-        operand,
-        _index(sched, ds_read_tile, STEP, component, False),
-        slot,
-    )
-
-
-@gluon.jit
 def _ds_read_comp(
     pc,
     ds_read_tile,
@@ -456,11 +423,8 @@ def _ds_read_comp(
         and sched.ds_reads(STEP, component)
         and sched.ds_read_in_mfma(CompSlot(component, slot)) == MFMA
     ):
-        op: gl.constexpr = component.operand_index
-        if require_constexpr(component.is_scale):
-            frags = _ds_read_scale(pc, ds_read_tile, STEP, slot, op)
-        else:
-            frags = _ds_read_payload(pc, ds_read_tile, STEP, slot, op)
+        buffer_idx = _index(sched, ds_read_tile, STEP, component, False)
+        frags = pc.lds_ptrs.ds_read_component(component, buffer_idx, slot)
     return frags
 
 
@@ -498,7 +462,7 @@ def _take_operand_pairs(
     # register component's straight from its ring, buffer PAYLOAD_BUFFER /
     # SCALE_BUFFER of `buffers`.
     num_slots: gl.constexpr = layout.num_slots[operand]
-    r: gl.constexpr = layout.scale_slot_span[operand][1]
+    r: gl.constexpr = layout.component_slot_span[2 * operand + 1][1]
     has_scale: gl.constexpr = tc.func_cfg.has_scale(operand)
     payload_in_reg: gl.constexpr = not layout.component_via_lds[2 * operand]
     scale_in_reg: gl.constexpr = (

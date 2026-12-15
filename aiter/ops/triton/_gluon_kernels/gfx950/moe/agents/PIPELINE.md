@@ -154,4 +154,6 @@ Keep these when modifying `_pipeline.py`:
 - Keep `gl.assume(main >= peeled + unroll)` in `_run_buffered_pipeline` and `gl.assume(k_tile >= 0)` in `_index`.
 - Preserve both `sched_barrier` sites and their conditions (pinned by symbolic tests).
 - `SOFF_UNROLL` (off by default): loop copies take constant `soff` and `_advance` advances pointers once at the last step of the loop body — keep both paired.
+- Payload pointer advances and SOFF offsets derive the K increment from `component_block_k_storage`.
+  Preshuffled payload multiplies this increment by 16 for the HBM stripe.
 - Keep `_step = _step_live` (replaced by symbolic tests).

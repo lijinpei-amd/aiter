@@ -303,8 +303,8 @@ def test_k_width_and_transposed_removed_and_specs_normalized(config):
     # Derived operand k_width and transposed=True layout behavior are preserved.
     layout_mx = compute_kernel_layout(tc)
     assert layout_mx.dot_result_fragment_layout.value.transposed is True
-    assert layout_mx.payload_fragment_layout.value[0].k_width == 16
-    assert layout_mx.payload_fragment_layout.value[1].k_width == 16
+    assert layout_mx.component_fragment_layout.value[0].k_width == 16
+    assert layout_mx.component_fragment_layout.value[2].k_width == 16
 
 
 @pytest.mark.parametrize(

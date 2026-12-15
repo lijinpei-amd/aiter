@@ -52,6 +52,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _init_buffers,
     _last_mfma,
     _load_comp,
+    _payload_k_advance,
     _rotate_buffers,
     _run_buffered_pipeline,
     _step,
@@ -77,6 +78,9 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._validate import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe.moe_gemm import _moe_gemm_tile
 
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
+
+
+_A_SCALE_INDEX: gl.constexpr = gl.constexpr(A_SCALE.index())
 
 
 # =============================================================================
@@ -156,9 +160,7 @@ def _build_tile_pc_and_ptrs(
     )
     b_scale_hbm_offs = layout.scale_hbm_offsets(1, b, pid_n, N, K, func_cfg, tuning_cfg)
 
-    a_step: gl.constexpr = layout.payload_hbm_step[0]
-    b_step: gl.constexpr = layout.payload_hbm_step[1]
-    s_step: gl.constexpr = layout.scale_block_k
+    s_step: gl.constexpr = layout.component_block_k_storage[_A_SCALE_INDEX]
 
     hbm_ptrs = _PipelinePointers(a.ptr, b_hbm_ptr, a_scale_hbm_ptr, b_scale_hbm_ptr)
     pc = _PipelineConst(
@@ -169,8 +171,6 @@ def _build_tile_pc_and_ptrs(
         b_scale_hbm_offs,
         a_scale_stride_k,
         b_scale_stride_k,
-        a_step,
-        b_step,
         s_step,
         func_cfg,
         tuning_cfg,
@@ -245,11 +245,11 @@ def _advance_subset(pc, ptrs, STEP: gl.constexpr, VIA_LDS: gl.constexpr):
     if require_constexpr(
         sched.loads(STEP, A_PAYLOAD) and layout.component_via_lds[0] == VIA_LDS
     ):
-        a += pc.a_step
+        a += _payload_k_advance(layout, pc.tuning_cfg, 0)
     if require_constexpr(
         sched.loads(STEP, B_PAYLOAD) and layout.component_via_lds[2] == VIA_LDS
     ):
-        b += pc.b_step
+        b += _payload_k_advance(layout, pc.tuning_cfg, 1)
     if require_constexpr(
         sched.active(STEP, A_SCALE)
         and sched.loads(STEP, A_SCALE)

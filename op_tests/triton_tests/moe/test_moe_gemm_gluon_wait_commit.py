@@ -95,19 +95,33 @@ class _ScheduleConfig:
         return a * self.a_scale_q, b
 
     @property
-    def scale_block_k(self):
+    def scale_block_k_storage(self):
         return self.BLOCK_K // 32
+
+    @property
+    def component_block_k_storage(self):
+        return (self.BLOCK_K, self.scale_block_k_storage) * 2
 
     scale_slot_k = (8, 8)
 
     @property
-    def scale_slot_span(self):
+    def component_slot_extents(self):
+        return tuple(
+            (self.scale_slot_nonk[idx], self.scale_slot_k[idx])
+            if component.is_scale.value
+            else (self.accumulator_fragment_shape_pane[idx], self.BLOCK_K)
+            for component in COMPONENTS
+            for idx in (component.operand_index.value,)
+        )
+
+    @property
+    def component_slot_span(self):
         return tuple(
             (
-                self.scale_slot_nonk[idx] // self.accumulator_fragment_shape_pane[idx],
-                self.scale_slot_k[idx] // self.scale_block_k,
+                nonk // self.accumulator_fragment_shape_pane[component.operand_index.value],
+                k // self.component_block_k_storage[component.index()],
             )
-            for idx in (0, 1)
+            for (nonk, k), component in zip(self.component_slot_extents, COMPONENTS)
         )
 
     def buffer_live_span(self, idx, scale=False):
@@ -301,8 +315,6 @@ def _trace_emitter(tc, monkeypatch, defer_stage_commit=False):
         b_hbm_offs=(0,) * tc.nn,
         a_scale_hbm_offs=(0,) * tc.nm,
         b_scale_hbm_offs=(0,) * tc.nn,
-        a_step=0,
-        b_step=0,
         s_step=0,
         a_scale_stride_k=0,
         b_scale_stride_k=0,

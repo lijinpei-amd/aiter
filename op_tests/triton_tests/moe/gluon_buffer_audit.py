@@ -95,23 +95,28 @@ def _audit_buffer_schedule(tc, layout, num_k, epilogue_groups=0):
             if tile < nn:
                 payloads.append((B_PAYLOAD, tile))
     has_scale = {operand: _plain(tc.func_cfg.has_scale(operand)) for operand in (A, B)}
-    scale_slot_k = maybe_unwrap(layout.scale_slot_k)
-    scale_slot_nonk = maybe_unwrap(layout.scale_slot_nonk)
+    slot_extents = maybe_unwrap(layout.component_slot_extents)
     slot_nonk = maybe_unwrap(layout.accumulator_fragment_shape_pane)
     component_via_lds = maybe_unwrap(layout.component_via_lds)
+    block_k_storage = _plain(layout.component_block_k_storage)
     depths, rs, via_lds, producer_phases = {}, {}, {}, {}
     load_to_mfma_distances = {}
     for component in COMPONENTS:
         operand, is_scale = component.operand_index.value, component.is_scale.value
         depths[component] = _plain(tc.num_buffers(operand, is_scale))
         rs[component] = (
-            scale_slot_k[operand] // _plain(layout.scale_block_k) if is_scale else 1
+            slot_extents[component.index()][1] // block_k_storage[component.index()]
+            if is_scale
+            else 1
         )
         via_lds[component] = component_via_lds[component.index()]
         live_span = (depths[component] - 1) * rs[component] + 1
         load_to_mfma_distances[component] = live_span - int(not via_lds[component])
         producer_phases[component] = -load_to_mfma_distances[component] % rs[component]
-    qs = {operand: scale_slot_nonk[operand] // slot_nonk[operand] for operand in (A, B)}
+    qs = {
+        operand: slot_extents[Component(operand, SCALE).index()][0] // slot_nonk[operand]
+        for operand in (A, B)
+    }
     payload_panes = {
         (component, tile): pane for pane, (component, tile) in enumerate(payloads)
     }

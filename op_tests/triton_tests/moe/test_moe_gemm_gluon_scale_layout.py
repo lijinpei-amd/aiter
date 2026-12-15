@@ -107,7 +107,7 @@ def _byte_fragment_layout(layout, operand, shape):
     oracle the i32 layouts are checked against.
     """
     return gl.amd.cdna4.get_mfma_scale_layout(
-        layout.payload_fragment_layout.value[operand], shape, 32
+        layout.component_fragment_layout.value[2 * operand], shape, 32
     )
 
 
@@ -151,17 +151,17 @@ def test_packed_words_and_selectors_match_producer(
     )
     assert validate(tc, 4096, 7168)
     layout = compute_kernel_layout(tc)
-    assert layout.scale_packed_ok.value[operand]
+    assert layout.scale_is_packed(operand)
     byte_layout = _byte_fragment_layout(
         layout,
         operand,
         [
             layout.accumulator_fragment_shape_pane.value[operand],
-            maybe_unwrap(layout.scale_block_k),
+            layout.component_block_k_storage.value[2 * operand + 1],
         ],
     )
-    word_layout = layout.scale_fragment_layout_slot.value[operand]
-    word_shape = layout.scale_fragment_shape_slot.value[operand]
+    word_layout = layout.component_fragment_layout.value[2 * operand + 1]
+    word_shape = layout.component_fragment_shape.value[2 * operand + 1]
     producer = _producer_byte_coordinates((slot_m, slot_n)[operand])
     assert word_shape[0] * word_shape[1] * 4 == len(producer)
 
@@ -169,9 +169,9 @@ def test_packed_words_and_selectors_match_producer(
     # address. The read views a whole scale slot, which by default is this one
     # fragment, as [stripe, dword]; the fragment is its row-major reshape to the
     # dot's shape.
-    view_shape = layout.scale_slot_fragment_layout.value[operand].shape
+    view_shape = layout.component_slot_fragment_layout.value[2 * operand + 1].shape
     assert view_shape[0] * view_shape[1] == word_shape[0] * word_shape[1]
-    read_bases = layout.scale_slot_lds_view_layout.value[operand].offset_bases
+    read_bases = layout.component_slot_lds_view_layout.value[2 * operand + 1].offset_bases
     physical_word = {
         tuple(_coordinate(read_bases, offset)): offset
         for offset in range(len(producer) // 4)
@@ -225,7 +225,7 @@ def test_wide_packed_scale_slot_fragment_layout_matches_producer(
         SCALE_SLOT_K=scale_k,
     )
     layout = compute_kernel_layout(tc)
-    nonk = layout.scale_slot_nonk.value[operand]
+    nonk = layout.component_slot_extents.value[2 * operand + 1][0]
     producer = [
         (stripe * 32 + row + half_row * 16, ku * 8 + group + half_k * 4)
         for stripe in range(nonk // 32)
@@ -235,15 +235,15 @@ def test_wide_packed_scale_slot_fragment_layout_matches_producer(
         for half_k in range(2)
         for half_row in range(2)
     ]
-    assert layout.scale_packed_ok.value[operand]
-    word_bases = layout.scale_slot_lds_view_layout.value[operand].offset_bases
+    assert layout.scale_is_packed(operand)
+    word_bases = layout.component_slot_lds_view_layout.value[2 * operand + 1].offset_bases
     physical_word = {
         tuple(_coordinate(word_bases, offset)): offset
         for offset in range(len(producer) // 4)
     }
     assert len(physical_word) == len(producer) // 4
     byte_layout = _byte_fragment_layout(layout, operand, [nonk, scale_k])
-    word_layout = layout.scale_slot_fragment_layout.value[operand]
+    word_layout = layout.component_slot_fragment_layout.value[2 * operand + 1]
     registers = [list(basis) for basis in byte_layout.reg_bases]
     nonk_bit, k_bit = registers.index([16, 0]), registers.index([0, 4])
     retained = [bit for bit in range(len(registers)) if bit not in (nonk_bit, k_bit)]
@@ -364,8 +364,8 @@ class _CopyRecorder:
         }
         self.rs = {
             component: (
-                maybe_unwrap(layout.scale_slot_k)[component.operand_index.value]
-                // maybe_unwrap(layout.scale_block_k)
+                maybe_unwrap(layout.component_slot_extents)[component.index()][1]
+                // maybe_unwrap(layout.component_block_k_storage)[component.index()]
                 if component.is_scale.value
                 else 1
             )
@@ -433,11 +433,7 @@ class _CopyRecorder:
         self.reads[component, tile].append(stage)
         return self.lds[component, tile, buffer]
 
-    def ds_read_payload(self, operand, buffer, tile):
-        return self._read(Component(operand, PAYLOAD), tile, buffer)
-
-    def ds_read_scale(self, operand, buffer, tile):
-        component = Component(operand, SCALE)
+    def ds_read_component(self, component, buffer, tile):
         value = self._read(component, tile, buffer)
         return (value,) * self._k_fragments(component)
 
@@ -479,8 +475,6 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
         b_hbm_offs=(0, 1),
         a_scale_hbm_offs=(0, 1),
         b_scale_hbm_offs=(0, 1),
-        a_step=128,
-        b_step=b_step,
         s_step=4,
         a_scale_stride_k=32,
         b_scale_stride_k=32,
@@ -510,8 +504,6 @@ def _run_scalar_pipeline(monkeypatch, tc, layout, stages, fused):
             "_load_comp",
             "_buffer_load_pane",
             "_advance",
-            "_ds_read_payload",
-            "_ds_read_scale",
             "_ds_read_comp",
             "_ds_read_pane",
             "_step",
@@ -608,9 +600,9 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
     )
     assert validate(tc_warp16, 4096, 7168)
     layout = compute_kernel_layout(tc_warp16)
-    assert not layout.scale_packed_ok.value[1]
-    frag = layout.scale_slot_fragment_layout.value[1]
-    hbm = layout.scale_hbm_offset_layout.value[1]
+    assert not layout.scale_is_packed(1)
+    frag = layout.component_slot_fragment_layout.value[3]
+    hbm = layout.component_hbm_offset_layout.value[3]
     assert [list(b) for b in hbm.warp_bases] == [list(b) for b in frag.warp_bases]
     assert [list(b) for b in hbm.lane_bases] == [list(b) for b in frag.lane_bases]
     assert [16, 0] in [list(b) for b in hbm.warp_bases]
@@ -644,8 +636,8 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
     )
     assert validate(tc_both, 4096, 7168)
     layout_both = compute_kernel_layout(tc_both)
-    assert not layout_both.scale_packed_ok.value[1]
-    hbm_both = layout_both.scale_hbm_offset_layout.value[1]
+    assert not layout_both.scale_is_packed(1)
+    hbm_both = layout_both.component_hbm_offset_layout.value[3]
     assert [list(b) for b in hbm_both.reg_bases[:2]] == [[16, 0], [0, 4]]
     assert layout_both.scale_reg_load_contiguity(1) == 4
 
@@ -666,13 +658,10 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
     assert layout_both.scale_reg_needs_convert(1)
     reg_both = layout_both.scale_reg_fragment_layout(1)
     assert [list(b) for b in reg_both.reg_bases[:2]] == [[16, 0], [0, 4]]
-    assert reg_both != layout_both.scale_fragment_layout_slot.value[1]
+    assert reg_both != layout_both.component_fragment_layout.value[3]
 
     assert not layout.scale_reg_needs_convert(1)
-    assert (
-        layout.scale_reg_fragment_layout(1)
-        == layout.scale_fragment_layout_slot.value[1]
-    )
+    assert layout.scale_reg_fragment_layout(1) == layout.component_fragment_layout.value[3]
 
     tc_k128 = _config(
         DtypeQuant.MXFP8,
@@ -696,5 +685,5 @@ def test_unpacked_register_scale_preserves_mapping_and_contiguity():
     assert not layout_k128.scale_reg_needs_convert(1)
     assert (
         layout_k128.scale_reg_fragment_layout(1)
-        == layout_k128.scale_fragment_layout_slot.value[1]
+        == layout_k128.component_fragment_layout.value[3]
     )

@@ -26,16 +26,9 @@ def _register_load_copy(
     # Unused staging allocations must disappear from the compiled kernel.
     layout = compute_kernel_layout(tc)
     lds = LDSManager.alloc(tc.func_cfg, tc, layout)
-    shape: gl.constexpr = (
-        layout.scale_slot_shape_storage[operand]
-        if SCALE
-        else layout.payload_storage_shape_slot[operand]
-    )
-    frag_layout: gl.constexpr = (
-        layout.scale_fragment_layout_slot[operand]
-        if SCALE
-        else layout.payload_fragment_layout[operand]
-    )
+    comp: gl.constexpr = 2 * operand + int(SCALE)
+    shape: gl.constexpr = layout.component_storage_shape_slot[comp]
+    frag_layout: gl.constexpr = layout.component_fragment_layout[comp]
     rows = gl.arange(0, shape[0], layout=gl.SliceLayout(1, frag_layout))
     cols = gl.arange(0, shape[1], layout=gl.SliceLayout(0, frag_layout))
     offsets = rows[:, None] * shape[1] + cols[None, :]
@@ -65,11 +58,7 @@ def test_register_load_does_not_stage_through_lds(operand, scale, block_k):
     )
     tc = conf._probe_tuning_config(config, DtypeQuant.MXFP4, DtypeQuant.MXFP4)
     layout = compute_kernel_layout(tc)
-    shape = (
-        layout.scale_slot_shape_storage.value[operand]
-        if scale
-        else layout.payload_storage_shape_slot.value[operand]
-    )
+    shape = layout.component_storage_shape_slot.value[2 * operand + int(scale)]
     elements = shape[0] * shape[1]
     src = (torch.arange(elements + 16, device="cuda") % 251).to(torch.uint8)
     dst = torch.empty(elements, dtype=torch.uint8, device="cuda")

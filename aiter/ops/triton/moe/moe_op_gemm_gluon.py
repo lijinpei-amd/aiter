@@ -646,9 +646,8 @@ def _a_sort_fits(x_scales, K, cfg) -> bool:
     """True when the config and the raw A scales allow the sorted-shuffled layout."""
     if x_scales is None:
         return False
-    # Mirrors KernelLayout.payload_a_sorted_shuffled_ok: the permutation is carried by
-    # the LDS tile's layout. A shuffled scale load covers an integer number of BLOCK_K
-    # payload steps; K128 therefore retains each packed K256 group for two steps.
+    # Match the sorted-shuffled A checks in validate_layout.
+    # A K128 step shares its packed K256 scale group with the next step.
     return (
         _scale_shuffle_supported(cfg, 0)
         and x_scales.ndim == 2

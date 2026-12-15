@@ -282,7 +282,7 @@ def _validate_launch(tc, N, K, layout):
     if not tc.UNROLL_EPILOGUE.value:
         for idx in (0, 1):
             check(
-                not fc.has_scale(idx) or layout.scale_slot_span.value[idx][1] == 1,
+                not fc.has_scale(idx) or layout.component_slot_span.value[2 * idx + 1][1] == 1,
                 "UNROLL_EPILOGUE=False requires every active scale to advance "
                 "once per payload step",
             )
@@ -373,20 +373,22 @@ def validate_layout(tc, layout, N, K):
     for idx in (0, 1):
         if tc.preshuffled(idx, True):
             check(
-                K // MX_GROUP % layout.scale_slot_k.value[idx] == 0,
+                K // MX_GROUP % layout.component_slot_extents.value[2 * idx + 1][1] == 0,
                 "K must contain complete SCALE_SLOT_K tiles",
             )
 
     # -- shuffled A scale tile: whole 32-row stripes and MFMA 16x16x128 --
     if tc.preshuffled(0, True):
-        nonk = layout.scale_slot_nonk.value[0]
+        nonk = layout.component_slot_extents.value[1][0]
         check(
             nonk > 0 and nonk % 32 == 0,
             f"A_SCALE_SORTED_SHUFFLED needs the A scale slot M extent ({nonk}) to be a "
             "positive multiple of 32",
         )
         check(
-            layout.payload_a_sorted_shuffled_ok.value,
+            list(instr) == [16, 16, 128]
+            and tc.BLOCK_M.value % 32 == 0
+            and tc.SLOT_M.value % 32 == 0,
             "A_SCALE_SORTED_SHUFFLED requires MFMA 16x16x128 "
             "and whole 32-row A stripes",
         )
@@ -398,7 +400,7 @@ def validate_layout(tc, layout, N, K):
 
     # -- shuffled B scale tile: whole 32-row stripes --
     if tc.preshuffled(1, True):
-        nonk = layout.scale_slot_nonk.value[1]
+        nonk = layout.component_slot_extents.value[3][0]
         check(
             nonk > 0 and nonk % 32 == 0,
             f"B_SCALE_SHUFFLED needs the B scale slot N extent ({nonk}) to be a "

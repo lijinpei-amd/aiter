@@ -84,6 +84,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._pipeline import (
     _run_buffered_pipeline,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
+    A_SCALE,
     TileSched,
     WeightGuHbmLayout,
 )
@@ -103,6 +104,8 @@ _TS_XCD_EXPERT_NMAJOR_SNAKE: gl.constexpr = gl.constexpr(
     int(TileSched.XCD_EXPERT_NMAJOR_SNAKE)
 )
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
+
+_A_SCALE_INDEX: gl.constexpr = gl.constexpr(A_SCALE.index())
 
 
 @gluon.jit
@@ -351,10 +354,7 @@ def _moe_gemm_tile(
 
     lds_ptrs = LDSManager.alloc(func_cfg, tuning_cfg, layout)
 
-    # per-fill pointer bumps (K is the contiguous axis of every operand)
-    a_step: gl.constexpr = layout.payload_hbm_step[0]
-    b_step: gl.constexpr = layout.payload_hbm_step[1]
-    s_step: gl.constexpr = layout.scale_block_k
+    s_step: gl.constexpr = layout.component_block_k_storage[_A_SCALE_INDEX]
 
     hbm_ptrs = _PipelinePointers(
         a.ptr,
@@ -380,8 +380,6 @@ def _moe_gemm_tile(
         b_scale_hbm_offs,
         a_scale_stride_k,
         b_scale_stride_k,
-        a_step,
-        b_step,
         s_step,
         func_cfg,
         tuning_cfg,

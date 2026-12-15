@@ -229,7 +229,7 @@ One dword carries the four scales lane `l` feeds to **2 row-halves x 2 K128 step
 
 - Both `A_SCALE_SORTED_SHUFFLED` and `B_SCALE_SHUFFLED` (`_layout.py`, `_validate.py`):
   - `mfma_instr_shape == [16, 16, 128]` (host `_scale_shuffle_supported` checks `(16, 16, 128)`;
-    `_validate.py` checks `payload_a_sorted_shuffled_ok` for A and `instr[2] == 128` for B).
+    `validate_layout` checks the instruction shape and A stripe widths, and checks `instr[2] == 128` for B).
   - `BLOCK_M/N >= SCALE_SLOT_M/N >= SLOT_M/N`, power of two, dividing `BLOCK_M/N` and
     divisible by `SLOT_M/N` and by 32 (whole 32-row stripes).
   - `SCALE_SLOT_K`: power of two, `>= max(8, BLOCK_K // 32)`, multiple of `BLOCK_K // 32`,
@@ -239,7 +239,7 @@ One dword carries the four scales lane `l` feeds to **2 row-halves x 2 K128 step
   - `A_SCALE_SORTED_SHUFFLED`: `BLOCK_M % 32 == 0`, `SLOT_M % 32 == 0`.
   - `B_SCALE_SHUFFLED`: `N % 32 == 0`, `SLOT_N % 32 == 0`, `K % 256 == 0`,
     `(E, K, N // 32)` with `w_scales.transpose(-1, -2).is_contiguous()`.
-  - `UNROLL_EPILOGUE=False` requires `R == 1` (`scale_slot_span[idx][1] == 1`).
+  - `UNROLL_EPILOGUE=False` requires `R == 1` (`component_slot_span[2 * idx + 1][1] == 1`).
 - `OUT_SCALE_SORTED_SHUFFLED` (`_validate.py`, `moe_op_gemm_gluon.py`):
   - `output_quant == DtypeQuant.MXFP8` only, `OUT_N % 256 == 0`, `BLOCK_M % 32 == 0`.
 

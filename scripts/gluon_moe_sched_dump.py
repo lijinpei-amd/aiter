@@ -217,7 +217,7 @@ def dump_case(name, cfg, dq_a, dq_b, K, out):
         out(
             f"  {CNAME[c]} D={D} R={R} L={(D - 1) * R + 1} F={F} "
             f"via_lds={via_lds[c.index()]} pphase={-F % R} "
-            f"nonk_ratio={layout.scale_slot_span.value[op][0]} "
+            f"nonk_ratio={layout.component_slot_span.value[c.index()][0]} "
             f"buffer_load_slots={tuple(schedule.buffer_load_pane(CompSlot(c, t)) for t in range(num_slots))} "
             f"ds_read_slots={tuple(schedule.ds_read_pane(CompSlot(c, t)) for t in range(num_slots))} "
             f"ds_read_in_mfma={tuple(schedule.ds_read_in_mfma(CompSlot(c, t)) for t in range(num_slots))}"

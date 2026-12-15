@@ -125,20 +125,20 @@ class _Config(_ScheduleConfig):
         )
 
     @property
-    def scale_block_k(self):
+    def scale_block_k_storage(self):
         return self.BLOCK_K // 32
 
     @property
     def scale_slot_k(self):
         return tuple(
-            self.scale_block_k
+            self.scale_block_k_storage
             * (self.scale_steps[operand] if self.has_scale(operand) else 1)
             for operand in (0, 1)
         )
 
     def scale_r(self, operand):
-        """``R``, the steps one scale slot spans: ``scale_slot_k / scale_block_k``."""
-        return self.scale_slot_k[operand] // self.scale_block_k
+        """``R``, the steps one scale slot spans: ``scale_slot_k / scale_block_k_storage``."""
+        return self.scale_slot_k[operand] // self.scale_block_k_storage
 
     def scale_q(self, operand):
         """``Q``, the slots one scale slot spans: ``scale_slot_nonk / slot_nonk``."""
@@ -269,7 +269,10 @@ class _Machine:
     def buffer_load_payload(
         self, operand, VIA_LDS, ring, mini, pointer, offset, soff=0
     ):
-        fragments = self.load(Component(operand, PAYLOAD), ring, mini, pointer + soff)
+        k_storage = self.tc.component_block_k_storage[2 * operand]
+        tile, remainder = divmod(pointer + soff, k_storage)
+        assert remainder == 0
+        fragments = self.load(Component(operand, PAYLOAD), ring, mini, tile)
         if not VIA_LDS:
             return fragments
 
@@ -373,19 +376,9 @@ class _Machine:
             assert self.wait is None, (self.current_step, pane, self.wait)
         self.wait = None
 
-    def ds_read_payload(self, operand, ring, mini):
-        component = Component(operand, PAYLOAD)
+    def ds_read_component(self, component, ring, mini):
         token = component, mini, self.ds_read_tile
         assert token in self.completed, "DS read issued before its async copy completed"
-        actual, fragments = self.lds[component, mini, ring]
-        assert actual == self.ds_read_tile
-        self.reads.add(token)
-        return fragments[0]
-
-    def ds_read_scale(self, operand, ring, mini):
-        component = Component(operand, SCALE)
-        token = component, mini, self.ds_read_tile
-        assert token in self.completed, "Scale DS read issued before its copy completed"
         actual, fragments = self.lds[component, mini, ring]
         assert actual == self.ds_read_tile
         self.reads.add(token)
@@ -451,8 +444,6 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
         b_hbm_offs=tuple(range(tc.nn)),
         a_scale_hbm_offs=tuple(range(tc.nm)),
         b_scale_hbm_offs=tuple(range(tc.nn)),
-        a_step=1,
-        b_step=1,
         s_step=1,
         a_scale_stride_k=1,
         b_scale_stride_k=1,
@@ -535,8 +526,6 @@ def _execute(tc, num_k, monkeypatch, epilogue_groups=2):
             "_rotate_buffers",
             "_load_comp",
             "_advance",
-            "_ds_read_payload",
-            "_ds_read_scale",
             "_ds_read_comp",
             "_ds_read_pane",
             "_step_live",

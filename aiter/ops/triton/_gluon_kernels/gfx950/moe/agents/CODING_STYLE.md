@@ -7,9 +7,9 @@ best for the kernel.
 
 ## Direct field access
 
-Read stored aggregate values through fields. Index tuple fields at the call site
-and select the payload or scale field there. Use methods for computations, such
-as building an HBM offset grid or deriving a register layout.
+Read stored aggregate values through fields. Index component tuples at the call site
+with `component.index()`. Use methods for computations such as building an HBM
+offset grid or deriving a register layout.
 
 ```python
 #: Pipeline depth: the largest live span of a present component, in steps.
@@ -18,8 +18,8 @@ depth: gl.constexpr                  # set in __init__: self.depth = gl.constexp
 depth: gl.constexpr = sched.depth    # @gluon.jit code reads the field as is
 depth = sched.depth.value            # constexpr functions and host code take .value
 
-shape: gl.constexpr = layout.payload_storage_shape_slot[operand]
-shape = layout.payload_storage_shape_slot.value[operand]
+shape: gl.constexpr = layout.component_storage_shape_slot[component.index()]
+shape = layout.component_storage_shape_slot.value[component.index()]
 ```
 
 - Document a public field with a `#:` comment above its annotation.
