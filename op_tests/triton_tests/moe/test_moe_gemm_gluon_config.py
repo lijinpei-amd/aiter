@@ -1957,9 +1957,10 @@ def test_sorted_shuffled_output_scales_are_validated(dq_a, out_quant, N, message
         validate(tuning, N, 7168, compute_kernel_layout(tuning))
 
 
-def test_sorted_shuffled_mxfp8_output_scales_pass_validation():
+@pytest.mark.parametrize("block_m", [16, 128])
+def test_sorted_shuffled_mxfp8_output_scales_pass_validation(block_m):
     tuning = _gemm1_tuning(
-        128,
+        block_m,
         4096,
         DtypeQuant.MXFP8,
         int(DtypeQuant.MXFP8),
@@ -1996,6 +1997,8 @@ def test_mxfp8_output_scale_layout_keeps_the_gemm1_half_m_tile(
     assert tuning.HALF_M_TILE.value
     assert half is not None
     assert half.BLOCK_M.value == block_m // 2
+    if shuffled and block_m == 32:
+        assert half.OUT_SCALE_BLOCK_M.value == 32
     for tile in (tuning, half):
         assert tile.OUT_SCALE_SORTED_SHUFFLED.value == shuffled
         assert conf._cval(

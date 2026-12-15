@@ -425,3 +425,58 @@ def test_a_sorter_refuses_noncontiguous_raw_scales():
     assert host._sorted_shuffle_a_scales(
         raw, case.routing_data, case.gather, case.k, _config()
     ) is None
+
+
+def test_bm16_a_sorter_packs_four_k128_scales_per_lane():
+    k, block_m = 1024, 16
+    raw = torch.arange(5 * (k // 32), dtype=torch.uint8).reshape(5, k // 32)
+    gather = torch.tensor([4, 0, 3, 2, 1], dtype=torch.int32)
+    routing = SimpleNamespace(
+        expt_data=SimpleNamespace(
+            hist=torch.tensor([2, 3], dtype=torch.int32),
+            token_offs_raw=torch.tensor([0, 2, 5], dtype=torch.int32),
+            token_offs_pad=torch.tensor([0, 1, 2], dtype=torch.int32),
+        ),
+        n_expts_act=1,
+        n_blocks=lambda *_: 2,
+    )
+    cfg = dict(
+        BLOCK_M=16, SLOT_M=16, BLOCK_K=128,
+        mfma_instr_shape=(16, 16, 128), tiles_per_warp=(1, 2),
+    )
+    packed = host._sorted_shuffle_a_scales(raw, routing, gather, k, cfg).view(2, 2, 64, 4)
+    source_ids = ([4, 0] + [0] * 14, [3, 2, 1] + [0] * 13)
+    for stripe in range(2):
+        for unit in range(2):
+            for lane in range(64):
+                row, group = lane % block_m, lane // block_m
+                source = source_ids[stripe][row]
+                assert packed[stripe, unit, lane].tolist() == [
+                    raw[source, unit * 16 + group + phase * 4].item()
+                    for phase in range(4)
+                ]
+
+
+def test_bm16_launch_uses_packed_a_stripe_stride(monkeypatch):
+    case = _inputs(k=4096)
+    case.routing_data.block_m = 16
+    config = dict(
+        _config(),
+        BLOCK_M=16,
+        SLOT_M=16,
+        BLOCK_N=128,
+        SLOT_N=64,
+        warps_per_cta=(1, 4),
+        tiles_per_warp=(1, 1),
+        K_UNROLL=4,
+        NUM_LDS_BUFFER=2,
+        A_SCALE_SORTED_SHUFFLED=True,
+        B_SCALE_SHUFFLED=False,
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    args = _capture_launch(case, config, True, monkeypatch)
+    assert conf._cval(args["CFG_TUNING"]).A_SCALE_SORTED_SHUFFLED
+    assert args["a_scale_stride_m"] == 0
+    assert args["A_SCALE_STRIDE_K"] == 16
+    assert args["B_SCALE_STRIDE_K"] == 1
+    assert args["a_scale_ptr"].numel() == 2 * 16 * case.k // 32

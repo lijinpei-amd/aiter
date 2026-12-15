@@ -315,6 +315,56 @@ def test_dot_helpers_forward_scale_phase(monkeypatch, block_k, dtype, phase):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("block_k", [128, 256, 512])
+@pytest.mark.parametrize("via_lds", [False, True])
+def test_bm16_a_scales_select_k512_bytes(monkeypatch, block_k, via_lds):
+    tc = _config(
+        BLOCK_M=16, SLOT_M=16, BLOCK_N=256, SLOT_N=128,
+        BLOCK_K=block_k, VGPR_PREFETCH_K=block_k,
+        warps_per_cta=(1, 4), tiles_per_warp=(1, 2),
+        ALLOW_A_SCALE_VIA_LDS=via_lds, ALLOW_B_VIA_LDS=False, B_PRESHUFFLED=True,
+    )
+    layout = compute_kernel_layout(tc)
+    assert validate(tc, 4096, 7168, layout)
+    sched = compute_schedule(tc, layout, 7168)
+    validate_pipeline(tc, layout, 7168, sched)
+    assert layout.component_hbm_unit_shape.value[1] == (16, 16)
+    assert layout.component_hbm_unit_shape.value[3] == (32, 8)
+    assert layout.component_slot_span.value[1] == (1, 512 // block_k)
+    assert layout.component_via_lds.value[1] == via_lds
+    assert layout.component_fragment_shape.value[1] == [16, 4]
+
+    # The packed slot has exactly one dword per lane. The byte mapping specifies
+    # all four K128 instructions for the same M row.
+    word_layout = layout.component_slot_fragment_layout.value[1]
+    for lane in range(64):
+        assert _thread_coordinate(word_layout, 0, lane, 0) == (0, lane)
+
+    def mfma(**operands):
+        assert operands["a_scale_sel"] == a_sel
+        assert operands["b_scale_sel"] == b_sel
+        return operands["acc"]
+
+    monkeypatch.setattr(gl.amd.cdna4, "mfma_scaled_packed", mfma)
+    fc = _HostView(tc.func_cfg)
+    layout_host = _HostView(layout)
+    instrs = block_k // 128
+    for phase in range(8):
+        byte = phase * instrs % 4
+        a_sel = list(range(byte, byte + instrs))
+        if block_k == 128:
+            b_sel = [2 * (phase % 2), 2 * (phase % 2) + 1]
+        elif block_k == 256:
+            b_sel = [0, 2, 1, 3]
+        else:
+            b_sel = None
+        k_phase = buffered._scale_k_phase(layout, block_k, phase)
+        assert k_phase == phase % (512 // block_k)
+        assert _mfma._dot.fn(
+            "A", "A scale", "B", "B scale", 19, fc, _HostView(tc), layout_host, k_phase
+        ) == 19
+
+
 @dataclass
 class _Pointers:
     a_hbm_ptr: int = 0

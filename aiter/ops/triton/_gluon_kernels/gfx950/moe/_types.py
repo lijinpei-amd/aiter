@@ -445,7 +445,7 @@ class TuningSpec(NamedTuple):
     #: Scale slot extents (agents/CONCEPTS.md): the shuffled-scale load extents,
     #: independent of the payload slot. K counts scale columns, one E8M0 byte per
     #: MX group of 32 payload K. Zero follows the payload slot extent, with K at least
-    #: 8 scale columns (payload K256). A configured K extent must be a power-of-two
+    #: one shuffle unit. A configured K extent must be a power-of-two
     #: multiple of BLOCK_K / 32 that divides total K / 32, so one physical scale load
     #: covers complete payload K steps.
     #: These fields are ignored for operands whose scales are not shuffled.
@@ -458,9 +458,8 @@ class TuningSpec(NamedTuple):
     #: rows high, from its own config (the half-height tile, agents/CONCEPTS.md).
     HALF_M_TILE: bool = False
     #: Fused MX output quant: write the output's E8M0 scales in the sorted-shuffled
-    #: layout gemm2 reads with A_SCALE_SORTED_SHUFFLED (moe_sort_scales.cuh: one 256 B
-    #: run per 32-row stripe and K256, rows at their padded routing position) instead
-    #: of the raw (M, N/32) tensor. The payload stays in sorted, unpadded rows unless
+    #: layout GEMM2 reads with A_SCALE_SORTED_SHUFFLED, in padded routing order.
+    #: The payload stays in sorted, unpadded rows unless
     #: OUT_PAYLOAD_SORTED_PRESHUFFLED is also set.
     OUT_SCALE_SORTED_SHUFFLED: bool = False
     #: Write the output payload in the 16x16 B preshuffled order in padded
@@ -472,6 +471,9 @@ class TuningSpec(NamedTuple):
     A_PAYLOAD_SORTED_PRESHUFFLED: bool = False
     #: Tiles assigned to each XCD per remap cycle. Zero remaps the whole grid.
     XCD_CHUNK_SIZE: int = 0
+    #: The half-height tile can inherit the launch's M block for shuffled output scales.
+    #: Zero uses the tile's BLOCK_M.
+    OUT_SCALE_BLOCK_M: int = 0
 
 
 class ActivationSpec(NamedTuple):

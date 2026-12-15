@@ -7,8 +7,7 @@ import pytest
 
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     compute_kernel_layout,
-    preshuffled_payload_lds_layout,
-    raw_payload_lds_layout,
+    payload_unit_lds_layout,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import DtypeQuant
 from aiter.ops.triton.moe import moe_op_gemm_gluon_config as conf
@@ -81,7 +80,8 @@ def test_production_payloads_read_conflict_free(dtype, block_m, expected):
         shape = layout.component_storage_shape_slot.value[2 * idx]
         k_dim = 1 - idx
         lds = layout.component_lds_layout.value[2 * idx]
-        assert (lds == raw_payload_lds_layout(shape, idx, itemsize * 8)) == uses_raw_layout
+        unit_layout = payload_unit_lds_layout(shape, idx, itemsize * 8, preshuffled=False)
+        assert (unit_layout is not None and lds == unit_layout) == uses_raw_layout
         if not uses_raw_layout:
             continue
         addresses = _byte_addresses(lds, shape, k_dim, itemsize)
@@ -96,7 +96,7 @@ def test_preshuffled_reads_conflict_free_below_128_bytes(k_bytes, width):
     # A preshuffled slot keeps the 16 x 16 B HBM order at any K extent, so one narrower
     # than the 128 B non-preshuffled unit reads like the wider ones.
     shape = [k_bytes // 2, 64]
-    lds = preshuffled_payload_lds_layout(shape, 1, 16)
+    lds = payload_unit_lds_layout(shape, 1, 16, preshuffled=True)
     addresses = _byte_addresses(lds, shape, 0, 2)
     assert _worst_read(addresses, 64, k_bytes, width) == 1
 
@@ -105,7 +105,7 @@ def test_32_wide_reads_are_excluded():
     # The 32-row unit is 2-way for a 32-wide MFMA (lane rows 20-23 share banks with
     # rows 0-3), which is why a non-preshuffled operand needs a 16-wide one.
     shape = [64, 128]
-    lds = raw_payload_lds_layout(shape, 0, 16)
+    lds = payload_unit_lds_layout(shape, 0, 16, preshuffled=False)
     addresses = _byte_addresses(lds, shape, 1, 2)
     assert _worst_read(addresses, 64, 256, 16) == 1
     assert _worst_read(addresses, 64, 256, 32) == 2
@@ -119,4 +119,5 @@ def test_32_wide_reads_are_excluded():
     for idx in (0, 1):
         slot_shape = layout.component_storage_shape_slot.value[2 * idx]
         lds = layout.component_lds_layout.value[2 * idx]
-        assert lds != raw_payload_lds_layout(slot_shape, idx, 16)
+        unit_layout = payload_unit_lds_layout(slot_shape, idx, 16, preshuffled=False)
+        assert lds != unit_layout

@@ -229,6 +229,8 @@ class KernelTuningConfig:
     A_PAYLOAD_SORTED_PRESHUFFLED: gl.constexpr
     #: Tiles assigned to each XCD per remap cycle. Zero remaps the whole grid.
     XCD_CHUNK_SIZE: gl.constexpr
+    #: Launch M block inherited by the half-height tile for shuffled output scales.
+    OUT_SCALE_BLOCK_M: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(self, func_cfg, *args, **kwargs):

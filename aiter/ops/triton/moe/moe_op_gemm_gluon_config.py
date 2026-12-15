@@ -22,7 +22,10 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_BUFFER_LOAD_CONTIGUITY,
     HAS_MFMA_SCALED_PACKED,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    compute_kernel_layout,
+    scale_shuffle_unit_shape,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     B_SCALE,
     LDS_USABLE_BYTES,
@@ -555,7 +558,7 @@ def get_gluon_config_uncached(
             )
 
         # A 16x16x128 operand that is not preshuffled is staged in LDS as 32-row units
-        # (_layout.py::raw_payload_lds_layout), which only describes what a warp reads
+        # (_layout.py::payload_unit_lds_layout), which only describes what a warp reads
         # while the warp owns both 16-row MFMA tiles of the unit -- so validate()
         # requires tiles_per_warp >= 2 on that axis. Raise it here wherever the tile
         # divides; where it does not (BLOCK_M = 16), the raw LDS layout is
@@ -1589,6 +1592,9 @@ def _gemm1_half_m_config(
     }
     if any(half[k] != cfg[k] for k in ("BLOCK_N", "warps_per_cta", "WAVES_PER_EU")):
         return None
+    # Both tile heights write into the launch's shuffled output-scale buffer.
+    if half["OUT_SCALE_SORTED_SHUFFLED"]:
+        half["OUT_SCALE_BLOCK_M"] = block_m
     # The copies must be ones the tile can read.
     if half["A_SCALE_SORTED_SHUFFLED"] and (
         not _scale_shuffle_supported(half, 0) or int(half["SLOT_M"]) % 32
@@ -1633,26 +1639,26 @@ def _stream_mxfp8_gemm1_expert_payload(
 
 
 def _scale_shuffle_supported(cfg, operand):
-    """Whether this operand can consume the packed K256 scale byte order."""
+    """Whether this operand can consume its shuffled scale unit."""
     block_k = int(cfg["BLOCK_K"])
     configured_scale_k = cfg.get("SCALE_SLOT_K", 0)
     if "scale_slot_k" in cfg:
         configured_scale_k = cfg["scale_slot_k"]
     if not configured_scale_k:
         configured_scale_k = _env_slot_int("SCALE_SLOT_K", 0)
-    # Scale K counts scale columns, one per MX group; a K256 unit is 8 of them.
+    unit_nonk, unit_k = scale_shuffle_unit_shape(int(cfg["BLOCK_M"]), operand)
     scale_block_k = block_k // MX_GROUP_SIZE
-    scale_k = int(configured_scale_k) or max(8, scale_block_k)
+    scale_k = int(configured_scale_k) or max(unit_k, scale_block_k)
     if (
         tuple(cfg["mfma_instr_shape"]) != (16, 16, 128)
         or block_k < 128
         or block_k % 128 != 0
-        or scale_k < max(8, scale_block_k)
+        or scale_k < max(unit_k, scale_block_k)
         or scale_k % scale_block_k != 0
         or (scale_k & (scale_k - 1)) != 0
     ):
         return False
-    if block_k == 128:
+    if block_k == 128 and unit_nonk == 32:
         # Preserve the K128 stage's dword-load eligibility: both non-K bytes
         # belong to this wave while the component pipeline retains the next half.
         return int(cfg["tiles_per_warp"][operand]) >= 2

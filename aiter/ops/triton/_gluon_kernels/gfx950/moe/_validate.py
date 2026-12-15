@@ -22,7 +22,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
     compute_kernel_layout,
-    hbm_unit_shape,
+    scale_shuffle_unit_shape,
     scale_slot_extents,
 )
 from aiter.ops.triton._gluon_kernels.gfx950.moe._schedule import compute_schedule
@@ -146,14 +146,14 @@ def validate_kernel_config(tuning_cfg):
             _is_pow2(nonk),
             f"SCALE_SLOT_{axis} ({nonk}) must be a power of two",
         )
-        unit_nonk, unit_k = hbm_unit_shape(True, True, 8)
+        unit_nonk, unit_k = scale_shuffle_unit_shape(BM, idx)
         check(
             nonk % unit_nonk == 0,
-            f"SCALE_SLOT_{axis} must contain whole 32-row stripes",
+            f"SCALE_SLOT_{axis} must contain whole {unit_nonk}-row stripes",
         )
         check(
             sk >= stage_k,
-            "SCALE_SLOT_K must be at least 8 (K256) and at least BLOCK_K / 32",
+            f"SCALE_SLOT_K must be at least {unit_k} (K{unit_k * MX_GROUP}) and at least BLOCK_K / 32",
         )
         check(
             _is_pow2(sk) and sk % scale_block_k == 0 and sk % unit_k == 0,
@@ -379,23 +379,24 @@ def validate_layout(tc, layout, N, K):
                 "K must contain complete SCALE_SLOT_K tiles",
             )
 
-    # -- shuffled A scale tile: whole 32-row stripes and MFMA 16x16x128 --
+    # -- shuffled A scale tile: whole stripes and MFMA 16x16x128 --
     if tc.preshuffled(0, True):
+        unit_nonk, _ = scale_shuffle_unit_shape(tc.BLOCK_M.value, 0)
         nonk = layout.component_slot_extents.value[1][0]
         check(
-            nonk > 0 and nonk % 32 == 0,
+            nonk > 0 and nonk % unit_nonk == 0,
             f"A_SCALE_SORTED_SHUFFLED needs the A scale slot M extent ({nonk}) to be a "
-            "positive multiple of 32",
+            f"positive multiple of {unit_nonk}",
         )
         check(
             list(instr) == [16, 16, 128]
-            and tc.BLOCK_M.value % 32 == 0
-            and tc.SLOT_M.value % 32 == 0,
+            and tc.BLOCK_M.value % unit_nonk == 0
+            and tc.SLOT_M.value % unit_nonk == 0,
             "A_SCALE_SORTED_SHUFFLED requires MFMA 16x16x128 "
-            "and whole 32-row A stripes",
+            f"and whole {unit_nonk}-row A stripes",
         )
         check(
-            BK != 128 or tiles[0] >= 2,
+            unit_nonk == 16 or BK != 128 or tiles[0] >= 2,
             "A_SCALE_SORTED_SHUFFLED with BLOCK_K 128 needs tiles_per_warp M >= 2 for "
             f"the A scale slot (got {tiles[0]})",
         )
@@ -487,8 +488,7 @@ def validate_layout(tc, layout, N, K):
             f"SLOT_N ({tc.SLOT_N.value}) must be a multiple of {MX_GROUP * arn}",
         )
 
-    # -- sorted-shuffled output scales: only the MXFP8 store writes them, in whole
-    #    K256 runs of 8 scale columns --
+    # -- sorted-shuffled output scales: only the MXFP8 store writes them --
     if tc.OUT_SCALE_SORTED_SHUFFLED.value:
         check(
             fc.output_quant.value == DtypeQuant.MXFP8,
@@ -496,10 +496,13 @@ def validate_layout(tc, layout, N, K):
             f"output_quant {fc.output_quant.value}",
         )
         out_n = N // fc.activation_reduction_n()
+        out_block_m = tc.OUT_SCALE_BLOCK_M.value or tc.BLOCK_M.value
+        unit_nonk, unit_k = scale_shuffle_unit_shape(out_block_m, 0)
+        unit_k *= MX_GROUP
         check(
-            out_n % 256 == 0,
-            f"OUT_SCALE_SORTED_SHUFFLED writes whole K256 runs: the output width "
-            f"{out_n} must be a multiple of 256",
+            out_block_m % unit_nonk == 0 and out_n % unit_k == 0,
+            f"OUT_SCALE_SORTED_SHUFFLED writes whole K{unit_k} runs of {unit_nonk} rows: "
+            f"the output width {out_n} must be a multiple of {unit_k}",
         )
 
     # -- sorted-preshuffled output payload: 16x16 B tiles in padded BLOCK_M space --

@@ -18,6 +18,7 @@ from aiter.ops.triton.utils.common_utils import strip_annotate
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import MX_GROUP_CE as MX_GROUP
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import optional as _opt
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import require_constexpr
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import scale_shuffle_unit_shape
 from aiter.ops.triton._gluon_kernels.gfx950.moe._quant import (
     mxfp4_quant_gluon,
     mxfp8_quant_gluon,
@@ -507,24 +508,25 @@ def _epilogue_pane(
         SL8: gl.constexpr = layout.result_store_layout(SLOT_M, S8_COLS, 8)
         sv = gl.convert_layout(bs, SL8, assert_trivial=False)
         if require_constexpr(tuning_cfg.OUT_SCALE_SORTED_SHUFFLED):
-            # The layout of moe_sort_scales.cuh: row P = pid_m * BLOCK_M + local row
-            # and scale column c go to byte ((s, ku, k_lane, n_lane), ikxdl * 2 + im_a),
-            # with s = P // 32, im_a = P % 32 // 16, n_lane = P % 16, ku = c // 8,
-            # ikxdl = c % 8 // 4 and k_lane = c % 4.
+            UNIT: gl.constexpr = scale_shuffle_unit_shape(
+                tuning_cfg.OUT_SCALE_BLOCK_M or BM, 0
+            )
+            UNIT_NONK: gl.constexpr = UNIT[0]
+            UNIT_K: gl.constexpr = UNIT[1]
             sl8 = mi * SLOT_M + gl.arange(0, SLOT_M, layout=gl.SliceLayout(1, SL8))
             sm8 = BM * block_id + sl8
             sn8 = gl.arange(0, S8_COLS, layout=gl.SliceLayout(0, SL8))
             prow = pid_m * BM + sl8
             col = out_n0 // MX_GROUP + sn8
-            stripe = (prow // 32)[:, None]
-            im_a = ((prow % 32) // 16)[:, None]
+            stripe = (prow // UNIT_NONK)[:, None]
+            im_a = ((prow % UNIT_NONK) // 16)[:, None]
             n_lane = (prow % 16)[:, None]
-            ku = (col // 8)[None, :]
-            ikxdl = ((col % 8) // 4)[None, :]
+            ku = (col // UNIT_K)[None, :]
+            ikxdl = ((col % UNIT_K) // 4)[None, :]
             k_lane = (col % 4)[None, :]
             offs = (
                 (((stripe * OUT_SCALE_CK1 + ku) * 4 + k_lane) * 16 + n_lane) * 4
-                + ikxdl * 2
+                + ikxdl * (UNIT_NONK // 16)
                 + im_a
             )
             gl.amd.cdna4.buffer_store(
@@ -588,8 +590,10 @@ def _epilogue_store(
     SLOT_M: gl.constexpr = tuning_cfg.SLOT_M
     OUT_SLOT_N: gl.constexpr = layout.output_n_slot
     OUT_N: gl.constexpr = N // func_cfg.activation_reduction_n()
-    # K256 runs per 32-row stripe of the sorted-shuffled output scales.
-    CK1: gl.constexpr = OUT_N // 256
+    OUT_SCALE_UNIT: gl.constexpr = scale_shuffle_unit_shape(
+        tuning_cfg.OUT_SCALE_BLOCK_M or BM, 0
+    )
+    CK1: gl.constexpr = OUT_N // (OUT_SCALE_UNIT[1] * MX_GROUP)
     NN: gl.constexpr = layout.num_n_slots
     NM: gl.constexpr = layout.num_m_slots
 

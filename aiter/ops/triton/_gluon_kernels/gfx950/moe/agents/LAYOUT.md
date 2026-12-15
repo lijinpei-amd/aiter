@@ -12,11 +12,15 @@ fragment, LDS view and packed scale are defined in `CONCEPTS.md`.
 
 `KernelLayout` stores the following fields in `COMPONENTS` order. Use
 `Component.index()` to look up a payload or scale entry.
+`compute_kernel_layout` visits each operand's payload before its scale, so the
+scale layout can use the payload's MFMA fragment layout in the same pass.
 
 - `component_block_k_storage` is the K extent consumed per step in storage elements.
 - `component_hbm_unit_shape` is the `(non-K, K)` extent of one contiguous HBM unit
   in storage elements. Its raw entry is `(1, 1)`.
-- `component_storage_shape_slot` is the physical shape of one slot.
+- `component_storage_shape_slot` is the shape of one slot in its LDS storage view.
+  Payloads retain the operand's axis order. Scale slots flatten each non-K stripe
+  of HBM units into one storage row.
 - `component_storage_shape_tile` is `[num_buffers * slots_per_tile, *slot_shape]`.
 - `component_hbm_offset_layout` is the distributed layout for HBM offsets.
 - `component_lds_layout` is the shared-memory allocation layout.
@@ -35,6 +39,11 @@ position of each unit in its HBM stripe and the scheme's in-unit byte order.
 `LDSManager.buffer_load_component` uses those offsets for an LDS copy or a direct
 register load. The LDS layout specifies the destination order independently of
 the HBM layout, including padding for eligible raw payloads.
+
+The raw and preshuffled payload LDS layouts and the unpacked shuffled scale LDS
+view use `_slot_offset_bases` to extend their in-unit order across a slot. It
+appends the K-unit bases followed by the non-K stripe bases. The raw payload
+uses its LDS unit geometry for this calculation.
 
 ## Placement and LDS budgets
 
@@ -79,11 +88,12 @@ Two LDS footprints are checked in `_validate.py::validate_resources`:
 
 For each payload placed in LDS, `compute_kernel_layout` selects a shared layout.
 
-1. **`preshuffled_payload_lds_layout`** for eligible preshuffled payloads.
-2. **`raw_payload_lds_layout`** for eligible raw payloads.
-3. **`gl.amd.cdna4.compute_efficient_padded_shared_layout(frag, shape, storage_dtype, True)`**
-   when neither applies.
-4. **`gl.PaddedSharedLayout.with_identity_for([[WARP_SIZE * vec, vec]], shape, order)`**
+1. **`payload_unit_lds_layout`** selects the preshuffled or raw unit's in-unit
+   order and padding, then tiles the unit across the slot. The slot must contain
+   whole units along both axes. The raw unit also has MFMA eligibility rules.
+2. **`gl.amd.cdna4.compute_efficient_padded_shared_layout(frag, shape, storage_dtype, True)`**
+   when the unit layout does not apply.
+3. **`gl.PaddedSharedLayout.with_identity_for([[WARP_SIZE * vec, vec]], shape, order)`**
    (`order = [1, 0]` for A, `[0, 1]` for B) if Triton returns `None`.
 
 ### Preshuffled vs raw payload LDS layouts
@@ -92,7 +102,7 @@ Both are defined in bytes and converted to storage elements via
 `els(nbytes) = nbytes * 8 // storage_bits` (`V = els(16) = 128 // storage_bits`,
 `U = els(128)`):
 
-- **`preshuffled_payload_lds_layout(shape, nk_dim, storage_bits)`**:
+- **Preshuffled payload LDS layout**
   - **Unit**: `16 rows x 16 B`, unpadded (sentinel `[[1 << (rows*k_storage).bit_length(), 16]]`).
   - **`offset_bases` (LSB -> MSB)**: `K([1..V/2])`, `NK([1,2,4,8])`, `K([V..k_storage/2])`,
     `NK([16..rows/2])` — identical to the 16x16 B HBM preshuffle (`SHUFFLE.md`).
@@ -101,7 +111,7 @@ Both are defined in bytes and converted to storage elements via
     values, covering all 64 banks once with zero padding for **16-wide and 32-wide** MFMAs.
   - **Eligibility** includes `payload_preshuffled[idx]`, `rows % 16 == 0`, and
     `k_storage % V == 0` (no 16-wide or `tiles_per_warp` restriction).
-- **`raw_payload_lds_layout(shape, nk_dim, storage_bits)`**:
+- **Raw payload LDS layout**
   - **Unit**: `32 rows x 128 B`, padded `[[els(1024), els(32)]]` (32 B pad / 1024 B).
   - **`offset_bases` (LSB -> MSB)**: `K([1..U/2])`, `NK([1,4,16,2,8])`,
     `K([U..k_storage/2])`, `NK([32..rows/2])`.
@@ -124,8 +134,8 @@ Both are defined in bytes and converted to storage elements via
   slices `offset_bases` directly in bit order:
   - `reg[0 : lg2(contiguity)]`: one 16 B vector per lane.
   - `lane[0 : 6]`: 64 lanes = 1024 B per `buffer_load_dwordx4 ... lds` (for
-    `preshuffled_payload_lds_layout` with `k_bytes >= 64`: `16 rows x 64 B` = 4
-    consecutive 256 B tiles; for `raw_payload_lds_layout`: `8 rows x 128 B` = one padding
+    preshuffled payloads with `k_bytes >= 64`, `16 rows x 64 B` = 4
+    consecutive 256 B tiles. For raw payloads, `8 rows x 128 B` = one padding
     interval).
   - `warp[0 : lg2(num_warps)]`: warps of the CTA (zero-padded if fewer bases remain).
   - `reg[lg2(contiguity):]`: remaining upper bits (multiple loads per wave).
@@ -141,16 +151,18 @@ Both are defined in bytes and converted to storage elements via
 The scale entry in `component_slot_extents` gives `(scale_slot_nonk, scale_slot_k)`.
 The scale entry in `component_block_k_storage` gives
 `scale_block_k_storage = BLOCK_K // 32`. The scale entry in
-`component_hbm_unit_shape` is `(32, 8)` for shuffled scales and `(1, 1)` for
-raw scales. The slot span is
+`component_hbm_unit_shape` is `(16, 16)` for BM16 shuffled A scales, `(32, 8)`
+for other shuffled scales, and `(1, 1)` for raw scales. The slot span is
 `component_slot_span[component.index()] = (Q, R) = (scale_slot_nonk // slot_nonk, scale_slot_k // scale_block_k_storage)`:
 
 | Representation | Shape | Dtype | Used by |
 |---|---|---|---|
 | **Logical** | `[scale_slot_nonk, scale_slot_k]` | `uint8` | Unpacked `component_slot_fragment_layout`, `component_slot_lds_view_layout` |
 | **Storage** (`component_storage_shape_slot`) | `[scale_slot_nonk // U, U * scale_slot_k]` | `uint8` | LDS allocation (`component_storage_shape_tile`), direct-to-LDS copy |
-| **Packed** (`packed_scale_shape`) | `[scale_slot_nonk // 32, 8 * scale_slot_k]` | `int32` | `packed_scale_layout`, `packed_scale_lds_view_layout` (when `scale_is_packed(operand)` holds) |
+| **Packed** (`packed_scale_shape`) | `[scale_slot_nonk // U, U * scale_slot_k // 4]` | `int32` | `packed_scale_layout`, `packed_scale_lds_view_layout` (when `scale_is_packed(operand)` holds) |
 | **Dot fragment** (`component_fragment_shape`) | `[slot_nonk, scale_block_k_storage]` (u8) or `[slot_nonk, scale_block_k_storage // len(sel)]` (i32) | `uint8` or packed `int32` | `_mfma.py::_dot` |
+
+`U` is the non-K extent of the scale unit.
 
 ### LDS allocation, copy, and DS-read views
 
@@ -209,8 +221,13 @@ using its entry in `component_hbm_offset_layout`.
 ### Packed `i32` scales and byte selectors (`_packed_scale.py`)
 
 When `scale_is_packed(operand)` holds, shuffled scales remain `i32` dwords from HBM/LDS
-straight into `gl.amd.cdna4.mfma_scaled_packed` (no byte unpack/repack). Four conditions
-must all hold:
+straight into `gl.amd.cdna4.mfma_scaled_packed`. At BM16, the two byte bases
+for A are `[0, 4]` and `[0, 8]`. With `BLOCK_K=128`, the A dword supplies four
+phases with selectors `[0]`, `[1]`, `[2]`, and `[3]`. With `BLOCK_K=256`, it
+supplies `[0, 1]` and `[2, 3]`. With `BLOCK_K=512`, all four selectors apply
+within one step. Each operand indexes its own selector table.
+
+For the 32-row unit, packing requires the following conditions.
 
 1. `HAS_MFMA_SCALED_PACKED` is present in Triton.
 2. `scale_preshuffled[operand]` and `slot_nonk % 32 == 0`.
@@ -300,8 +317,8 @@ or `_validate.py`:
   `_packed_scale.py` behind the layout builder.
 - Run `validate_kernel_config` before deriving layouts from a tuning config.
   The host launch check and JIT tile use it through `compute_layout_and_schedule`.
-- **Match HBM byte orders (`SHUFFLE.md`)**. Keep `preshuffled_payload_lds_layout`
-  bases byte-identical to the payload offsets in `component_hbm_offsets`. Keep
+- **Match HBM byte orders (`SHUFFLE.md`)**. Keep the preshuffled payload LDS bases
+  byte-identical to the payload offsets in `component_hbm_offsets`. Keep
   `component_slot_lds_view_layout` byte-identical to CDNA4 MX-scale order and keep
   `k_width == 128 // storage_bits`.
 - **Keep `packed_scale_dot_layout` zero-copy**: `packed_scale_dot_layout` must remain a

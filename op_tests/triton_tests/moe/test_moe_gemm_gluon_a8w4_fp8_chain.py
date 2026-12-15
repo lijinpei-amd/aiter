@@ -24,6 +24,7 @@ from op_tests.triton_tests.moe.test_moe_gemm_a4w4 import (
 # (E, topk) = (33, 8) makes the routing pick BLOCK_M 128, the block the GEMM1 split
 # layout and the GEMM2 half-height tile need (see test_moe_gemm_a4w4).
 SHAPES = [(512, 4096, 4096, 33, 8), (1024, 6144, 7168, 33, 8)]
+SHUFFLED_SHAPES = [*SHAPES, (16, 4096, 4096, 33, 8)]
 
 
 def _skip_unless_gfx950():
@@ -59,8 +60,8 @@ def _split(w, w_scale, bias):
 
 def _shuffle_reference(raw, rdata):
     """Host form of moe_sort_scales.cuh's layout: raw (sorted, unpadded) scale rows
-    moved to their padded routing position, then one 256 B run per 32-row stripe and
-    K256. Returns (bytes, mask of the bytes a routed row owns)."""
+    moved to their padded routing position, then permuted into 256 B units.
+    Returns (bytes, mask of the bytes a routed row owns)."""
     bm = int(rdata.block_m)
     ed = rdata.expt_data
     offs_raw = ed.token_offs_raw.long()
@@ -79,6 +80,8 @@ def _shuffle_reference(raw, rdata):
     live[pad[e] * bm + (rows - offs_raw[e])] = True
 
     def shuffle(t):
+        if bm == 16:
+            return t.view(-1, 16, cols // 16, 4, 4).permute(0, 2, 4, 1, 3).reshape(-1)
         return t.view(-1, 2, 16, cols // 8, 2, 4).permute(0, 3, 5, 2, 4, 1).reshape(-1)
 
     return shuffle(dense), shuffle(live)
@@ -137,7 +140,7 @@ def test_gemm1_fused_mxfp8_out(m, n, k, n_expts_tot, n_expts_act, act, device="c
     assert torch.equal(s8_s, s8)
 
 
-@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHAPES)
+@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHUFFLED_SHAPES)
 def test_gemm1_sorted_shuffled_scales(m, n, k, n_expts_tot, n_expts_act, device="cuda"):
     """scale_layout="sorted_shuffled" writes the raw scales' bytes in
     moe_sort_scales.cuh's layout and leaves the payload alone."""
@@ -158,7 +161,7 @@ def test_gemm1_sorted_shuffled_scales(m, n, k, n_expts_tot, n_expts_act, device=
     assert torch.equal(got[live], ref[live])
 
 
-@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHAPES)
+@pytest.mark.parametrize("m, n, k, n_expts_tot, n_expts_act", SHUFFLED_SHAPES)
 def test_gemm2_reads_sorted_shuffled_scales(
     m, n, k, n_expts_tot, n_expts_act, device="cuda"
 ):
@@ -195,18 +198,3 @@ def test_gemm2_reads_sorted_shuffled_scales(
     ref = gemm2(s_raw, False)
     got = gemm2(s_shf, True)
     assert torch.equal(got, ref), (got.float() - ref.float()).abs().max()
-
-
-def test_sorted_shuffled_scales_need_whole_32_row_stripes(device="cuda"):
-    """The sorted-shuffled scales are written in 32-row stripes. A routing block_m
-    of 16 with an odd block count would end in half a stripe and write past the
-    ``(n_blocks * block_m)``-row buffer, so the launch is refused."""
-    _skip_unless_gfx950()
-    rdata, gindx, _, x, xs, w, ws, bias = _gemm1_inputs(16, 4096, 4096, 256, 8, device)
-    assert rdata.block_m == 16
-    with pytest.raises(ValueError, match="32-row stripes"):
-        _fused(
-            (x, w, xs, ws, bias, rdata, gindx),
-            ACT_RECIPES[0],
-            scale_layout="sorted_shuffled",
-        )

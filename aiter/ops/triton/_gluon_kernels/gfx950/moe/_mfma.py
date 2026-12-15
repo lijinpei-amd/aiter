@@ -43,8 +43,10 @@ def _dot(
 ):
     """The one matrix instruction, dispatched on the operand pair."""
     kind: gl.constexpr = func_cfg.dot_kind()
-    a_sel: gl.constexpr = layout.scale_packed_sel[0][K_PHASE]
-    b_sel: gl.constexpr = layout.scale_packed_sel[1][K_PHASE]
+    a_selectors: gl.constexpr = layout.scale_packed_sel[0]
+    b_selectors: gl.constexpr = layout.scale_packed_sel[1]
+    a_sel: gl.constexpr = a_selectors[K_PHASE % len(a_selectors)]
+    b_sel: gl.constexpr = b_selectors[K_PHASE % len(b_selectors)]
     any_packed: gl.constexpr = a_sel is not None or b_sel is not None
     if require_constexpr(kind == _DK_MFMA_SCALED):
         if require_constexpr(
@@ -142,6 +144,6 @@ def _maybe_block_dot(
             func_cfg,
             tuning_cfg,
             layout,
-            K_PHASE % 2,
+            K_PHASE,
         )
     return acc

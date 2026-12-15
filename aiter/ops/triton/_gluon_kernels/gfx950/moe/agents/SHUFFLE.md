@@ -15,8 +15,8 @@ for gated activations (`WeightGuHbmLayout`):
 | `OUT_PAYLOAD_SORTED_PRESHUFFLED` | Write GEMM1 output | 16x16 B payload (256 B) | Padded `pid_m * BLOCK_M` (`n_blocks * BLOCK_M` rows) |
 | `A_PAYLOAD_SORTED_PRESHUFFLED` | Read A payload (GEMM2) | 16x16 B payload (256 B) | Padded `pid_m * BLOCK_M`, sorted (`has_gather=False`) |
 | `B_SCALE_SHUFFLED` | Read B scale | CDNA4 MX-scale 32x8 (256 B) | Per expert `(E, N/32, K)` contiguous |
-| `OUT_SCALE_SORTED_SHUFFLED` | Write GEMM1 MXFP8 scale | CDNA4 MX-scale 32x8 (256 B) | Padded `pid_m * BLOCK_M`, MXFP8 only |
-| `A_SCALE_SORTED_SHUFFLED` | Read A scale | CDNA4 MX-scale 32x8 (256 B) | Padded `pid_m * BLOCK_M` (routing order) |
+| `OUT_SCALE_SORTED_SHUFFLED` | Write GEMM1 MXFP8 scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M`, MXFP8 only |
+| `A_SCALE_SORTED_SHUFFLED` | Read A scale | MX-scale 16x16 at BM16, 32x8 otherwise | Padded `pid_m * BLOCK_M` (routing order) |
 | `WeightGuHbmLayout` (`SPLIT`) | Read B / B scale / bias (GEMM1) | N-axis `[gate \| up]` halves | Per expert `[0, N/2)` + `[N/2, N)` |
 
 ---
@@ -225,9 +225,25 @@ One 32-bit dword owned by lane l = 16 * k_lane + n_lane:
 One dword carries the four scales lane `l` feeds to **2 row-halves x 2 K128 steps** =
 4 `16x16x128` MFMAs.
 
+### BM16 A-scale order (16x16 / K512)
+
+A BM16 launch uses 16 rows by 16 scale columns per 256 B unit. B weights use
+the 32x8 order above. For the A unit, lane `l` still supplies row `l % 16`
+and K group `l // 16`. Its four bytes serve successive K128 instructions for
+that row. Bit 0 steps `[0, 4]`, and bit 1 steps `[0, 8]`.
+
+```text
+inside_unit = 4 * (16 * (c % 4) + r % 16) + (c % 16) // 4
+byte(r, c) = (r // 16) * (K // 2) + (c // 16) * 256 + inside_unit
+```
+
+The sorted-scale preparation and fused GEMM1 MXFP8 output store use the same
+order. BM16 uses the Torch preparation path when it needs to sort raw scales.
+A producer or caller supplies complete K512 units in padded routing-block space.
+
 ### Scale shuffle preconditions
 
-- Both `A_SCALE_SORTED_SHUFFLED` and `B_SCALE_SHUFFLED` (`_layout.py`, `_validate.py`):
+- For the 32-row format used by B and by A at BM32 and above (`_layout.py`, `_validate.py`):
   - `mfma_instr_shape == [16, 16, 128]` (host `_scale_shuffle_supported` checks `(16, 16, 128)`;
     `validate_layout` checks the instruction shape and A stripe widths, and checks `instr[2] == 128` for B).
   - `BLOCK_M/N >= SCALE_SLOT_M/N >= SLOT_M/N`, power of two, dividing `BLOCK_M/N` and
@@ -240,8 +256,14 @@ One dword carries the four scales lane `l` feeds to **2 row-halves x 2 K128 step
   - `B_SCALE_SHUFFLED`: `N % 32 == 0`, `SLOT_N % 32 == 0`, `K % 256 == 0`,
     `(E, K, N // 32)` with `w_scales.transpose(-1, -2).is_contiguous()`.
   - `UNROLL_EPILOGUE=False` requires `R == 1` (`component_slot_span[2 * idx + 1][1] == 1`).
-- `OUT_SCALE_SORTED_SHUFFLED` (`_validate.py`, `moe_op_gemm_gluon.py`):
-  - `output_quant == DtypeQuant.MXFP8` only, `OUT_N % 256 == 0`, `BLOCK_M % 32 == 0`.
+- At BM16, shuffled A scales require a `16x16x128` MFMA, `SLOT_M = SCALE_SLOT_M = 16`, and a
+  `SCALE_SLOT_K` of at least `max(16, BLOCK_K // 32)` that divides `K // 32`.
+  The packed selection steps through four phases at `BLOCK_K=128` and two
+  phases at `BLOCK_K=256`. A half-height tile can consume shuffled A scales
+  when it supports the launch's format. It inherits the launch's shuffled
+  output format through `OUT_SCALE_BLOCK_M`.
+- `OUT_SCALE_SORTED_SHUFFLED` requires fused MXFP8 output. The output width must
+  contain complete K512 units at BM16 and complete K256 units at larger M blocks.
 
 ---
 

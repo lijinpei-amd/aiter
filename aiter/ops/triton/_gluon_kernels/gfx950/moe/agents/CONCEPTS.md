@@ -66,7 +66,8 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
 * An **HBM unit** is a rectangle of storage elements along an operand's non-K and K
   axes. Its bytes occupy a contiguous range in HBM. A raw unit is one storage
   element. A preshuffled unit is 16 non-K positions by 16 K bytes for payload or
-  32 non-K positions by 8 scale bytes for scales. A preshuffled slot contains whole
+  32 non-K positions by 8 scale bytes for scales, or 16 by 16 for BM16 A scales.
+  A preshuffled slot contains whole
   units along both axes and preserves their byte order when staged in LDS
   (`SHUFFLE.md`).
 * **preshuffle**: an HBM byte order matching CDNA4 MFMA lane layouts without runtime
@@ -74,18 +75,19 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
   * **16x16 B payload preshuffle** (`B_PRESHUFFLED`, `A_PAYLOAD_SORTED_PRESHUFFLED`,
     `OUT_PAYLOAD_SORTED_PRESHUFFLED`): 256 B tiles of 16 non-K rows x 16 B of K,
     matching `shuffle_weight(w, (16, 16))` and kept as-is in LDS under
-    `preshuffled_payload_lds_layout` (`SHUFFLE.md`, `LAYOUT.md`).
+    the preshuffled unit of `payload_unit_lds_layout` (`SHUFFLE.md`, `LAYOUT.md`).
   * **CDNA4 MX-scale order** (`B_SCALE_SHUFFLED`, `A_SCALE_SORTED_SHUFFLED`,
     `OUT_SCALE_SORTED_SHUFFLED`): 256 B tiles of 32 non-K rows x 8 scale columns (K256),
-    one 32-bit lane dword holding 2 row-halves x 2 K128 steps (`SHUFFLE.md`, `LAYOUT.md`).
+    one 32-bit lane dword holding 2 row-halves x 2 K128 steps. BM16 A scales use
+    16 rows x 16 scale columns (K512), with four K128 steps of one row in the dword
+    (`SHUFFLE.md`, `LAYOUT.md`).
   * **Not a preshuffle**: `WeightGuHbmLayout` (`INTERLEAVED` vs `SPLIT`) packs GEMM1's
     gate/up columns along N rather than shuffling bytes (`SHUFFLE.md`).
-* **preshuffled payload LDS layout**: `preshuffled_payload_lds_layout` (`_layout.py`),
-  unpadded 16-row x 16 B LDS layout used for eligible preshuffled payloads,
-  mirroring the 16x16 B HBM preshuffle (`LAYOUT.md`).
-* **raw payload LDS layout**: `raw_payload_lds_layout` (`_layout.py`), 32-row x 128 B
-  LDS layout with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B used for
-  eligible raw payloads. Other shapes use Triton's
+* The **preshuffled payload LDS layout** tiles the unpadded 16-row x 16 B unit
+  from `payload_unit_lds_layout`, mirroring the 16x16 B HBM preshuffle (`LAYOUT.md`).
+* The **raw payload LDS layout** tiles the 32-row x 128 B unit from
+  `payload_unit_lds_layout` with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B
+  for eligible raw payloads. Other shapes use Triton's
   `compute_efficient_padded_shared_layout` (`LAYOUT.md`).
 * A **fragment** is a distributed register tensor. An MFMA operand fragment holds
   the payload or scales for one slot at one K-loop step. Its shape and layout are

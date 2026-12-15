@@ -40,7 +40,10 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._entry import (
     _moe_gluon_gemm1,
     _moe_gluon_gemm2,
 )
-from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import compute_kernel_layout
+from aiter.ops.triton._gluon_kernels.gfx950.moe._layout import (
+    compute_kernel_layout,
+    scale_shuffle_unit_shape,
+)
 from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
     LDS_USABLE_BYTES,
     ActivationSpec,
@@ -646,19 +649,16 @@ def _a_sort_fits(x_scales, K, cfg) -> bool:
     """True when the config and the raw A scales allow the sorted-shuffled layout."""
     if x_scales is None:
         return False
-    # Match the sorted-shuffled A checks in validate_layout.
-    # A K128 step shares its packed K256 scale group with the next step.
+    block_m = int(cfg["BLOCK_M"])
+    unit_nonk, unit_k = scale_shuffle_unit_shape(block_m, 0)
     return (
         _scale_shuffle_supported(cfg, 0)
         and x_scales.ndim == 2
         and x_scales.shape[1] == K // MX_GROUP_SIZE
         and x_scales.is_contiguous()
-        and int(cfg["BLOCK_M"]) % 32 == 0
-        # The buffer is one 256 B run per 32-row stripe, so a slot that is a
-        # whole number of stripes is a contiguous slice of it; the kernel indexes the
-        # slice with a stripe offset. It does not have to be the whole block.
-        and int(cfg["SLOT_M"]) % 32 == 0
-        and K % 256 == 0
+        and block_m % unit_nonk == 0
+        and int(cfg["SLOT_M"]) % unit_nonk == 0
+        and K % (unit_k * MX_GROUP_SIZE) == 0
     )
 
 
@@ -677,8 +677,8 @@ def _a_sort_has_instance(routing_data, K) -> bool:
 
 def _a_sort_runs(routing_data, block_m, K, sorted_rows) -> bool:
     """True when the A-scale sort can run for this shape."""
-    # Sorted rows (GEMM2) have a torch fallback for shapes with no C++ instance.
-    return block_m in (32, 64, 128) and (
+    # BM16 uses the torch packer. GEMM2 also uses it when the C++ instance is absent.
+    return block_m == 16 or block_m in (32, 64, 128) and (
         sorted_rows or _a_sort_has_instance(routing_data, K)
     )
 
@@ -691,7 +691,7 @@ def _cdna4_config_error(cfg) -> str | None:
 
 
 def _sorted_shuffle_a_scales(x_scales, routing_data, gather_indx, K, cfg):
-    """Run the C++ pre-pass that sorts + fragment-permutes the token scales.
+    """Sort token scales and permute them into the launch's shuffled A-scale format.
 
     Reuses ``csrc/kernels/mxfp4_moe/moe_aux/moe_sort_scales.cuh`` rather than doing the
     permute in Triton: it is ~19 us at T=4096 and the layout it writes is exactly the
@@ -716,13 +716,11 @@ def _sorted_shuffle_a_scales(x_scales, routing_data, gather_indx, K, cfg):
     if not _a_sort_fits(x_scales, K, cfg):
         return None
 
-    from aiter.ops.moe_mxfp4_aux import mxfp4_moe_sort_scales
-
     dev = x_scales.device
     expt_data = routing_data.expt_data
     n_expts_act = routing_data.n_expts_act
     n_expts_tot = int(expt_data.hist.numel())
-    has_instance = _a_sort_has_instance(routing_data, K)
+    has_instance = block_m != 16 and _a_sort_has_instance(routing_data, K)
     if not _a_sort_runs(routing_data, block_m, K, sorted_rows):
         _LOGGER.info(
             "sorted-shuffled A scales unavailable, using raw scales: no aux instance "
@@ -737,24 +735,23 @@ def _sorted_shuffle_a_scales(x_scales, routing_data, gather_indx, K, cfg):
         expt_data, gather_indx, n_expts_act, block_m, n_blocks, int(x_scales.shape[0])
     )
 
-    k_pack = 256 // 128
-    c_m1, c_k1 = block_m // 32, (K // 32) // (4 * k_pack)
-    out = torch.empty(
-        n_blocks * c_m1 * c_k1 * 4 * 16 * 4, dtype=torch.uint8, device=dev
-    )
+    unit_nonk, unit_k = scale_shuffle_unit_shape(block_m, 0)
+    scale_columns = K // MX_GROUP_SIZE
+    out_size = max_sorted * scale_columns
     if not has_instance:
-        # Same layout as moe_sort_scales.cuh: per 32-row stripe s, byte
-        # ((s, ku, k_lane, n_lane), ikxdl * 2 + im_a) holds the scale of row
-        # s * 32 + im_a * 16 + n_lane, column ku * 8 + ikxdl * 4 + k_lane.
         n_tok = int(x_scales.shape[0])
         rows = torch.where(sorted_token_ids < n_tok, sorted_token_ids, 0).long()
-        out.copy_(
+        # Split the row and K axes into stripes, lane coordinates and dword bytes.
+        return (
             x_scales.view(torch.uint8)[rows]
-            .view(max_sorted // 32, 2, 16, c_k1, 2, 4)
+            .view(max_sorted // unit_nonk, unit_nonk // 16, 16,
+                  scale_columns // unit_k, unit_k // 4, 4)
             .permute(0, 3, 5, 2, 4, 1)
-            .reshape(-1)
+            .reshape(out_size)
         )
-        return out
+    from aiter.ops.moe_mxfp4_aux import mxfp4_moe_sort_scales
+
+    out = torch.empty(out_size, dtype=torch.uint8, device=dev)
     mxfp4_moe_sort_scales(
         x_scales,
         sorted_token_ids,
@@ -885,7 +882,7 @@ def _preshuffled_b(w, cfg, N, K, dq_b):
     every dtype, so this is the permute ``aiter/ops/shuffle.py::shuffle_weight(w,
     (16, 16))`` applies, and the one FlyDSL's port requires of its caller.
 
-    ``preshuffled_payload_lds_layout`` gives the shared tile the matching permutation, so
+    The preshuffled LDS unit gives the shared tile the matching permutation, so
     the direct-to-LDS copy stays one linear run and the unit drops from 32 rows to 16 and
     loses its padding. A padded tensor (logical N or K below the stored extent) gets
     no copy.
@@ -1315,35 +1312,38 @@ def moe_gemm_gluon(
     # Tuning flags request preparation of the public raw scale inputs. Only pass an
     # effective shuffle flag to the kernel when preparation actually succeeded.
     a_scales, a_shuffled = x_scales, False
-    a_scale_stride_m = 0 if x_scales is None else x_scales.stride(0)
-    a_scale_stride_k = 0 if x_scales is None else x_scales.stride(1)
+    a_scale_stride_m = a_scale_stride_k = 0
+    if x_scales is not None and not x_scales_sorted_shuffled:
+        a_scale_stride_m, a_scale_stride_k = x_scales.stride(0), x_scales.stride(1)
+    scale_unit_nonk, scale_unit_k = scale_shuffle_unit_shape(int(_cfg["BLOCK_M"]), 0)
     if x_scales_sorted_shuffled:
-        # The caller hands over the buffer already in the sorted-shuffled layout (e.g.
-        # moe_gemm1_a8w4_mxfp8_out(scale_layout="sorted_shuffled")), in the routing's
-        # block_m blocks; nothing to prepare, and no raw form to fall back to.
+        # The supplied buffer uses the launch's padded routing-block space.
         if (
             gather_indx is not None
             or not _scale_shuffle_supported(_cfg, 0)
-            or int(_cfg["BLOCK_M"]) % 32
-            or int(_cfg["SLOT_M"]) % 32
-            or K % 256
+            or int(_cfg["BLOCK_M"]) % scale_unit_nonk
+            or int(_cfg["SLOT_M"]) % scale_unit_nonk
+            or K % (scale_unit_k * MX_GROUP_SIZE)
         ):
             raise ValueError(
-                "x_scales_sorted_shuffled needs sorted rows (gather_indx=None), K % 256 "
-                "== 0 and a config whose A scale tile takes the sorted-shuffled layout"
+                "x_scales_sorted_shuffled needs sorted rows (gather_indx=None), "
+                f"K % {scale_unit_k * MX_GROUP_SIZE} == 0 and a compatible A scale tile"
             )
+        if scale_unit_nonk == 16 and (
+            x_scales is None
+            or not x_scales.is_contiguous()
+            or x_scales.numel() < grid_m * block_m * (K // MX_GROUP_SIZE)
+        ):
+            raise ValueError("BM16 shuffled A scales need a contiguous padded routing-block buffer")
         a_scales, a_shuffled = x_scales.reshape(-1), True
-        a_scale_stride_m, a_scale_stride_k = 0, 32
     elif _a_sort_requested(_cfg, apply_swiglu, gather_indx):
         shuffled = _sorted_shuffle_a_scales(
             x_scales, routing_data, gather_indx, K, _cfg
         )
         if shuffled is not None:
             a_scales, a_shuffled = shuffled, True
-            # The gather and the row stride are baked into the buffer; all the kernel
-            # still needs is the packed K stride: eight scales span 256 bytes. A scale
-            # load wider than BLOCK_K is retained for its scale-K/BLOCK_K payload steps.
-            a_scale_stride_m, a_scale_stride_k = 0, 32
+    if a_shuffled:
+        a_scale_stride_m, a_scale_stride_k = 0, scale_unit_nonk
     # The input sets the B-scale layout. The kernel reads the tile as given.
     b_scales = w_scales
     b_scale_stride_k = 0 if w_scales is None else w_scales.stride(1)
@@ -1711,8 +1711,8 @@ def moe_gemm1_a8w4_mxfp8_out(
 
     ``scale_layout="sorted_shuffled"`` writes the scales the way gemm2 reads them with
     A_SCALE_SORTED_SHUFFLED instead (moe_sort_scales.cuh): rows at their padded routing
-    position in ``routing_data.block_m`` blocks, one 256 B run per 32-row stripe and
-    K256, so ``block_m`` must be a multiple of 32 (else ``ValueError``). The buffer is
+    position in ``routing_data.block_m`` blocks. The 256 B unit covers 16 rows by
+    K512 at BM16, or 32 rows by K256 for larger M blocks. The buffer is
     ``(n_blocks * block_m, N/64)`` bytes and only the bytes of routed rows are
     written: the rest (padding rows, unused blocks) is left uninitialised. GEMM2
     reads a padding row's scales only for an output row it masks, and an MFMA row's
@@ -1736,12 +1736,11 @@ def moe_gemm1_a8w4_mxfp8_out(
     shuffled = scale_layout == "sorted_shuffled"
     preshuffled = payload_layout == "sorted_preshuffled"
     block_m = int(routing_data.block_m)
-    if shuffled and block_m % 32:
-        # A last block of 16 rows would end in half a stripe and write past the
-        # buffer. GEMM2 reads these scales only at block_m 32 and up.
+    unit_nonk, unit_k = scale_shuffle_unit_shape(block_m, 0)
+    if shuffled and (block_m % unit_nonk or out_n % (unit_k * MX_GROUP_SIZE)):
         raise ValueError(
-            "sorted-shuffled scales are written in 32-row stripes: routing "
-            f"block_m {block_m} must be a multiple of 32"
+            f"sorted-shuffled output scales need whole {unit_nonk}-row "
+            f"K{unit_k * MX_GROUP_SIZE} units, got block_m={block_m}, output width={out_n}"
         )
     if preshuffled:
         if block_m % 16:
@@ -1755,7 +1754,6 @@ def moe_gemm1_a8w4_mxfp8_out(
         y_rows = M
     y = torch.empty((1, y_rows, out_n), dtype=torch.float8_e4m3fn, device=x.device)
     if shuffled:
-        assert out_n % 256 == 0, "sorted-shuffled scales pack K256 groups"
         rows = routing_data.n_blocks(M, block_m) * block_m
         y_scales = torch.empty(
             (rows, out_n // MX_GROUP_SIZE), dtype=torch.uint8, device=x.device

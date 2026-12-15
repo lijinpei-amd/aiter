@@ -17,6 +17,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._config import (
 from aiter.ops.triton._gluon_kernels.gfx950.moe._lang import (
     HAS_IGLP_OPT,
     HAS_SCHED_GROUP_BARRIER,
+    MX_GROUP,
     amd_sched_barrier,
     maybe_unwrap,
     require_constexpr,
@@ -43,6 +44,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.moe._types import (
 _SG_MFMA: gl.constexpr = gl.constexpr(8)
 _SG_DS_READ: gl.constexpr = gl.constexpr(256)
 _SG_VMEM: gl.constexpr = gl.constexpr(16)
+_A_SCALE_INDEX: gl.constexpr = gl.constexpr(A_SCALE.index())
 _WEIGHT_GU_SPLIT: gl.constexpr = gl.constexpr(int(WeightGuHbmLayout.SPLIT))
 
 
@@ -267,6 +269,15 @@ def _payload_k_advance(layout, operand):
     k_storage = maybe_unwrap(layout.component_block_k_storage)[2 * operand]
     unit_nonk, _ = maybe_unwrap(layout.component_hbm_unit_shape)[2 * operand]
     return k_storage * unit_nonk
+
+
+@gluon.constexpr_function
+def _scale_k_phase(layout, block_k, step):
+    """Get the phase before indexing each operand's selector table."""
+    unit_k = maybe_unwrap(layout.component_hbm_unit_shape)[_A_SCALE_INDEX.value][1]
+    if unit_k == 16:
+        return step % max(1, unit_k * MX_GROUP // block_k)
+    return step * block_k // 128 % 2
 
 
 @gluon.jit
@@ -561,7 +572,7 @@ def _step_live(pc, ptrs, buffers, regs, step, STEP: gl.constexpr):
                     tc,
                     layout,
                     DOT,
-                    PHASE * tc.BLOCK_K // 128 % 2,
+                    _scale_k_phase(layout, tc.BLOCK_K, PHASE),
                 )
                 af, bf, asf, bsf = _ds_read_pane(pc, ds_read_tile, STEP, mi, ni, True)
                 if require_constexpr(mi == nm - 1 and ni == nn - 1):
@@ -770,7 +781,7 @@ def _last_mfma(
                 tc,
                 layout,
                 True,
-                (pc.schedule.num_k - 1) * tc.BLOCK_K // 128 % 2,
+                _scale_k_phase(layout, tc.BLOCK_K, pc.schedule.num_k - 1),
             )
             if require_constexpr(FUSE and ni < half_nn):
                 # Gate side: everything up to and including the reciprocal, issued here
