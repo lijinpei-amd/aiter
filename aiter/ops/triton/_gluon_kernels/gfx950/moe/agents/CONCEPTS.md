@@ -77,7 +77,7 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     `(logical_shape, hbm_storage_shape, lds_storage_shape | None, num_instrs, layout)`.
     Its `layout` contains the per-lane width in bits and offset bases in logical
     `(non-K, K_bits)` coordinates. `hbm_stripe_rows` divides the logical row count
-    by the HBM storage row count. On the payload LDS path, its instruction bases
+    by the HBM storage row count. On the LDS path, its instruction bases
     and slot-tiling bases map to warps and per-warp copy repetitions.
     `PaddedSharedLayout` applies bank-conflict padding at LDS allocation.
   * **`ReadUnit`** (LDS -> registers, `via_lds=True` only): carries

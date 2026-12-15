@@ -370,8 +370,31 @@ def test_component_units_conserve_bits(block_m, preshuffled, via_lds, dq_a, dq_b
             assert isinstance(read, ReadUnit)
             _assert_conserves_bits(read, elem_bits)
             assert read.layout[1] == layout.component_slot_fragment_layout.value[comp]
+            hbm = layout.component_hbm_offset_layout.value[comp]
+            assert isinstance(hbm, gl.DistributedLinearLayout)
+            assert len(hbm.lane_bases) == 6
+            assert len(hbm.warp_bases) == layout.num_warps.value.bit_length() - 1
         else:
             assert read is None
+
+
+def test_scale_lds_copy_distributes_warps_across_k_units_when_stripes_lt_warps():
+    layout = _layout(
+        64,
+        preshuffled=True,
+        via_lds=True,
+        BLOCK_K=512,
+        VGPR_PREFETCH_K=512,
+        warps_per_cta=(2, 2),
+        tiles_per_warp=(2, 1),
+    )
+    comp = A_SCALE.index()
+    assert layout.component_via_lds.value[comp]
+    assert layout.component_storage_shape_slot.value[comp] == [2, 512]
+    hbm = layout.component_hbm_offset_layout.value[comp]
+    assert isinstance(hbm, gl.DistributedLinearLayout)
+    assert hbm.reg_bases == [[0, 1], [0, 2]]
+    assert hbm.warp_bases == [[1, 0], [0, 256]]
 
 
 @pytest.mark.parametrize(

@@ -21,7 +21,7 @@ Gluon tensor elements (`// storage_bits`) at the Gluon boundary:
   HBM contiguity is not required (raw units have `hbm_stripe_rows =
   logical_nonk // hbm_storage_shape[0] == 1`; preshuffled units have `16` for payload,
   `32` for K256 scale, or `16` for BM16 A K512 scale). No padding lives on `CopyUnit`.
-  For payload copies through LDS, `_bases_to_distributed` assigns the
+  For copies through LDS, `_bases_to_distributed` assigns the
   `lg2(num_instrs)` bits and the slot-tiling bits to warps and per-warp copy
   repetitions. LDS bank-conflict padding
   (`interval_padding_pairs`) attaches only when constructing a padded `PaddedSharedLayout`
@@ -214,10 +214,14 @@ register path. The slot span is
    Its entry in `component_lds_layout` is a row-major `SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])`.
    In LDS, consecutive preshuffled stripes are `U * scale_slot_k` bytes apart.
    The HBM stripe stride is `U * K // 32` bytes.
-2. The scale entry in `component_hbm_offset_layout` for a **direct-to-LDS copy** is
-   `BlockedLayout(size_per_thread=[1, 4], threads_per_warp=[WARP_SIZE // lanes_k, lanes_k], warps_per_cta=[num_warps, 1], order=[1, 0])`,
-   with `lanes_k = copy_unit.lds_storage_shape[1] // copy_width_bits`. This is
-   64 for preshuffled scales and `scale_block_k_storage // 4` for raw scales.
+2. The scale entry in `component_hbm_offset_layout` for a **direct-to-LDS copy**
+   uses `_bases_to_distributed` with 4-byte (`copy_width = 4`) contiguity over
+   the slot's row-major storage bases: intra-wave K bits (`[1 .. wave_k)`),
+   storage row bits (`[1 .. rows)`), then any remaining K-unit bits
+   (`[wave_k .. cols)`), where `wave_k = copy_unit.lds_storage_shape[1] // 8`
+   (256 for preshuffled scales, `scale_block_k_storage` for raw scales). Warps
+   cover stripes first and then extra K units when stripes are fewer than
+   `num_warps`.
 3. **DS read (`_lds.py::ds_read_component`)**:
    The reader indexes the allocation with
    `buffer_idx * (num_slots // Q) + slot // Q`. Payload and raw scales use
