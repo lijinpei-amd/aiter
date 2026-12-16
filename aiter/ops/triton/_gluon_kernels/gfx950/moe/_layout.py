@@ -74,11 +74,10 @@ def _bases_to_distributed(offset_bases, contiguity, num_warps, warp_size, shape)
 
 
 LDS_LANE_BITS = 128
-LDS_WAVE_PAYLOAD_BITS = WARP_SIZE * LDS_LANE_BITS
 LDS_WAVE_SCALE_BITS = WARP_SIZE * 32
-LDS_UNIT_K_BITS = 1024
 LDS_PAD_INTERVAL_BITS = 8192
 LDS_PAD_BITS = 256
+LDS_PAD_BITS_W32 = 128
 PAYLOAD_HBM_TILE_NONK = 16
 PAYLOAD_HBM_TILE_K_BITS = 128
 
@@ -215,8 +214,148 @@ def _raw_scale_lane_bit_bases(nonk, k_bits):
     )
 
 
+def _bit_copy_unit(rows, k_bits, stripe_rows, num_instrs, bases, via_lds=True):
+    return CopyUnit(
+        (rows, k_bits),
+        (rows // stripe_rows, k_bits * stripe_rows),
+        (rows, k_bits) if via_lds else None,
+        num_instrs,
+        (LDS_LANE_BITS, bases),
+    )
+
+
+def _raw_lds_bases(cont_k_bits, rest_bases):
+    return (*((0, k) for k in _ramp(1, cont_k_bits)), *rest_bases)
+
+
+# Predefined payload units in pure bit-space (rows, K_bits), named in K bytes.
+PAYLOAD_COPY_LDS_PRESHUFFLED_16x64B = _bit_copy_unit(
+    16, 512, PAYLOAD_HBM_TILE_NONK, 1, _payload_bit_bases(16, 512, 16)
+)
+PAYLOAD_COPY_LDS_PRESHUFFLED_32x32B = _bit_copy_unit(
+    32, 256, PAYLOAD_HBM_TILE_NONK, 1, _payload_bit_bases(32, 256, 16)
+)
+PAYLOAD_COPY_LDS_RAW_32x128B = _bit_copy_unit(
+    32, 1024, 1, 4, _raw_lds_bases(1024, ((1, 0), (4, 0), (16, 0), (2, 0), (8, 0)))
+)
+PAYLOAD_COPY_LDS_RAW_16x256B = _bit_copy_unit(
+    16,
+    2048,
+    1,
+    4,
+    _raw_lds_bases(1024, ((1, 0), (0, 1024), (4, 0), (2, 0), (8, 0))),
+)
+PAYLOAD_COPY_LDS_RAW_16x128B = _bit_copy_unit(
+    16,
+    1024,
+    1,
+    2,
+    _raw_lds_bases(512, ((1, 0), (2, 0), (0, 512), (4, 0), (8, 0))),
+)
+PAYLOAD_COPY_LDS_RAW_64x128B = _bit_copy_unit(
+    64,
+    1024,
+    1,
+    8,
+    _raw_lds_bases(1024, ((8, 0), (16, 0), (32, 0), (1, 0), (2, 0), (4, 0))),
+)
+PAYLOAD_COPY_REG_16x64B = _bit_copy_unit(
+    16, 512, 1, 1, _payload_bit_bases(16, 512, 16), via_lds=False
+)
+PAYLOAD_COPY_REG_32x32B = _bit_copy_unit(
+    32, 256, 1, 1, _payload_bit_bases(32, 256, 32), via_lds=False
+)
+PAYLOAD_READ_16x64B = ReadUnit(
+    (16, 512), (16, 512), 1, (LDS_LANE_BITS, PAYLOAD_COPY_REG_16x64B.layout[1])
+)
+PAYLOAD_READ_32x32B = ReadUnit(
+    (32, 256), (32, 256), 1, (LDS_LANE_BITS, PAYLOAD_COPY_REG_32x32B.layout[1])
+)
+
+# Predefined preshuffled scale base units (2048-bit CDNA4 waves).
+SCALE_BASE_32x8 = CopyUnit(
+    (32, 8),
+    (1, LDS_WAVE_SCALE_BITS),
+    (1, LDS_WAVE_SCALE_BITS),
+    1,
+    (32, _preshuffled_scale_bit_bases(32)),
+)
+SCALE_BASE_16x16 = CopyUnit(
+    (16, 16),
+    (1, LDS_WAVE_SCALE_BITS),
+    (1, LDS_WAVE_SCALE_BITS),
+    1,
+    (32, _preshuffled_scale_bit_bases(16)),
+)
+
+
 @gluon.constexpr_function
-def _make_payload_mfma_unit(elem_bits, storage_bits, instr_nonk, instr_k):
+def select_payload_bit_copy_unit(
+    slot_nonk, slot_k_bits, preshuffled, via_lds, instr_nonk
+):
+    """Select a predefined bit-space payload CopyUnit (dtype-independent)."""
+    if not via_lds:
+        base = PAYLOAD_COPY_REG_32x32B if instr_nonk == 32 else PAYLOAD_COPY_REG_16x64B
+        if not preshuffled:
+            return base
+        rows, k_bits = base.logical_shape
+        return CopyUnit(
+            (rows, k_bits),
+            (rows // PAYLOAD_HBM_TILE_NONK, k_bits * PAYLOAD_HBM_TILE_NONK),
+            None,
+            1,
+            base.layout,
+        )
+    if preshuffled:
+        if slot_nonk % PAYLOAD_HBM_TILE_NONK or slot_k_bits % PAYLOAD_HBM_TILE_K_BITS:
+            return None
+        unit = (
+            PAYLOAD_COPY_LDS_PRESHUFFLED_32x32B
+            if slot_k_bits == 256
+            else PAYLOAD_COPY_LDS_PRESHUFFLED_16x64B
+        )
+        if slot_nonk % unit.logical_shape[0] or slot_k_bits % unit.logical_shape[1]:
+            return None
+        return unit
+    if instr_nonk == 32:
+        unit = PAYLOAD_COPY_LDS_RAW_64x128B
+    elif slot_nonk == 16:
+        unit = (
+            PAYLOAD_COPY_LDS_RAW_16x128B
+            if slot_k_bits == 1024
+            else PAYLOAD_COPY_LDS_RAW_16x256B
+        )
+    else:
+        unit = PAYLOAD_COPY_LDS_RAW_32x128B
+    if slot_nonk % unit.logical_shape[0] or slot_k_bits % unit.logical_shape[1]:
+        return None
+    return unit
+
+
+@gluon.constexpr_function
+def select_scale_base_unit(block_m, operand, preshuffled):
+    """Select the base preshuffled scale unit (SCALE_BASE_16x16 / SCALE_BASE_32x8) or None for raw."""
+    if not preshuffled:
+        return None
+    if operand == 0 and block_m == 16:
+        return SCALE_BASE_16x16
+    return SCALE_BASE_32x8
+
+
+@gluon.constexpr_function
+def _derive_payload_copy_unit(bit_unit, elem_bits):
+    rows, k_bits = bit_unit.logical_shape
+    return CopyUnit(
+        (rows, k_bits // elem_bits),
+        bit_unit.hbm_storage_shape,
+        bit_unit.lds_storage_shape,
+        bit_unit.num_instrs,
+        bit_unit.layout,
+    )
+
+
+@gluon.constexpr_function
+def _derive_payload_mfma_unit(instr_nonk, instr_k, elem_bits, storage_bits):
     k_bits = instr_k * elem_bits
     lane_k_bits = min(LDS_LANE_BITS, instr_nonk * k_bits // WARP_SIZE)
     bases = (
@@ -230,7 +369,32 @@ def _make_payload_mfma_unit(elem_bits, storage_bits, instr_nonk, instr_k):
 
 
 @gluon.constexpr_function
-def _make_scale_raw_mfma_unit(instr_nonk, scale_k):
+def _derive_payload_read_unit(instr_nonk, elem_bits, storage_bits):
+    wave = PAYLOAD_READ_32x32B if instr_nonk == 32 else PAYLOAD_READ_16x64B
+    rows, k_bits = wave.logical_shape
+    return ReadUnit(
+        (rows, k_bits // elem_bits), (rows, k_bits), 1, (storage_bits, wave.layout[1])
+    )
+
+
+@gluon.constexpr_function
+def _select_scale_mfma_unit(
+    scale_base, instr, pane_nonk, block_k, row_half_in_warp, *, operand
+):
+    instr_nonk = instr[operand]
+    scale_k = instr[2] // MX_GROUP
+    if (
+        HAS_MFMA_SCALED_PACKED.value
+        and scale_base is not None
+        and tuple(instr) == (16, 16, 128)
+        and pane_nonk % scale_base.logical_shape[0] == 0
+        and (
+            scale_base.logical_shape[0] == 16
+            or (not row_half_in_warp and block_k <= scale_base.logical_shape[1])
+        )
+    ):
+        nonk, k = scale_base.logical_shape
+        return MfmaUnit((nonk, k), (nonk, k * 8), 4, (32, scale_base.layout[1]))
     k_bits = scale_k * 8
     return MfmaUnit(
         (instr_nonk, scale_k),
@@ -241,128 +405,59 @@ def _make_scale_raw_mfma_unit(instr_nonk, scale_k):
 
 
 @gluon.constexpr_function
-def _make_scale_packed_mfma_unit(unit_nonk, unit_k):
-    return MfmaUnit(
-        (unit_nonk, unit_k),
-        (unit_nonk, unit_k * 8),
-        4,
-        (32, _preshuffled_scale_bit_bases(unit_nonk)),
-    )
-
-
-@gluon.constexpr_function
-def _make_payload_preshuffled_lds_copy_unit(elem_bits, unit_k_bits):
-    unit_nonk = LDS_WAVE_PAYLOAD_BITS // unit_k_bits
+def _select_scale_copy_unit(
+    scale_base, slot_k_bits, via_lds, mfma_unit, row_half_in_warp
+):
+    if scale_base is not None:
+        if via_lds:
+            return scale_base
+        cw = (
+            8
+            if mfma_unit.layout[0] != 32
+            and scale_base.logical_shape[0] == 32
+            and row_half_in_warp
+            else 32
+        )
+        return CopyUnit(
+            scale_base.logical_shape,
+            scale_base.hbm_storage_shape,
+            None,
+            LDS_WAVE_SCALE_BITS // (WARP_SIZE * cw),
+            (cw, scale_base.layout[1]),
+        )
+    if via_lds:
+        nonk = LDS_WAVE_SCALE_BITS // slot_k_bits
+        bases = (
+            *((0, b) for b in _ramp(1, slot_k_bits)),
+            *((r, 0) for r in _ramp(1, nonk)),
+        )
+        return CopyUnit(
+            (nonk, slot_k_bits // 8),
+            (nonk, slot_k_bits),
+            (nonk, slot_k_bits),
+            1,
+            (32, bases),
+        )
     return CopyUnit(
-        (unit_nonk, unit_k_bits // elem_bits),
-        (unit_nonk // PAYLOAD_HBM_TILE_NONK, unit_k_bits * PAYLOAD_HBM_TILE_NONK),
-        (unit_nonk, unit_k_bits),
-        1,
-        (LDS_LANE_BITS, _payload_bit_bases(unit_nonk, unit_k_bits, PAYLOAD_HBM_TILE_NONK)),
+        mfma_unit.logical_shape, mfma_unit.reg_storage_shape, None, 1, mfma_unit.layout
     )
 
 
 @gluon.constexpr_function
-def _make_payload_raw_lds_copy_unit(elem_bits):
-    bases = (
-        *((0, k) for k in _ramp(1, LDS_UNIT_K_BITS)),
-        *((r, 0) for r in (1, 4, 16, 2, 8)),
-    )
-    return CopyUnit(
-        (32, LDS_UNIT_K_BITS // elem_bits),
-        (32, LDS_UNIT_K_BITS),
-        (32, LDS_UNIT_K_BITS),
-        4,
-        (LDS_LANE_BITS, bases),
-    )
-
-
-@gluon.constexpr_function
-def _make_payload_reg_copy_unit(elem_bits, instr_nonk, preshuffled):
-    unit_k_bits = LDS_WAVE_PAYLOAD_BITS // instr_nonk
-    stripe_rows = PAYLOAD_HBM_TILE_NONK if preshuffled else 1
-    return CopyUnit(
-        (instr_nonk, unit_k_bits // elem_bits),
-        (instr_nonk // stripe_rows, unit_k_bits * stripe_rows),
-        None,
-        1,
-        (LDS_LANE_BITS, _payload_bit_bases(instr_nonk, unit_k_bits, instr_nonk)),
-    )
-
-
-@gluon.constexpr_function
-def _make_payload_fallback_copy_unit(slot_nonk, slot_k_bits, elem_bits, lds, k_dim, storage_bits):
-    bases = (
-        *((0, k) for k in _ramp(1, storage_bits)),
-        *((b[1 - k_dim], b[k_dim] * storage_bits) for b in lds.offset_bases),
-    )
-    return CopyUnit(
-        (slot_nonk, slot_k_bits // elem_bits),
-        (slot_nonk, slot_k_bits),
-        (slot_nonk, slot_k_bits),
-        slot_nonk * slot_k_bits // LDS_WAVE_PAYLOAD_BITS,
-        (LDS_LANE_BITS, bases),
-    )
-
-
-@gluon.constexpr_function
-def _make_scale_preshuffled_copy_unit(unit_nonk, unit_k, via_lds, copy_width_bits):
-    hbm_shape = (1, LDS_WAVE_SCALE_BITS)
-    return CopyUnit(
-        (unit_nonk, unit_k),
-        hbm_shape,
-        hbm_shape if via_lds else None,
-        LDS_WAVE_SCALE_BITS // (WARP_SIZE * copy_width_bits),
-        (copy_width_bits, _preshuffled_scale_bit_bases(unit_nonk)),
-    )
-
-
-@gluon.constexpr_function
-def _make_scale_raw_lds_copy_unit(slot_k_bits):
-    nonk = LDS_WAVE_SCALE_BITS // slot_k_bits
-    k = slot_k_bits // 8
-    bases = (
-        *((0, b) for b in _ramp(1, slot_k_bits)),
-        *((r, 0) for r in _ramp(1, nonk)),
-    )
-    return CopyUnit((nonk, k), (nonk, slot_k_bits), (nonk, slot_k_bits), 1, (32, bases))
-
-
-@gluon.constexpr_function
-def _make_scale_raw_reg_copy_unit(instr_nonk, scale_k):
-    k_bits = scale_k * 8
-    return CopyUnit(
-        (instr_nonk, scale_k),
-        (instr_nonk, k_bits),
-        None,
-        1,
-        (8, _raw_scale_lane_bit_bases(instr_nonk, k_bits)),
-    )
-
-
-@gluon.constexpr_function
-def _make_payload_read_unit(elem_bits, storage_bits, instr_nonk):
-    k_bits = LDS_WAVE_PAYLOAD_BITS // instr_nonk
-    return ReadUnit(
-        (instr_nonk, k_bits // elem_bits),
-        (instr_nonk, k_bits),
-        1,
-        (storage_bits, _payload_bit_bases(instr_nonk, k_bits, instr_nonk)),
-    )
-
-
-@gluon.constexpr_function
-def _make_scale_packed_read_unit(unit_nonk, unit_k):
-    return ReadUnit(
-        (unit_nonk, unit_k),
-        (1, LDS_WAVE_SCALE_BITS),
-        1,
-        (32, _preshuffled_scale_bit_bases(unit_nonk)),
-    )
-
-
-@gluon.constexpr_function
-def _make_scale_unpacked_preshuffled_read_unit(read_nonk, unit_k):
+def _select_scale_read_unit(scale_base, mfma_unit, instr_nonk, tiles_per_warp_nk):
+    if scale_base is None:
+        return ReadUnit(
+            mfma_unit.logical_shape, mfma_unit.reg_storage_shape, 1, mfma_unit.layout
+        )
+    if mfma_unit.layout[0] == 32:
+        return ReadUnit(
+            scale_base.logical_shape,
+            scale_base.lds_storage_shape,
+            1,
+            (32, scale_base.layout[1]),
+        )
+    unit_nonk, unit_k = scale_base.logical_shape
+    read_nonk = min(unit_nonk, instr_nonk * tiles_per_warp_nk)
     lane_bases = (
         (0, 1),
         (0, 2),
@@ -384,203 +479,48 @@ def _make_scale_unpacked_preshuffled_read_unit(read_nonk, unit_k):
 
 
 @gluon.constexpr_function
-def _make_scale_raw_read_unit(instr_nonk, scale_k):
-    k_bits = scale_k * 8
-    return ReadUnit(
-        (instr_nonk, scale_k),
-        (instr_nonk, k_bits),
-        1,
-        (8, _raw_scale_lane_bit_bases(instr_nonk, k_bits)),
-    )
-
-
-# Predefined bit-space unit catalogs for CDNA4 instructions, LDS reads, and HBM copies.
-MFMA_PAYLOAD_UNITS = {
-    key: _make_payload_mfma_unit(*key)
-    for key in (
-        (4, 8, 16, 128),
-        (8, 8, 16, 128),
-        (4, 8, 32, 64),
-        (8, 8, 32, 64),
-        (16, 16, 16, 32),
-        (16, 16, 32, 16),
-        (16, 16, 16, 16),
-        (16, 16, 16, 128),
-        (8, 8, 16, 32),
-        (8, 8, 32, 16),
-    )
-}
-MFMA_SCALE_RAW_UNITS = {
-    key: _make_scale_raw_mfma_unit(*key) for key in ((16, 4), (32, 2))
-}
-MFMA_SCALE_PACKED_UNITS = {
-    shape: _make_scale_packed_mfma_unit(*shape) for shape in ((32, 8), (16, 16))
-}
-
-COPY_PAYLOAD_PRESHUFFLED_LDS_UNITS = {
-    (elem_bits, unit_k_bits): _make_payload_preshuffled_lds_copy_unit(
-        elem_bits, unit_k_bits
-    )
-    for elem_bits in (4, 8, 16)
-    for unit_k_bits in (512, 256, 128)
-}
-COPY_PAYLOAD_RAW_LDS_UNITS = {
-    elem_bits: _make_payload_raw_lds_copy_unit(elem_bits) for elem_bits in (4, 8, 16)
-}
-COPY_PAYLOAD_REG_UNITS = {
-    (elem_bits, instr_nonk, preshuffled): _make_payload_reg_copy_unit(
-        elem_bits, instr_nonk, preshuffled
-    )
-    for elem_bits in (4, 8, 16)
-    for instr_nonk in (16, 32)
-    for preshuffled in (False, True)
-}
-COPY_SCALE_PRESHUFFLED_LDS_UNITS = {
-    shape: _make_scale_preshuffled_copy_unit(*shape, True, 32)
-    for shape in ((32, 8), (16, 16))
-}
-COPY_SCALE_PRESHUFFLED_REG_UNITS = {
-    (shape, cw): _make_scale_preshuffled_copy_unit(*shape, False, cw)
-    for shape in ((32, 8), (16, 16))
-    for cw in (32, 16, 8)
-}
-COPY_SCALE_RAW_LDS_UNITS = {
-    k_bits: _make_scale_raw_lds_copy_unit(k_bits) for k_bits in (32, 64, 128, 256)
-}
-COPY_SCALE_RAW_REG_UNITS = {
-    key: _make_scale_raw_reg_copy_unit(*key) for key in ((16, 4), (32, 2))
-}
-
-READ_PAYLOAD_UNITS = {
-    (elem_bits, storage_bits, instr_nonk): _make_payload_read_unit(
-        elem_bits, storage_bits, instr_nonk
-    )
-    for elem_bits, storage_bits in ((4, 8), (8, 8), (16, 16))
-    for instr_nonk in (16, 32)
-}
-READ_SCALE_PACKED_UNITS = {
-    shape: _make_scale_packed_read_unit(*shape) for shape in ((32, 8), (16, 16))
-}
-READ_SCALE_UNPACKED_PRESHUFFLED_UNITS = {
-    shape: _make_scale_unpacked_preshuffled_read_unit(*shape)
-    for shape in ((32, 8), (16, 8), (16, 16))
-}
-READ_SCALE_RAW_UNITS = {
-    key: _make_scale_raw_read_unit(*key) for key in ((16, 4), (32, 2))
-}
-
-
-@gluon.constexpr_function
-def select_payload_copy_unit(
-    slot_nonk,
-    slot_k_bits,
+def _select_component_units(
+    is_scale,
+    idx,
+    block_m,
+    shape_bits,
     elem_bits,
+    bits,
     preshuffled,
     via_lds,
     instr,
-    raw_unit_eligible,
-    *,
-    operand,
-):
-    """Select a predefined payload CopyUnit, or None when an LDS slot needs fallback."""
-    if not via_lds:
-        key = (elem_bits, instr[operand], bool(preshuffled))
-        if key in COPY_PAYLOAD_REG_UNITS:
-            return COPY_PAYLOAD_REG_UNITS[key]
-        return _make_payload_reg_copy_unit(*key)
-    if preshuffled:
-        if slot_nonk % PAYLOAD_HBM_TILE_NONK or slot_k_bits % PAYLOAD_HBM_TILE_K_BITS:
-            return None
-        key = (elem_bits, min(512, slot_k_bits))
-        if key not in COPY_PAYLOAD_PRESHUFFLED_LDS_UNITS:
-            return None
-        unit = COPY_PAYLOAD_PRESHUFFLED_LDS_UNITS[key]
-        if slot_nonk % unit.logical_shape[0]:
-            return None
-        return unit
-    if raw_unit_eligible and slot_nonk % 32 == 0 and slot_k_bits % LDS_UNIT_K_BITS == 0:
-        return COPY_PAYLOAD_RAW_LDS_UNITS[elem_bits]
-    return None
-
-
-@gluon.constexpr_function
-def select_scale_copy_unit(
-    block_m, operand, slot_k_bits, preshuffled, via_lds, instr, copy_width_bits
-):
-    """Select a predefined scale CopyUnit from the catalog."""
-    if preshuffled:
-        unit_shape = scale_shuffle_unit_shape(block_m, operand)
-        if via_lds:
-            return COPY_SCALE_PRESHUFFLED_LDS_UNITS[unit_shape]
-        return COPY_SCALE_PRESHUFFLED_REG_UNITS[(unit_shape, copy_width_bits)]
-    if via_lds:
-        if slot_k_bits in COPY_SCALE_RAW_LDS_UNITS:
-            return COPY_SCALE_RAW_LDS_UNITS[slot_k_bits]
-        return _make_scale_raw_lds_copy_unit(slot_k_bits)
-    key = (instr[operand], instr[2] // MX_GROUP)
-    if key in COPY_SCALE_RAW_REG_UNITS:
-        return COPY_SCALE_RAW_REG_UNITS[key]
-    return _make_scale_raw_reg_copy_unit(*key)
-
-
-@gluon.constexpr_function
-def select_read_unit(
-    is_scale,
-    preshuffled,
-    copy_unit,
-    mfma_unit,
-    instr,
-    elem_bits,
-    storage_bits,
+    warps_nk,
     tiles_per_warp_nk,
-    *,
-    operand,
+    pane_nonk,
+    block_k_storage,
 ):
-    """Select a predefined ReadUnit for an LDS-staged component, or None for registers."""
-    if copy_unit.lds_storage_shape is None:
-        return None
-    instr_nonk = instr[operand]
+    """Select (CopyUnit, ReadUnit, MfmaUnit) first from config and base unit tables."""
+    instr_nonk = instr[idx]
     if not is_scale:
-        key = (elem_bits, storage_bits, instr_nonk)
-        if key in READ_PAYLOAD_UNITS:
-            return READ_PAYLOAD_UNITS[key]
-        return _make_payload_read_unit(*key)
-    if mfma_unit.layout[0] == 32:
-        return READ_SCALE_PACKED_UNITS[mfma_unit.logical_shape]
-    if preshuffled:
-        unit_nonk, unit_k = copy_unit.logical_shape
-        key = (min(unit_nonk, instr_nonk * tiles_per_warp_nk), unit_k)
-        if key in READ_SCALE_UNPACKED_PRESHUFFLED_UNITS:
-            return READ_SCALE_UNPACKED_PRESHUFFLED_UNITS[key]
-        return _make_scale_unpacked_preshuffled_read_unit(*key)
-    key = (instr_nonk, instr[2] // MX_GROUP)
-    if key in READ_SCALE_RAW_UNITS:
-        return READ_SCALE_RAW_UNITS[key]
-    return _make_scale_raw_read_unit(*key)
+        bit_copy = select_payload_bit_copy_unit(
+            shape_bits[0], shape_bits[1], preshuffled, via_lds, instr_nonk
+        )
+        copy = _derive_payload_copy_unit(bit_copy, elem_bits)
+        read = (
+            _derive_payload_read_unit(instr_nonk, elem_bits, bits) if via_lds else None
+        )
+        mfma = _derive_payload_mfma_unit(instr_nonk, instr[2], elem_bits, bits)
+        return copy, read, mfma
 
-
-@gluon.constexpr_function
-def select_mfma_unit(
-    is_scale,
-    instr,
-    elem_bits,
-    storage_bits,
-    *,
-    operand,
-    packed_unit_shape=None,
-):
-    """Select a predefined MfmaUnit from the catalog."""
-    if is_scale:
-        if packed_unit_shape is not None:
-            return MFMA_SCALE_PACKED_UNITS[packed_unit_shape]
-        key = (instr[operand], instr[2] // MX_GROUP)
-        if key in MFMA_SCALE_RAW_UNITS:
-            return MFMA_SCALE_RAW_UNITS[key]
-        return _make_scale_raw_mfma_unit(*key)
-    key = (elem_bits, storage_bits, instr[operand], instr[2])
-    if key in MFMA_PAYLOAD_UNITS:
-        return MFMA_PAYLOAD_UNITS[key]
-    return _make_payload_mfma_unit(*key)
+    scale_base = select_scale_base_unit(block_m, idx, preshuffled)
+    row_half_in_warp = tiles_per_warp_nk == 1 and warps_nk > 1
+    mfma = _select_scale_mfma_unit(
+        scale_base, instr, pane_nonk, block_k_storage, row_half_in_warp, operand=idx
+    )
+    copy = _select_scale_copy_unit(
+        scale_base, shape_bits[1], via_lds, mfma, row_half_in_warp
+    )
+    read = (
+        _select_scale_read_unit(scale_base, mfma, instr_nonk, tiles_per_warp_nk)
+        if via_lds
+        else None
+    )
+    return copy, read, mfma
 
 
 @gluon.constexpr_function
@@ -596,26 +536,22 @@ def _padded_slot_bytes(lds_layout, shape, elem_bytes):
 
 
 @gluon.constexpr_function
-def payload_unit_lds_layout(shape, nk_dim, storage_bits, preshuffled):
-    """Tile a payload LDS unit across a slot that contains whole units."""
+def payload_unit_lds_layout(shape, nk_dim, storage_bits, preshuffled, instr_nonk=16):
+    """Tile a predefined payload LDS unit across a slot that contains whole units."""
     nonk, k_bits = int(shape[nk_dim]), int(shape[1 - nk_dim]) * storage_bits
-    copy_unit = select_payload_copy_unit(
-        nonk,
-        k_bits,
-        storage_bits,
-        preshuffled,
-        True,
-        None,
-        raw_unit_eligible=not preshuffled,
-        operand=nk_dim,
+    bit_unit = select_payload_bit_copy_unit(
+        nonk, k_bits, preshuffled, True, instr_nonk
     )
-    if copy_unit is None:
+    if bit_unit is None:
         return None
-    return _payload_padded_layout((nonk, k_bits), nk_dim, storage_bits, copy_unit)
+    copy_unit = _derive_payload_copy_unit(bit_unit, storage_bits)
+    return _payload_padded_layout(
+        (nonk, k_bits), nk_dim, storage_bits, copy_unit, instr_nonk
+    )
 
 
 @gluon.constexpr_function
-def _payload_padded_layout(shape_bits, nk_dim, storage_bits, copy_unit):
+def _payload_padded_layout(shape_bits, nk_dim, storage_bits, copy_unit, instr_nonk=16):
     nonk, k_bits = shape_bits
     shape = _project_bit_shape(shape_bits, storage_bits, transpose=nk_dim == 1)
     preshuffled = hbm_stripe_rows(copy_unit) > 1
@@ -623,7 +559,8 @@ def _payload_padded_layout(shape_bits, nk_dim, storage_bits, copy_unit):
         # A padding interval beyond the slot keeps the preshuffled bytes contiguous.
         padding = [1 << (nonk * k_bits // storage_bits).bit_length(), 16]
     else:
-        padding = [LDS_PAD_INTERVAL_BITS // storage_bits, LDS_PAD_BITS // storage_bits]
+        pad_bits = LDS_PAD_BITS_W32 if instr_nonk == 32 else LDS_PAD_BITS
+        padding = [LDS_PAD_INTERVAL_BITS // storage_bits, pad_bits // storage_bits]
     bases = _tile_bit_bases(
         shape_bits, copy_unit.lds_storage_shape, copy_unit.layout[1]
     )
@@ -709,133 +646,59 @@ def _preshuffled_scale_reg_layout(copy_unit, frag):
 
 
 @gluon.constexpr_function
-def _select_mfma_unit_and_fragments(
+def _derive_fragment_layouts(
     is_scale,
     idx,
-    preshuffled,
-    block_m,
-    elem_bits,
-    bits,
-    instr,
+    mfma,
+    copy,
     fragment_shape,
     slot_shape,
     stage_k,
     dot_result_fragment_layout,
     payload_layout,
 ):
-    """Select MfmaUnit from the catalog and derive pane and slot register layouts."""
+    """Derive pane/slot register layouts, fragment shape, and packed selectors from units."""
     if not is_scale:
-        mfma = select_mfma_unit(False, instr, elem_bits, bits, operand=idx)
         frag = gl.DotOperandLayout(
             operand_index=idx,
             parent=dot_result_fragment_layout,
-            k_width=LDS_LANE_BITS // bits,
+            k_width=LDS_LANE_BITS // mfma.layout[0],
         )
-        return mfma, frag, frag, fragment_shape, ()
+        return frag, frag, fragment_shape, ()
 
     pane_nonk, block_k = fragment_shape
     nonk, k = slot_shape
-    unit_shape = scale_shuffle_unit_shape(block_m, idx) if preshuffled else (1, 1)
-    unit_nonk, unit_k = unit_shape
-    phase_count = max(2, unit_k // block_k) if preshuffled else 2
-    if HAS_MFMA_SCALED_PACKED.value and preshuffled and pane_nonk % unit_nonk == 0:
-        packed_mfma = select_mfma_unit(
-            True, instr, elem_bits, bits, operand=idx, packed_unit_shape=unit_shape
+    preshuffled = hbm_stripe_rows(copy) > 1
+    unit_shape = copy.logical_shape
+    phase_count = max(2, unit_shape[1] // block_k) if preshuffled else 2
+    if mfma.layout[0] == 32:
+        byte_bases = _project_bit_bases(mfma.layout[1], 1, 8)
+        slot_frag = packed_scale_layout(
+            payload_layout, nonk, k, mfma.logical_shape, byte_bases
         )
-        byte_bases = _project_bit_bases(packed_mfma.layout[1], 1, 8)
-        packed = packed_scale_layout(payload_layout, nonk, k, unit_shape, byte_bases)
-        if packed is not None:
-            sel = [
-                packed_scale_sel(
-                    payload_layout,
-                    pane_nonk,
-                    block_k,
-                    phase * block_k % stage_k,
-                    unit_shape,
-                    byte_bases,
-                )
-                for phase in range(phase_count)
-            ]
-            if None not in sel:
-                frag = packed_scale_dot_layout(
-                    payload_layout, pane_nonk, block_k, sel[0], unit_shape, byte_bases
-                )
-                return packed_mfma, frag, packed, list(frag.shape), sel
+        sel = [
+            packed_scale_sel(
+                payload_layout,
+                pane_nonk,
+                block_k,
+                phase * block_k % stage_k,
+                mfma.logical_shape,
+                byte_bases,
+            )
+            for phase in range(phase_count)
+        ]
+        frag = packed_scale_dot_layout(
+            payload_layout, pane_nonk, block_k, sel[0], mfma.logical_shape, byte_bases
+        )
+        return frag, slot_frag, list(frag.shape), sel
 
-    mfma = select_mfma_unit(True, instr, elem_bits, bits, operand=idx)
     frag = gl.amd.cdna4.get_mfma_scale_layout(payload_layout, fragment_shape, MX_GROUP)
     slot_frag = (
         gl.amd.cdna4.get_mfma_scale_layout(payload_layout, [nonk, k], MX_GROUP)
         if preshuffled
         else frag
     )
-    return mfma, frag, slot_frag, fragment_shape, [None] * phase_count
-
-
-@gluon.constexpr_function
-def _select_component_copy_unit(
-    is_scale,
-    idx,
-    block_m,
-    shape_bits,
-    logical_shape,
-    elem_bits,
-    bits,
-    payload_dtype,
-    preshuffled,
-    via_lds,
-    instr,
-    tiles_per_warp_nk,
-    slot_frag_layout,
-    mfma_unit,
-):
-    """Select CopyUnit from the catalog, synthesizing a fallback only for unaligned raw LDS."""
-    nonk, k_bits = shape_bits
-    if is_scale:
-        if via_lds or mfma_unit.layout[0] == 32:
-            copy_width_bits = 32
-        elif preshuffled:
-            unit_shape = scale_shuffle_unit_shape(block_m, idx)
-            base_copy = COPY_SCALE_PRESHUFFLED_LDS_UNITS[unit_shape]
-            hbm_reg = _preshuffled_scale_reg_layout(base_copy, slot_frag_layout)
-            copy_width_bits = bits * _scale_reg_load_contiguity(hbm_reg, unit_shape[0])
-        else:
-            copy_width_bits = bits
-        return (
-            select_scale_copy_unit(
-                block_m, idx, k_bits, preshuffled, via_lds, instr, copy_width_bits
-            ),
-            None,
-        )
-
-    raw_unit_eligible = tuple(instr[:2]) == (16, 16) and (
-        bits != 8 or tiles_per_warp_nk >= 2
-    )
-    copy = select_payload_copy_unit(
-        nonk,
-        k_bits,
-        elem_bits,
-        preshuffled,
-        via_lds,
-        instr,
-        raw_unit_eligible,
-        operand=idx,
-    )
-    if copy is not None:
-        return copy, None
-
-    lds = gl.amd.cdna4.compute_efficient_padded_shared_layout(
-        slot_frag_layout, logical_shape, payload_dtype, True
-    )
-    if lds is None:
-        copy_width = LDS_LANE_BITS // bits
-        lds = gl.PaddedSharedLayout.with_identity_for(
-            [[WARP_SIZE * copy_width, copy_width]], logical_shape, [1 - idx, idx]
-        )
-    return (
-        _make_payload_fallback_copy_unit(nonk, k_bits, elem_bits, lds, 1 - idx, bits),
-        lds,
-    )
+    return frag, slot_frag, fragment_shape, [None] * phase_count
 
 
 @gluon.constexpr_function
@@ -854,16 +717,14 @@ def _derive_slot_storage_shape(copy, shape_bits, bits, is_scale, transpose):
 
 @gluon.constexpr_function
 def _derive_lds_layout(
-    copy, shape_bits, bits, idx, is_scale, scale_lds_layout, fallback_lds
+    copy, shape_bits, bits, idx, is_scale, instr_nonk, scale_lds_layout
 ):
     """Derive the shared-memory allocation layout from CopyUnit."""
     if is_scale:
         return scale_lds_layout
     if copy.lds_storage_shape is None:
         return None
-    if fallback_lds is not None:
-        return fallback_lds
-    return _payload_padded_layout(shape_bits, idx, bits, copy)
+    return _payload_padded_layout(shape_bits, idx, bits, copy, instr_nonk)
 
 
 @gluon.constexpr_function
@@ -1005,6 +866,14 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
             lds_ok = bool(preshuffled) or (
                 lds_ok and shape_bits[1] % copy_width_bits == 0
             )
+        else:
+            lds_ok = (
+                lds_ok
+                and select_payload_bit_copy_unit(
+                    nonk, shape_bits[1], preshuffled, True, instr[idx]
+                )
+                is not None
+            )
         via_lds = bool(tc.allow_component_via_lds(c)) and lds_ok
 
         copy, read, mfma, hbm, read_layout = None, None, None, None, None
@@ -1013,15 +882,27 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
         if is_scale:
             scale_packed_sel[idx] = [None, None]
         if present:
-            mfma, mfma_layout, slot_fragment_layout, fragment_shape, sel = (
-                _select_mfma_unit_and_fragments(
+            copy, read, mfma = _select_component_units(
+                is_scale,
+                idx,
+                BM,
+                shape_bits,
+                elem_bits,
+                bits,
+                preshuffled,
+                via_lds,
+                instr,
+                warps[idx],
+                tiles_per_warp[idx],
+                pane_nonk,
+                block_k_storage,
+            )
+            mfma_layout, slot_fragment_layout, fragment_shape, sel = (
+                _derive_fragment_layouts(
                     is_scale,
                     idx,
-                    preshuffled,
-                    BM,
-                    elem_bits,
-                    bits,
-                    instr,
+                    mfma,
+                    copy,
                     fragment_shape,
                     (nonk, slot_k_storage),
                     scale_stage_k[idx],
@@ -1031,36 +912,9 @@ def compute_kernel_layout(tuning_cfg, func_cfg=None):
             )
             if is_scale:
                 scale_packed_sel[idx] = sel
-            copy, fallback_lds = _select_component_copy_unit(
-                is_scale,
-                idx,
-                BM,
-                shape_bits,
-                shape,
-                elem_bits,
-                bits,
-                storage_dtype[idx],
-                preshuffled,
-                via_lds,
-                instr,
-                tiles_per_warp[idx],
-                slot_fragment_layout,
-                mfma,
-            )
-            read = select_read_unit(
-                is_scale,
-                preshuffled,
-                copy,
-                mfma,
-                instr,
-                elem_bits,
-                bits,
-                tiles_per_warp[idx],
-                operand=idx,
-            )
             shape = _derive_slot_storage_shape(copy, shape_bits, bits, is_scale, transpose)
             lds = _derive_lds_layout(
-                copy, shape_bits, bits, idx, is_scale, scale_lds_layout, fallback_lds
+                copy, shape_bits, bits, idx, is_scale, instr[idx], scale_lds_layout
             )
             hbm = _derive_hbm_offset_layout(
                 copy, mfma, lds, shape, slot_fragment_layout, bits, num_warps, is_scale
@@ -1245,7 +1099,8 @@ class KernelLayout:
 
     @gluon.constexpr_function
     def scale_is_packed(self, operand):
-        return self.scale_packed_sel.value[operand][0] is not None
+        mfma = self.component_mfma_unit.value[2 * operand + 1]
+        return mfma is not None and mfma.layout[0] == 32
 
     # Extract values before indexing a NamedTuple in Gluon JIT code.
     @gluon.constexpr_function

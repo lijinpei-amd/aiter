@@ -92,10 +92,13 @@ B payload coordinates.
 (`component_via_lds`, indexed in `COMPONENTS` order) from the tuning policy
 `allow_component_via_lds` and whether the slot admits a direct-to-LDS copy:
 
-- **Payload via LDS**: `allow_component_via_lds(Component(idx, False))` and
+- **Payload via LDS**: `allow_component_via_lds(Component(idx, False))`,
   `slot_bits >= WARP_SIZE * LDS_LANE_BITS * num_warps` (at least one
   16 B copy per thread across all warps; e.g. `BM=16, BK=256` MXFP4 has a 2048 B A slot
-  < 4096 B for 4 warps and resolves to registers).
+  < 4096 B for 4 warps and resolves to registers), and
+  `select_payload_bit_copy_unit(...) is not None` (an explicit LDS `CopyUnit` covers the
+  slot; e.g. raw LDS requires `slot_k_bytes >= 128 B` and `slot_nonk % 64 == 0` for
+  32-wide MFMAs).
 - **Scale via LDS**: `allow_component_via_lds(Component(idx, True))` and either
   `scale_preshuffled[idx]` or (`slot_bytes >= WARP_SIZE * 4` and `scale_block_k_storage % 4 == 0`).
 
@@ -128,20 +131,11 @@ Two LDS footprints are checked in `_validate.py::validate_resources`:
 
 ### LDS layout selection
 
-For each payload placed in LDS, `compute_kernel_layout` selects a shared layout.
-
-1. **`select_payload_copy_unit`** picks a predefined `CopyUnit` for a preshuffled or
-   eligible raw slot. `_derive_lds_layout` (`_payload_padded_layout`) tiles that unit
-   across the slot and applies the padding. The slot must contain whole units along
-   both axes.
-2. **`gl.amd.cdna4.compute_efficient_padded_shared_layout(frag, shape, storage_dtype, True)`**
-   when the unit layout does not apply.
-3. **`gl.PaddedSharedLayout.with_identity_for([[WARP_SIZE * vec, vec]], shape, order)`**
-   (`order = [1, 0]` for A, `[0, 1]` for B) if Triton returns `None`.
-
-For both fallbacks, `CopyUnit` covers the full slot. Its bit bases come from the
-shared-memory layout. `payload_unit_lds_layout` exposes the explicit unit layouts
-for the bank-conflict checks.
+For each payload placed in LDS, `compute_kernel_layout` selects a predefined
+dtype-independent bit-space `CopyUnit` via `select_payload_bit_copy_unit` and
+tiles it across the slot via `_payload_padded_layout` (no Triton
+`compute_efficient_padded_shared_layout` fallback). `payload_unit_lds_layout`
+exposes the tiled `PaddedSharedLayout` for bank-conflict tests.
 
 ### Preshuffled vs raw payload LDS layouts
 
@@ -150,33 +144,23 @@ The formulas below give the sizes in bytes. Convert to storage elements with
 `U = els(128)`):
 
 - **Preshuffled payload LDS layout**
-  - **CopyUnit**: one 8192-bit wave copy. The LDS shape has
-    `unit_k_bits = min(512, slot_k_bits)` and `unit_nonk = 8192 // unit_k_bits`.
-    The HBM shape has one storage row per 16 logical rows. The sentinel
-    `[[1 << (rows*k_storage).bit_length(), 16]]` keeps the LDS allocation contiguous.
+  - **CopyUnit**: one 8192-bit wave copy — `PAYLOAD_COPY_LDS_PRESHUFFLED_16x64B`
+    (`16 rows x 64 B`) when `slot_k_bits >= 512`, or `PAYLOAD_COPY_LDS_PRESHUFFLED_32x32B`
+    (`32 rows x 32 B`) when `slot_k_bits == 256`. The HBM shape folds 16 logical
+    rows per storage row. The sentinel `[[1 << (rows*k_storage).bit_length(), 16]]`
+    keeps the LDS allocation contiguous.
   - **`offset_bases` (LSB -> MSB)**: `K([1..V/2])`, `NK([1,2,4,8])`, `K([V..k_storage/2])`,
     `NK([16..rows/2])` — identical to the 16x16 B HBM preshuffle (`SHUFFLE.md`).
   - **Banks**: each 256 B K tile spans 64 banks (`0 mod 64`), with row `r % 16` at banks
     `4 * (r % 16) .. +3`. Every 16-lane `ds_read_b128` phase reads 16 distinct `r % 16`
     values, covering all 64 banks once with zero padding for **16-wide and 32-wide** MFMAs.
-  - **Eligibility** includes `tc.preshuffled(idx, False)`, whole wave copy units
-    along non-K, and `k_storage % V == 0`.
-- **Raw payload LDS layout**
-  - **Unit**: `32 rows x 128 B`, padded `[[els(1024), els(32)]]` (32 B pad / 1024 B).
-  - **`offset_bases` (LSB -> MSB)**: `K([1..U/2])`, `NK([1,4,16,2,8])`,
-    `K([U..k_storage/2])`, `NK([32..rows/2])`.
-  - **Banks**: `K([1..U/2])` plus `NK([1, 4, 16])` pack `8 rows x 128 B = 1024 B` into
-    one wave's `buffer_load ... lds`, filling one padding interval before the 32 B
-    (8-bank) shift. Across the four intervals of a 32-row unit (`NK([2, 8])`), rows 0..3
-    and 12..15 at `k=0` occupy banks `{0, 32, 8, 40, 16, 48, 24, 56}` (4 banks each),
-    while rows 4..11 read in the same 16-lane phase at `k=16 B` shift by `+4` banks into
-    the remaining 32 banks — conflict-free for **16-wide** MFMAs (2-way conflict for
-    32-wide, where rows 20..23 read at `k=0` alongside rows 0..3).
-  - **Eligibility** includes raw payloads, MFMA shape `16x16`,
-    `rows % 32 == 0`, `k_storage % U == 0`, and for 8-bit storage also
-    `tiles_per_warp[idx] >= 2` (proxy keeping out a measured 0.6-0.9% regression on
-    `a8w4` `BLOCK_K=512`, `tiles_per_warp=(1, 1)` from extra `ds_read` base-address
-    AGPR spills and B copy request order).
+- **Raw payload LDS layouts (conflict-free explicit bit-space units)**
+  - **16-wide MFMA** (`padding = [els(1024), els(32)]`, 32 B pad / 1024 B):
+    - `PAYLOAD_COPY_LDS_RAW_32x128B` (`32 x 128 B`, `num_instrs = 4`): `K([1..128 B])`, `NK([1,4,16,2,8])` (default when `slot_nonk >= 32, slot_k_bits >= 1024`).
+    - `PAYLOAD_COPY_LDS_RAW_16x256B` (`16 x 256 B`, `num_instrs = 4`): `K([1..128 B])`, `NK([1])`, `K([128 B])`, `NK([4,2,8])` (`BM=16, slot_k_bits >= 2048`).
+    - `PAYLOAD_COPY_LDS_RAW_16x128B` (`16 x 128 B`, `num_instrs = 2`): `K([1..64 B])`, `NK([1,2])`, `K([64 B])`, `NK([4,8])` (`BM=16, slot_k_bits == 1024`).
+  - **32-wide MFMA** (`padding = [els(1024), els(16)]`, 16 B pad / 1024 B):
+    - `PAYLOAD_COPY_LDS_RAW_64x128B` (`64 x 128 B`, `num_instrs = 8`): `K([1..128 B])`, `NK([8,16,32,1,2,4])` (`slot_nonk >= 64, slot_k_bits >= 1024`).
 
 ### HBM-offset layouts (`_bases_to_distributed`)
 

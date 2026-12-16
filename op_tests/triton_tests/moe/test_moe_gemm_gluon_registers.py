@@ -302,10 +302,10 @@ def test_small_a_payload_uses_register_ring(monkeypatch):
     case = _build_register_case("bf16", m=257, n=512, k=512, experts=4, topk=2)
     config = _register_config("bf16")
     config.update(
-        BLOCK_K=32,
+        BLOCK_K=64,
         SLOT_M=16,
         SLOT_N=128,
-        VGPR_PREFETCH_K=32,
+        VGPR_PREFETCH_K=64,
         mfma_instr_shape=(16, 16, 16),
         warps_per_cta=(1, 4),
         tiles_per_warp=(1, 2),
@@ -336,10 +336,10 @@ def test_small_b_payload_uses_register_ring_without_preshuffle(monkeypatch):
     config = _register_config("bf16")
     config.update(
         BLOCK_N=32,
-        BLOCK_K=32,
+        BLOCK_K=64,
         SLOT_M=64,
         SLOT_N=16,
-        VGPR_PREFETCH_K=32,
+        VGPR_PREFETCH_K=64,
         mfma_instr_shape=(16, 16, 16),
         warps_per_cta=(4, 1),
         tiles_per_warp=(1, 1),

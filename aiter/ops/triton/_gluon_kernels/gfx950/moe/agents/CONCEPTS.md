@@ -104,10 +104,10 @@ shuffles, MFMA register layouts and `WeightGuHbmLayout` live in `SHUFFLE.md`.
     gate/up columns along N rather than shuffling bytes (`SHUFFLE.md`).
 * The **preshuffled payload LDS layout** tiles one wave copy at a time with the
   16-row x 16 B HBM tile order (`LAYOUT.md`).
-* The **raw payload LDS layout** tiles the 32-row x 128 B unit from
-  `payload_unit_lds_layout` with `[1, 4, 16, 2, 8]` row order and 32 B pad / 1024 B
-  for eligible raw payloads. Other shapes use Triton's
-  `compute_efficient_padded_shared_layout` (`LAYOUT.md`).
+* The **raw payload LDS layout** tiles a predefined dtype-independent bit-space
+  unit (`32x128 B`, `16x256 B`, `16x128 B` for 16-wide MFMAs with
+  32 B pad / 1024 B; `64x128 B` for 32-wide MFMAs with
+  16 B pad / 1024 B) so every `ds_read_b128` stays bank-conflict-free (`LAYOUT.md`).
 * A **fragment** is a distributed register tensor. An MFMA operand fragment holds
   the payload or scales for one slot at one K-loop step. Its shape and layout are
   `component_fragment_shape` and `component_fragment_layout`. A scale slot fragment
