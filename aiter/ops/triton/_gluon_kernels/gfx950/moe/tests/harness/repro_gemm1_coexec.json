@@ -1,0 +1,46 @@
+{
+  "common_tuning": {
+    "BLOCK_M": 128,
+    "BLOCK_N": 512,
+    "BLOCK_K": 64,
+    "SLOT_M": 128,
+    "SLOT_N": 256,
+    "warps_per_cta": [1, 4],
+    "tiles_per_warp": [8, 4],
+    "NUM_LDS_BUFFER": 2,
+    "K_UNROLL": 2,
+    "VGPR_PREFETCH_K": 64,
+    "ALLOW_B_VIA_LDS": false,
+    "B_PRESHUFFLED": true,
+    "XCD_CHUNK_SIZE": 0
+  },
+  "presets": {
+    "1vr_16": {
+      "tuning": {
+        "TILE_SCHED": 3,
+        "GROUP_M": 8,
+        "expert_cache_modifier": ""
+      },
+      "l1_flags": [
+        "amdgpu-l1-hazard",
+        "amdgpu-l1-bytes=16",
+        "amdgpu-l1-speed=3/4",
+        "amdgpu-l1-latency=0"
+      ]
+    },
+    "allb_ff1": {
+      "tuning": {
+        "TILE_SCHED": 2,
+        "GROUP_M": 4,
+        "expert_cache_modifier": ".cg"
+      },
+      "l1_flags": [
+        "amdgpu-l1-hazard",
+        "amdgpu-l1-bytes=24",
+        "amdgpu-l1-speed=8/13",
+        "amdgpu-l1-latency=0",
+        "amdgpu-l1-fill-on-first-load"
+      ]
+    }
+  }
+}

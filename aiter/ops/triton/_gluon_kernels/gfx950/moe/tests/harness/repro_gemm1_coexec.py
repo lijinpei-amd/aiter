@@ -1,4 +1,4 @@
-"""Benchmark the 1vr_16 Gluon MoE GEMM1 preset against stock."""
+"""Benchmark the gfx950 Gluon MoE GEMM1 CoExec presets against stock."""
 
 import argparse
 import hashlib
@@ -10,6 +10,11 @@ import sys
 from pathlib import Path
 
 from case_config import REPO, ROOT, load_cases
+from repro_allb_ff1_llir import (
+    patch_llir_all_b_before_wait_nosb,
+    patch_llir_b_before_a,
+    patch_llir_mfma_mkn_order,
+)
 
 
 def patch_llir_b_addr(llir: str) -> str:
@@ -284,11 +289,7 @@ def patch_llir_remat_epilogue(llir: str) -> str:
     return "\n".join(lines[:ins_at] + remat_insns + patched_epi + lines[end_fn:])
 
 
-LLVM_FLAGS = (
-    "amdgpu-l1-hazard",
-    "amdgpu-l1-bytes=16",
-    "amdgpu-l1-speed=3/4",
-    "amdgpu-l1-latency=0",
+COEXEC_FLAGS = (
     "amdgpu-lirp-vgpr-reduction=85",
     "amdgpu-ds-read-issue-gap=4",
     "amdgpu-coexec-preserve-mfma-bload-order=2",
@@ -297,16 +298,21 @@ LLVM_FLAGS = (
 )
 
 
-def install_rewrites(compiler):
+def install_rewrites(compiler, llvm_flags, b_first):
     original_flags = compiler.get_llvm_flags
     original_make_llir = compiler.HIPBackend.make_llir
 
     def get_llvm_flags(options):
-        return original_flags(options) + list(LLVM_FLAGS)
+        return original_flags(options) + list(llvm_flags)
 
     def make_llir(src, metadata, options):
         llir = original_make_llir(src, metadata, options)
-        return patch_llir_remat_epilogue(patch_llir_b_addr(llir))
+        llir = patch_llir_b_addr(llir)
+        if b_first:
+            llir = patch_llir_b_before_a(llir)
+            llir = patch_llir_all_b_before_wait_nosb(llir)
+            llir = patch_llir_mfma_mkn_order(llir)
+        return patch_llir_remat_epilogue(llir)
 
     compiler.get_llvm_flags = get_llvm_flags
     compiler.HIPBackend.make_llir = staticmethod(make_llir)
@@ -331,12 +337,14 @@ def measure(torch, call, warmups, samples, before_dispatch):
 
 
 def main():
+    presets = json.loads((ROOT / "repro_gemm1_coexec.json").read_text())
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset", choices=tuple(presets["presets"]), required=True)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--ref", required=True, type=Path)
     parser.add_argument("--save-ref", action="store_true")
     parser.add_argument(
-        "--codegen", type=Path, help="Build 1vr_16 with this patched library"
+        "--codegen", type=Path, help="Build the tuned preset with this patched library"
     )
     args = parser.parse_args()
     if args.save_ref and args.codegen:
@@ -363,11 +371,15 @@ def main():
     gpu = torch.cuda.get_device_properties(0)
     if gpu.gcnArchName.split(":")[0] != "gfx950":
         raise RuntimeError(f"Expected gfx950, found {gpu.gcnArchName}")
+    preset = presets["presets"][args.preset]
+    llvm_flags = ()
     if args.codegen:
-        install_rewrites(amd_compiler)
+        llvm_flags = (*preset["l1_flags"], *COEXEC_FLAGS)
+        install_rewrites(amd_compiler, llvm_flags, b_first=args.preset == "allb_ff1")
 
     tuning = load_cases(4096)["gluon_a16w16"]["tuning"]
-    tuning.update(json.loads((ROOT / "repro_1vr_16.json").read_text()))
+    tuning.update(presets["common_tuning"])
+    tuning.update(preset["tuning"])
     bench.configure(k=7168, block_m=tuning["BLOCK_M"], tokens=4096)
     data = bench.make_inputs("a16w16")
     built = build_gluon(data, tuning, args.out)
@@ -386,7 +398,7 @@ def main():
     assembly = (args.out / "kernel.amdgcn").read_text()
     scratch = int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1])
     if args.codegen and scratch:
-        raise RuntimeError(f"1vr_16 requires {scratch} scratch bytes")
+        raise RuntimeError(f"{args.preset} uses {scratch} scratch bytes")
     if not re.search(r"buffer_load_dwordx4.*\blds\b", assembly):
         raise RuntimeError("Expected direct global-to-LDS loads")
     flush = torch.empty(768 << 20, device="cuda", dtype=torch.uint8)
@@ -400,10 +412,11 @@ def main():
         args.out / "result.json",
         {
             "variant": args.out.name,
+            "preset": args.preset,
             "gpu": gpu.name,
             "arch": gpu.gcnArchName,
             "shape": bench.SHAPE,
-            "llvm_flags": LLVM_FLAGS if args.codegen else (),
+            "llvm_flags": llvm_flags,
             "codegen_sha256": codegen_sha256,
             "cold_us": cold,
             "warm_us": warm,

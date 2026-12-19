@@ -321,33 +321,42 @@ idle driver contexts on yours. Without it, the harness waits forever; see
 - Do not benchmark with the asm-hash cells. They pin 2026-09-09 configs, for
   example 143.6 µs instead of 112 µs for a4w4 at T=16.
 
-### BF16 GEMM1 CoExec reproducer
+### BF16 GEMM1 CoExec reproducers
 
 ```bash
 PY=/path/to/rocm-venv/bin/python \
 SO=/path/to/amd-codegen-build/libtriton_amd_codegen.so \
 LOCK=/path/to/gpu-lock.sh \
-tests/repro_1vr_16.sh
+tests/repro_gemm1_coexec.sh allb_ff1
 ```
 
 Use Triton `0010f41c` and a Triton AMD codegen library built against
 [LLVM `7fcd62546758`](https://github.com/lijinpei-amd/llvm-project/commit/7fcd62546758).
 The runner uses the AITER checkout that contains the script.
 
-The `1vr_16` benchmark uses 4096 tokens, K=7168, N=4096, 33 experts, and
-top-k 8. Both variants use a 128×512×64 tile with two LDS buffers for A and
-preshuffled B in VGPRs. The preset uses `TILE_SCHED=3`, `GROUP_M=8`, and
-default B caching. The tuned build shares one lane-offset VGPR across B loads,
-rematerializes the lane ID in the epilogue, and keeps the default N-fastest
-MFMA order. Its CoExec and L1 hazard flags are in
-[`repro_1vr_16.py`](../tests/harness/repro_1vr_16.py).
+Both presets use 4096 tokens, K=7168, N=4096, 33 experts, and top-k 8. The
+128×512×64 tile uses two LDS buffers for A and preshuffled B in VGPRs. Both
+tuned builds share one lane-offset VGPR across B loads and rematerialize the
+lane ID in the epilogue.
+
+- `allb_ff1` uses `TILE_SCHED=2`, `GROUP_M=4`, and `.cg` for B. It hoists
+  16 B loads ahead of the A LDS copies in each K-step, removes two loop
+  `sched.barrier` intrinsics, and uses M-fastest MFMA order. Its L1 settings
+  are 24 B, speed 8/13, latency 0, with fill on the first load.
+- `1vr_16` uses `TILE_SCHED=3`, `GROUP_M=8`, and default B caching. It keeps
+  the default N-fastest MFMA order. Select it with
+  `tests/repro_gemm1_coexec.sh 1vr_16` or `tests/repro_1vr_16.sh`.
+
+The [preset file](../tests/harness/repro_gemm1_coexec.json) records the launch
+and L1 settings. The [driver](../tests/harness/repro_gemm1_coexec.py) adds the
+shared CoExec flags.
 
 The runner builds a stock reference and measures stock, tuned, tuned, and
 stock under one GPU lock. Each run must match the reference bit for bit.
 Cold timing uses 50 warmups, 100 samples, and a 768 MiB flush before each
 dispatch. Warm timing uses 15 warmups and 40 samples. The log, effective
 launch config, LLVM IR, assembly, and code objects go under
-`bench_out/gluon_moe_regression/1vr_16_*`. Set `OUT_DIR` to change the parent
+`bench_out/gluon_moe_regression/<preset>_*`. Set `OUT_DIR` to change the parent
 directory.
 
 ## Current baselines (commit `96a384028`, 2026-11-02)
