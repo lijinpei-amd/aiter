@@ -321,6 +321,35 @@ idle driver contexts on yours. Without it, the harness waits forever; see
 - Do not benchmark with the asm-hash cells. They pin 2026-09-09 configs, for
   example 143.6 µs instead of 112 µs for a4w4 at T=16.
 
+### BF16 GEMM1 CoExec reproducer
+
+```bash
+PY=/path/to/rocm-venv/bin/python \
+SO=/path/to/amd-codegen-build/libtriton_amd_codegen.so \
+LOCK=/path/to/gpu-lock.sh \
+tests/repro_1vr_16.sh
+```
+
+Use Triton `0010f41c` and a Triton AMD codegen library built against
+[LLVM `7fcd62546758`](https://github.com/lijinpei-amd/llvm-project/commit/7fcd62546758).
+The runner uses the AITER checkout that contains the script.
+
+The `1vr_16` benchmark uses 4096 tokens, K=7168, N=4096, 33 experts, and
+top-k 8. Both variants use a 128×512×64 tile with two LDS buffers for A and
+preshuffled B in VGPRs. The preset uses `TILE_SCHED=3`, `GROUP_M=8`, and
+default B caching. The tuned build shares one lane-offset VGPR across B loads,
+rematerializes the lane ID in the epilogue, and keeps the default N-fastest
+MFMA order. Its CoExec and L1 hazard flags are in
+[`repro_1vr_16.py`](../tests/harness/repro_1vr_16.py).
+
+The runner builds a stock reference and measures stock, tuned, tuned, and
+stock under one GPU lock. Each run must match the reference bit for bit.
+Cold timing uses 50 warmups, 100 samples, and a 768 MiB flush before each
+dispatch. Warm timing uses 15 warmups and 40 samples. The log, effective
+launch config, LLVM IR, assembly, and code objects go under
+`bench_out/gluon_moe_regression/1vr_16_*`. Set `OUT_DIR` to change the parent
+directory.
+
 ## Current baselines (commit `96a384028`, 2026-11-02)
 
 Stored in `data/baseline/` (see its `README.md`): gate files, a trimmed base suite and
